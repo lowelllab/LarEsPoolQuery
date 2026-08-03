@@ -21,10 +21,13 @@ $client = EsClientFactory::fromConfig(config('elasticsearch.client'));
 $products = (new EsQueryBuilderIntegrated($client, 'products'))
     ->where('status', 1)
     // 两参数等价于三参数的 '='；对 text 字段按 mapping 走 match，需要整词请用 name_cn.keyword
-    ->orWhere('name_cn', '沙发')
+    ->where('name_cn', '沙发')
     ->orderBy('updated_at', 'desc')
     ->paginate(20);
 ```
+
+需要 OR 语义时不要写成 `->where(...)->orWhere(...)`——那样 `orWhere` 不参与过滤，
+构建期会直接抛异常。正确写法见[下方章节](#or-查询的正确写法)。
 
 ## 重要行为
 

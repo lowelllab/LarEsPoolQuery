@@ -28,7 +28,7 @@ $qb = new EsQueryBuilderIntegrated($client, $index, config('elasticsearch.query_
 
 $products = $qb
     ->where('status', 1)
-    ->orWhere('name_cn', 'match', '沙发')
+    ->where('name_cn', 'match', '沙发')
     ->orderBy('id', 'desc')
     ->paginate(20);
 
@@ -46,7 +46,21 @@ echo $qb->toSql(); // 调试 DSL
 | `filter` | 过滤，不计分（状态、部门等） |
 | `must_not` | 必须不满足 |
 
-有 `filter` 且依赖 `should` 命中时，务必显式 `->minimumShouldMatch(1)`。
+`must`/`filter` 与 `should` 共存且没写 `minimum_should_match` 时，ES 把它默认成 0，
+`should` 就只影响打分、完全不参与过滤。这会让 `->where(...)->orWhere(...)` 静默少返回数据，
+因此构建期会直接抛 `InvalidArgumentException`。两种表态方式：
+
+```php
+// 要 OR 语义：把 orWhere 放进只含 orWhere 的独立闭包
+$qb->where('status', 1)->where(function ($q) {
+    $q->orWhere('group', 'A')->orWhere('group', 'B');
+});
+
+// 要 should 只做打分加权：显式声明
+$qb->where('status', 1)->orWhere('name_cn', 'match', '沙发')->minimumShouldMatch(0);
+```
+
+配合 `filter` 使用扁平 `should` 时，同样需要显式 `->minimumShouldMatch(1)`（见 `QueryRecipes::nestedOrQuery`）。
 
 ---
 

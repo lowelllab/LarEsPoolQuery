@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased — 2026-08-03（发布准备）
+
+### Changed（破坏性）
+- **最低要求提升到 PHP 8.2 与 Laravel 11**：`illuminate/*` 收敛为 `^11.0|^12.0`。原因是 PHP 8.1 只能搭配 `orchestra/testbench` 8.x → `laravel/framework ^10`，而 Laravel 10 已 EOL、全部版本被 Composer 安全公告拦截，CI 的 PHP 8.1 job 连依赖都装不上。与其保留一个装不上也测不了的兼容性声明，不如对齐仍在维护的版本线
+- CI 单测矩阵改为 PHP 8.2 / 8.3 / 8.4
+
+### Fixed
+- README 与 `examples/USAGE.md` 的入门示例本身就是 `where()->orWhere()` 写法，会被新增的歧义守卫拦下；已改为正确写法并补上 OR 语义的说明
+
+### Added
+- `LICENSE`（MIT，与 `composer.json` 的声明对齐）
+- `.gitattributes`：统一 LF 换行，并把 `tests/` `scripts/` `spec/` `examples/` `.github/` 等排除出 composer dist 包
+- `composer.json` 补 `homepage` 与 `support`，指向 GitHub 仓库
+- `composer.json` 补声明此前只靠 elasticsearch-php 传递带入的直接依赖：`php-http/discovery`、`psr/http-client`、`psr/http-message`（`src/Client/*` 直接 use 了它们的类）
+
 ## Unreleased — 2026-08-03（深度测试修复）
 
 312 行真实数据（MySQL → ES）对账测试发现并修复：
