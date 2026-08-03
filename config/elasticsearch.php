@@ -1,0 +1,47 @@
+<?php
+
+return [
+    // 由 ServiceProvider 在解析 default_index 时自动前置（default_index 已含前缀时不重复拼接）
+    'prefix' => env('ES_INDEX_PREFIX', ''),
+    'default_index' => env('ES_DEFAULT_INDEX', 'products'),
+
+    'client' => [
+        // Comma-separated seed nodes, e.g. http://es1:9200,http://es2:9200,http://es3:9200
+        'hosts' => array_values(array_filter(array_map('trim', explode(',', env('ES_HOSTS', 'http://127.0.0.1:9200'))))),
+        'username' => env('ES_USERNAME'),
+        'password' => env('ES_PASSWORD'),
+        'ssl_verification' => filter_var(env('ES_SSL_VERIFICATION', true), FILTER_VALIDATE_BOOLEAN),
+        // null/empty => auto = max(count(hosts), 1) for cross-node failover retries
+        'retries' => env('ES_RETRIES') !== null && env('ES_RETRIES') !== '' ? (int) env('ES_RETRIES') : null,
+
+        'node_pool' => [
+            // Ping dead nodes (HEAD /) and bring them back into rotation when online
+            'resurrect' => filter_var(env('ES_NODE_RESURRECT', true), FILTER_VALIDATE_BOOLEAN),
+            // ES PHP 7.x native sniff-on-start / SniffingConnectionPool
+            'sniff_on_start' => filter_var(env('ES_SNIFF_ON_START', false), FILTER_VALIDATE_BOOLEAN),
+            // ES PHP 8.x soft sniff via GET /_nodes/http; 0 = disabled; seconds between refreshes
+            'sniff_interval' => (int) env('ES_SNIFF_INTERVAL', 0),
+        ],
+    ],
+
+    'query_builder' => [
+        'log_queries' => filter_var(env('ES_LOG_QUERIES', false), FILTER_VALIDATE_BOOLEAN),
+        'throw_exceptions' => filter_var(env('ES_THROW_EXCEPTIONS', true), FILTER_VALIDATE_BOOLEAN),
+        'cache_enabled' => filter_var(env('ES_CACHE_ENABLED', false), FILTER_VALIDATE_BOOLEAN),
+        // 基准 TTL：default 策略下复杂查询用该值、简单查询用 6 倍；custom 策略直接使用该值
+        'cache_ttl' => (int) env('ES_CACHE_TTL', 300),
+        'cache_prefix' => env('ES_CACHE_PREFIX', 'es_query_'),
+        'cache_strategy' => env('ES_CACHE_STRATEGY', 'default'),
+        'cache_full_result_threshold' => (int) env('ES_CACHE_FULL_RESULT_THRESHOLD', 1000),
+        'cache_retry_max' => (int) env('ES_CACHE_RETRY_MAX', 3),
+        'cache_retry_delay' => (int) env('ES_CACHE_RETRY_DELAY', 200000),
+        'lock_ttl_factor' => (float) env('ES_LOCK_TTL_FACTOR', 1.5),
+        'max_result_window' => (int) env('ES_MAX_RESULT_WINDOW', 10000),
+        'expected_version' => env('ES_EXPECTED_VERSION', null),
+        // 跳过构造时的 info + getMapping 往返（子查询自动开启；宿主一般保持 false）
+        'skip_bootstrap' => filter_var(env('ES_SKIP_BOOTSTRAP', false), FILTER_VALIDATE_BOOLEAN),
+        // like/wildcard 打在 text 的 keyword 子字段上（analyzed text 上的 wildcard 基本无效）
+        'like_prefers_keyword_subfield' => filter_var(env('ES_LIKE_PREFERS_KEYWORD_SUBFIELD', true), FILTER_VALIDATE_BOOLEAN),
+        'force_minimum_should_match' => filter_var(env('ES_FORCE_MINIMUM_SHOULD_MATCH', true), FILTER_VALIDATE_BOOLEAN),
+    ],
+];

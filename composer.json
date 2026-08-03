@@ -1,0 +1,59 @@
+{
+    "name": "lowell/laravel-es-query-builder",
+    "description": "Laravel-style Elasticsearch query builder with DSL generation, pagination, caching and dual client (7.x/8.x) support",
+    "type": "library",
+    "license": "MIT",
+    "authors": [
+        {
+            "name": "lowell-黄威",
+            "email": "13226431320@163.com"
+        }
+    ],
+    "require": {
+        "php": "^8.1",
+        "illuminate/cache": "^9.0|^10.0|^11.0|^12.0",
+        "illuminate/pagination": "^9.0|^10.0|^11.0|^12.0",
+        "illuminate/support": "^9.0|^10.0|^11.0|^12.0",
+        "psr/log": "^1.0|^2.0|^3.0"
+    },
+    "require-dev": {
+        "elasticsearch/elasticsearch": "^8.15",
+        "mockery/mockery": "^1.6",
+        "orchestra/testbench": "^8.0|^9.0|^10.0",
+        "phpunit/phpunit": "^10.5|^11.0"
+    },
+    "suggest": {
+        "elasticsearch/elasticsearch": "Required at runtime. Install ^7.17 for ES 7.x clusters or ^8.0 for ES 8.x clusters."
+    },
+    "autoload": {
+        "psr-4": {
+            "Lowell\\EsQueryBuilder\\": "src/"
+        }
+    },
+    "autoload-dev": {
+        "psr-4": {
+            "Lowell\\EsQueryBuilder\\Tests\\": "tests/"
+        }
+    },
+    "extra": {
+        "laravel": {
+            "providers": [
+                "Lowell\\EsQueryBuilder\\Providers\\EsQueryBuilderServiceProvider"
+            ]
+        }
+    },
+    "scripts": {
+        "test": "phpunit",
+        "test:unit": "phpunit --testsuite Unit",
+        "test:integration": "phpunit --testsuite Integration",
+        "test:e2e": "php scripts/e2e-seed-and-test.php"
+    },
+    "minimum-stability": "stable",
+    "prefer-stable": true,
+    "config": {
+        "sort-packages": true,
+        "allow-plugins": {
+            "php-http/discovery": true
+        }
+    }
+}

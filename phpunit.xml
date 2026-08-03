@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<phpunit xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:noNamespaceSchemaLocation="vendor/phpunit/phpunit/phpunit.xsd"
+         bootstrap="vendor/autoload.php"
+         colors="true"
+         cacheDirectory=".phpunit.cache">
+    <testsuites>
+        <testsuite name="Unit">
+            <directory>tests/Unit</directory>
+        </testsuite>
+        <testsuite name="Integration">
+            <directory>tests/Integration</directory>
+        </testsuite>
+    </testsuites>
+    <source>
+        <include>
+            <directory>src</directory>
+        </include>
+    </source>
+    <php>
+        <env name="APP_ENV" value="testing"/>
+        <env name="ES_HOSTS" value="http://127.0.0.1:9200"/>
+        <env name="ES_USERNAME" value="elastic"/>
+        <!-- Prefer loading password from .env.testing via TestCase; leave empty here -->
+        <env name="ES_PASSWORD" value=""/>
+        <env name="ES_SSL_VERIFICATION" value="false"/>
+        <!-- Integration/E2E are opt-in: export ES_INTEGRATION=1 (and ES_PASSWORD) to enable -->
+        <env name="ES_INTEGRATION" value="0"/>
+    </php>
+</phpunit>

@@ -1,0 +1,12 @@
+/vendor/
+/composer.lock
+/.phpunit.cache/
+/phpunit.xml.bak
+/.env
+/.env.testing
+/.idea/
+/.vscode/
+*.log
+.phpunit.result.cache
+/coverage/
+/storage-test-*.txt

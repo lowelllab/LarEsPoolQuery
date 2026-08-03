@@ -1,0 +1,65 @@
+{
+  "settings": {
+    "number_of_shards": 1,
+    "number_of_replicas": 0
+  },
+  "mappings": {
+    "properties": {
+      "id": { "type": "integer" },
+      "uniqid": {
+        "type": "text",
+        "fields": { "keyword": { "type": "keyword" } }
+      },
+      "parent_uniqid": { "type": "keyword" },
+      "name_cn": { "type": "text" },
+      "name_en": { "type": "text" },
+      "status": { "type": "integer" },
+      "basic_dept_id": { "type": "integer" },
+      "category_id": { "type": "integer" },
+      "supply_info": { "type": "keyword" },
+      "supply_uniqid": { "type": "keyword" },
+      "group": { "type": "keyword" },
+      "deleted_at": {
+        "type": "date",
+        "format": "yyyy-MM-dd HH:mm:ss||strict_date_optional_time||epoch_millis"
+      },
+      "created_at": {
+        "type": "date",
+        "format": "yyyy-MM-dd HH:mm:ss||strict_date_optional_time||epoch_millis"
+      },
+      "product_param": {
+        "type": "nested",
+        "properties": {
+          "type": { "type": "integer" },
+          "name_cn": {
+            "type": "text",
+            "fields": { "keyword": { "type": "keyword" } }
+          },
+          "value_cn": {
+            "type": "text",
+            "fields": { "keyword": { "type": "keyword" } }
+          },
+          "value_en": {
+            "type": "text",
+            "fields": { "keyword": { "type": "keyword" } }
+          }
+        }
+      },
+      "product_attr": {
+        "type": "nested",
+        "properties": {
+          "name_cn": { "type": "text" },
+          "options_cn": { "type": "text" },
+          "options_en": { "type": "text" }
+        }
+      },
+      "prices": {
+        "type": "nested",
+        "properties": {
+          "profit": { "type": "float" },
+          "salesPrice": { "type": "float" }
+        }
+      }
+    }
+  }
+}
