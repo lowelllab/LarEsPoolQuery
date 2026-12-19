@@ -4,10 +4,10 @@ namespace Lowell\EsQueryBuilder\Client;
 
 use Elastic\Transport\NodePool\Node;
 use Elastic\Transport\NodePool\Resurrect\ResurrectInterface;
-use Exception;
 use Http\Discovery\Psr17FactoryDiscovery;
 use Psr\Http\Client\ClientInterface;
 use Psr\Http\Message\RequestFactoryInterface;
+use Throwable;
 
 /**
  * Ping dead nodes with HEAD / and optional Basic Auth (official ElasticsearchResurrect has no auth).
@@ -26,18 +26,18 @@ class BasicAuthElasticsearchResurrect implements ResurrectInterface
 
     public function ping(Node $node): bool
     {
-        $request = $this->getRequestFactory()->createRequest('HEAD', $node->getUri());
-        if ($this->username !== null && $this->password !== null) {
-            $request = $request->withHeader(
-                'Authorization',
-                'Basic ' . base64_encode($this->username . ':' . $this->password)
-            );
-        }
-
         try {
+            $request = $this->getRequestFactory()->createRequest('HEAD', $node->getUri());
+            if ($this->username !== null && $this->password !== null) {
+                $request = $request->withHeader(
+                    'Authorization',
+                    'Basic ' . base64_encode($this->username . ':' . $this->password)
+                );
+            }
+
             $response = $this->getClient()->sendRequest($request);
             return $response->getStatusCode() === 200;
-        } catch (Exception $e) {
+        } catch (Throwable) {
             return false;
         }
     }

@@ -2,32 +2,40 @@
 
 namespace Lowell\EsQueryBuilder\Client;
 
+use Elastic\Elasticsearch\Client as ModernClient;
+use Elasticsearch\Client as LegacyClient;
 use InvalidArgumentException;
 use Lowell\EsQueryBuilder\Contracts\EsClientInterface;
 
 /**
  * Builds a version-aware EsClientInterface from hosts/auth or an existing vendor client.
  *
- * Cluster resilience (8.x):
+ * Cluster resilience (8.x and 9.x):
  * - retries default to host count (failover across nodes)
  * - resurrect=true uses HEAD / ping to bring dead nodes back
  * - sniff_interval>0 refreshes node list via GET /_nodes/http
  *
- * Cluster resilience (7.x):
+ * Cluster resilience (7.17):
  * - setRetries + optional sniffOnStart / SniffingConnectionPool when available
  */
 class EsClientFactory
 {
+    private const ADAPTERS = [
+        7 => Elasticsearch7Adapter::class,
+        8 => Elasticsearch8Adapter::class,
+        9 => Elasticsearch9Adapter::class,
+    ];
+
     /**
      * @param array{
      *     hosts?: list<string>,
      *     username?: string|null,
      *     password?: string|null,
-     *     ssl_verification?: bool,
-     *     retries?: int|null,
+     *     ssl_verification?: bool|string,
+     *     retries?: int|string|null,
      *     node_pool?: array{
-     *         resurrect?: bool,
-     *         sniff_on_start?: bool,
+     *         resurrect?: bool|string,
+     *         sniff_on_start?: bool|string,
      *         sniff_interval?: int
      *     }
      * } $config
@@ -41,30 +49,25 @@ class EsClientFactory
 
         $username = $config['username'] ?? null;
         $password = $config['password'] ?? null;
-        $sslVerification = $config['ssl_verification'] ?? true;
+        $sslVerification = filter_var($config['ssl_verification'] ?? true, FILTER_VALIDATE_BOOLEAN, FILTER_NULL_ON_FAILURE);
+        if ($sslVerification === null) {
+            throw new InvalidArgumentException('ssl_verification must be a boolean.');
+        }
         $nodePoolCfg = $config['node_pool'] ?? [];
-        $resurrect = (bool) ($nodePoolCfg['resurrect'] ?? true);
-        $sniffOnStart = (bool) ($nodePoolCfg['sniff_on_start'] ?? false);
-        $sniffInterval = (int) ($nodePoolCfg['sniff_interval'] ?? 0);
-
         $retries = $config['retries'] ?? null;
-        if ($retries === null || $retries === '' || (int) $retries < 0) {
-            $retries = max(count($hosts), 1);
+        $retries = self::resolveRetries($retries === null || $retries === '' ? null : (int) $retries, $hosts);
+
+        $adapter = self::adapterClass();
+        if ($adapter === Elasticsearch7Adapter::class) {
+            $sniffOnStart = filter_var($nodePoolCfg['sniff_on_start'] ?? false, FILTER_VALIDATE_BOOLEAN);
+            $client = self::buildV7($hosts, $username, $password, $sslVerification, $retries, $sniffOnStart);
         } else {
-            $retries = (int) $retries;
+            $resurrect = filter_var($nodePoolCfg['resurrect'] ?? true, FILTER_VALIDATE_BOOLEAN);
+            $sniffInterval = (int) ($nodePoolCfg['sniff_interval'] ?? 0);
+            $client = self::buildModern($hosts, $username, $password, $sslVerification, $retries, $resurrect, $sniffInterval);
         }
 
-        if (class_exists(\Elastic\Elasticsearch\ClientBuilder::class)) {
-            return self::buildV8($hosts, $username, $password, $sslVerification, $retries, $resurrect, $sniffInterval);
-        }
-
-        if (class_exists(\Elasticsearch\ClientBuilder::class)) {
-            return self::buildV7($hosts, $username, $password, $sslVerification, $retries, $sniffOnStart);
-        }
-
-        throw new InvalidArgumentException(
-            'No elasticsearch-php client found. Install elasticsearch/elasticsearch ^7.17 or ^8.0.'
-        );
+        return new $adapter($client);
     }
 
     /**
@@ -76,19 +79,68 @@ class EsClientFactory
             return $client;
         }
 
-        if (class_exists(\Elastic\Elasticsearch\Client::class) && $client instanceof \Elastic\Elasticsearch\Client) {
-            return new Elasticsearch8Adapter($client);
-        }
-
-        if (class_exists(\Elasticsearch\Client::class) && $client instanceof \Elasticsearch\Client) {
-            return new Elasticsearch7Adapter($client);
-        }
-
-        throw new InvalidArgumentException('Unsupported Elasticsearch client instance: ' . get_class($client));
+        $adapter = self::adapterClass($client);
+        return new $adapter($client);
     }
 
     /**
-     * Resolve retries the same way as fromConfig (for tests/docs).
+     * SDK major for the bundled adapters. Custom clients need not expose a vendor SDK.
+     */
+    public static function sdkMajor(EsClientInterface $client): ?int
+    {
+        foreach (self::ADAPTERS as $major => $adapter) {
+            if ($client instanceof $adapter) {
+                return $major;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * 8.x / 9.x 共用类名。以实际加载的官方 Client::VERSION 分流，避免联网或依赖服务端版本。
+     *
+     * @return class-string<EsClientInterface>
+     */
+    private static function adapterClass(?object $client = null): string
+    {
+        foreach ([ModernClient::class, LegacyClient::class] as $sdk) {
+            if ($client === null ? !class_exists($sdk) : !($client instanceof $sdk)) {
+                continue;
+            }
+
+            $version = defined($sdk . '::VERSION') ? $sdk::VERSION : '';
+            return self::adapterForVersion($version);
+        }
+
+        if ($client !== null) {
+            throw new InvalidArgumentException('Unsupported Elasticsearch client instance: ' . get_class($client));
+        }
+        throw new InvalidArgumentException(
+            'No elasticsearch-php client found. Install elasticsearch/elasticsearch ^7.17, ^8.0 or ^9.0.'
+        );
+    }
+
+    /**
+     * @internal
+     * @return class-string<EsClientInterface>
+     */
+    public static function adapterForVersion(string $version): string
+    {
+        if (preg_match('/^v?(\d+)\.(\d+)\.\d+(?:[-+][0-9A-Za-z.-]+)?$/D', $version, $match)) {
+            $major = (int) $match[1];
+            if (isset(self::ADAPTERS[$major]) && ($major !== 7 || $match[2] === '17')) {
+                return self::ADAPTERS[$major];
+            }
+        }
+
+        throw new InvalidArgumentException(sprintf(
+            'Unsupported elasticsearch/elasticsearch SDK version "%s". Expected 7.17.x, 8.x or 9.x.',
+            $version === '' ? 'unknown' : $version
+        ));
+    }
+
+    /**
+     * Default to one retry per seed host, preserving an explicit zero.
      *
      * @param list<string> $hosts
      */
@@ -100,7 +152,7 @@ class EsClientFactory
         return $retries;
     }
 
-    private static function buildV8(
+    private static function buildModern(
         array $hosts,
         ?string $username,
         ?string $password,
@@ -108,7 +160,7 @@ class EsClientFactory
         int $retries,
         bool $resurrect,
         int $sniffInterval
-    ): EsClientInterface {
+    ): ModernClient {
         $resurrectImpl = $resurrect
             ? new BasicAuthElasticsearchResurrect($username, $password, $sslVerification)
             : new \Elastic\Transport\NodePool\Resurrect\NoResurrect();
@@ -124,7 +176,6 @@ class EsClientFactory
 
         $builder = \Elastic\Elasticsearch\ClientBuilder::create()
             ->setHosts($hosts)
-            ->setRetries($retries)
             ->setSSLVerification($sslVerification)
             ->setNodePool($nodePool);
 
@@ -132,7 +183,10 @@ class EsClientFactory
             $builder->setBasicAuthentication($username, $password);
         }
 
-        return new Elasticsearch8Adapter($builder->build());
+        $client = $builder->build();
+        // 8.x / 9.x ClientBuilder 将 retries=0 当成未配置，构造后直接在 Transport 上设置。
+        $client->getTransport()->setRetries($retries);
+        return $client;
     }
 
     private static function buildV7(
@@ -142,13 +196,13 @@ class EsClientFactory
         bool $sslVerification,
         int $retries,
         bool $sniffOnStart
-    ): EsClientInterface {
+    ): LegacyClient {
         $builder = \Elasticsearch\ClientBuilder::create()
             ->setHosts($hosts)
             ->setRetries($retries)
             ->setSSLVerification($sslVerification);
 
-        if ($username !== null && $password !== null && method_exists($builder, 'setBasicAuthentication')) {
+        if ($username !== null && $password !== null) {
             $builder->setBasicAuthentication($username, $password);
         }
 
@@ -161,6 +215,6 @@ class EsClientFactory
             $builder->setConnectionPool(\Elasticsearch\ConnectionPool\SniffingConnectionPool::class, []);
         }
 
-        return new Elasticsearch7Adapter($builder->build());
+        return $builder->build();
     }
 }

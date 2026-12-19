@@ -5,7 +5,7 @@ namespace Lowell\EsQueryBuilder\Client;
 use Lowell\EsQueryBuilder\Contracts\EsClientInterface;
 
 /**
- * Adapter for elasticsearch-php 7.x (Elasticsearch\Client).
+ * Adapter for elasticsearch-php 7.17 (Elasticsearch\Client).
  */
 class Elasticsearch7Adapter implements EsClientInterface
 {

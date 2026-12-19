@@ -1,14 +1,6 @@
 <?php
 
-$path = dirname(__DIR__) . '/.env.testing';
-foreach (file($path, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES) as $line) {
-    $line = trim($line);
-    if ($line === '' || str_starts_with($line, '#') || !str_contains($line, '=')) {
-        continue;
-    }
-    [$k, $v] = explode('=', $line, 2);
-    putenv(trim($k) . '=' . trim($v, " \t\"'"));
-}
+require __DIR__ . '/load-env.php';
 
 require dirname(__DIR__) . '/vendor/autoload.php';
 
@@ -22,7 +14,8 @@ $client = EsClientFactory::fromConfig([
 ]);
 
 $raw = $client->raw();
-$cat = $raw->cat()->indices(['format' => 'json'])->asArray();
+$cat = $raw->cat()->indices(['format' => 'json']);
+$cat = is_array($cat) ? $cat : $cat->asArray();
 echo "=== INDICES ===\n";
 foreach ($cat as $row) {
     echo ($row['index'] ?? '?'), "\t", ($row['docs.count'] ?? '?'), "\t", ($row['store.size'] ?? '?'), "\n";

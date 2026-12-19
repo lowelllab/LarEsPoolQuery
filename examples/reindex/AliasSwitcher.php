@@ -9,7 +9,7 @@ namespace Examples\Reindex;
  */
 final class AliasSwitcher
 {
-    /** @param object $client 官方 ES Client（7/8） */
+    /** @param object $client 官方 ES Client（7.17/8/9） */
     public function __construct(
         private object $client,
     ) {

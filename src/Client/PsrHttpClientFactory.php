@@ -2,33 +2,29 @@
 
 namespace Lowell\EsQueryBuilder\Client;
 
-use Http\Discovery\Psr18ClientDiscovery;
+use GuzzleHttp\Client;
 use Psr\Http\Client\ClientInterface;
 
 /**
  * 为探活 / 软嗅探构造 PSR-18 客户端。
  *
- * 官方 Transport 的 ping 与 /_nodes/http 请求不走主客户端，
- * 若不显式传递 TLS 策略，自签证书集群会出现「查询正常但节点探活/嗅探全失败」。
+ * ES 9 的内置 HTTP 客户端不一定能被 PSR-18 自动发现。
+ * 显式使用 Guzzle，让嗅探与故障节点恢复都能设置超时和 TLS 验证策略。
  */
 final class PsrHttpClientFactory
 {
-    /**
-     * @param float $timeoutSeconds 0 表示不设限；探活/嗅探必须设限，否则不可达地址会阻塞 nextNode()
-     */
-    public static function make(bool $sslVerification, float $timeoutSeconds = 0.0): ClientInterface
+    private const DEFAULT_TIMEOUT_SECONDS = 2.0;
+
+    public static function make(bool $sslVerification, float $timeoutSeconds = self::DEFAULT_TIMEOUT_SECONDS): ClientInterface
     {
-        $needsOptions = !$sslVerification || $timeoutSeconds > 0;
+        // Guzzle 中 0 表示无限等待，不能阻塞节点选择。
+        $timeout = $timeoutSeconds > 0 ? $timeoutSeconds : self::DEFAULT_TIMEOUT_SECONDS;
 
-        if ($needsOptions && class_exists(\GuzzleHttp\Client::class)) {
-            $options = ['verify' => $sslVerification, 'http_errors' => false];
-            if ($timeoutSeconds > 0) {
-                $options['timeout'] = $timeoutSeconds;
-                $options['connect_timeout'] = $timeoutSeconds;
-            }
-            return new \GuzzleHttp\Client($options);
-        }
-
-        return Psr18ClientDiscovery::find();
+        return new Client([
+            'verify' => $sslVerification,
+            'http_errors' => false,
+            'timeout' => $timeout,
+            'connect_timeout' => $timeout,
+        ]);
     }
 }

@@ -8,6 +8,7 @@ use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Log;
 use InvalidArgumentException;
+use Lowell\EsQueryBuilder\Client\EsClientFactory;
 use Lowell\EsQueryBuilder\Contracts\EsClientInterface;
 use Lowell\EsQueryBuilder\Util\EsQueryString;
 use Psr\Log\LoggerInterface;
@@ -26,7 +27,6 @@ class EsQueryBuilderIntegrated
     /**
      * @author lowell-黄威
      * @email 13226431320@163.com
-     * @note ES-Version: 7.17.10+php7.4+mysql5.7版本
      * must（必须满足）、should（满足任一即可，加分项）、filter（过滤，不影响评分）、must_not（必须不满足）
      * DSL 使用了must 文档内必须满足must内所有条件，才会返回文档
      * DSL 使用了should 包含嵌套查询-表示除了must内的条件，可选在should中匹配
@@ -302,6 +302,15 @@ class EsQueryBuilderIntegrated
             $esVersion = $versionResponse['version']['number'] ?? '';
             if (!empty($esVersion)) {
                 $this->health = true;
+                // 复用现有 info 响应。滚动升级期间允许相邻主版本暂时共存。
+                $sdkMajor = EsClientFactory::sdkMajor($this->client);
+                if ($sdkMajor !== null && preg_match('/^(\d+)\./', $esVersion, $matches)
+                    && (int) $matches[1] !== $sdkMajor) {
+                    Log::warning('Elasticsearch PHP client and server major versions differ', [
+                        'client_major' => $sdkMajor,
+                        'server_version' => $esVersion,
+                    ]);
+                }
             }
             $expected = $this->config['expected_version'] ?? null;
             if (!empty($expected) && !empty($esVersion) && version_compare($esVersion, (string) $expected, '!=')) {

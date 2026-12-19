@@ -135,7 +135,8 @@ $validate = $client->raw()->indices()->validateQuery([
     'index' => $index,
     'body' => ['query' => $dsl2['query']],
     'explain' => true,
-])->asArray();
+]);
+$validate = is_array($validate) ? $validate : $validate->asArray();
 
 echo "\n========== V2 validate/query ==========\n";
 echo json_encode($validate, JSON_UNESCAPED_UNICODE | JSON_PRETTY_PRINT), "\n";

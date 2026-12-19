@@ -11,7 +11,7 @@
 | 范围内 | 范围外（宿主自建） |
 |--------|-------------------|
 | 链式拼装 ES bool DSL 并执行 search/count | MySQL 读写、CDC、定时全量/增量同步 |
-| 7.x / 8.x 客户端适配、分页、结果缓存 | 索引生命周期、ILM、别名切换流水线 |
+| 7.17 / 8.x / 9.x 客户端适配、分页、结果缓存 | 索引生命周期、ILM、别名切换流水线 |
 | nested / filter / match 等查询语义 | 自定义 analyzer、同义词、IK 安装与调参 |
 | 与 Laravel Cache / Pagination 集成 | 业务权限、多租户隔离、审计 |
 
@@ -63,8 +63,8 @@
 
 ### 运行环境边界
 
-- PHP ^8.1；Laravel illuminate ^9–^12（Cache/Pagination/Support）。
-- 集群：ES 7.17+ / 8.x；客户端 `elasticsearch/elasticsearch` **7 或 8 二选一**。
+- PHP ^8.2，Laravel Illuminate 11 / 12（Cache、Pagination、Support）。
+- ES 7.17、8.x、9.x 共用本包。宿主应显式约束一个与集群匹配的 `elasticsearch/elasticsearch` 版本，详见[安装说明](../README.md#安装)。
 - 密钥只来自环境变量 / `.env` / `.env.testing`，禁止写入仓库。
 - Integration / E2E 无密码或 `ES_INTEGRATION=0` 时应 skip，不得当失败。
 

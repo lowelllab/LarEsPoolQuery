@@ -7,7 +7,6 @@ use Elastic\Transport\NodePool\NodePoolInterface;
 use Elastic\Transport\NodePool\Resurrect\ResurrectInterface;
 use Elastic\Transport\NodePool\Selector\RoundRobin;
 use Elastic\Transport\NodePool\SimpleNodePool;
-use Exception;
 use Http\Discovery\Psr17FactoryDiscovery;
 use Psr\Http\Client\ClientInterface;
 use Psr\Http\Message\RequestFactoryInterface;
@@ -16,15 +15,10 @@ use Throwable;
 
 /**
  * Wraps SimpleNodePool and periodically refreshes hosts via GET /_nodes/http.
- * ES PHP 8.x has no native sniffing; this provides soft cluster discovery from seed hosts.
+ * Provides soft cluster discovery from seed hosts for elasticsearch-php 8.x and 9.x.
  */
 class SniffingNodePool implements NodePoolInterface
 {
-    /**
-     * 嗅探与可达性探测的超时上限（秒）。不设限时一个黑洞地址能把 nextNode() 阻塞到 curl 默认超时。
-     */
-    private const PROBE_TIMEOUT_SECONDS = 2.0;
-
     private SimpleNodePool $pool;
     private array $seedHosts = [];
     private int $lastSniffAt = 0;
@@ -72,7 +66,7 @@ class SniffingNodePool implements NodePoolInterface
         foreach ($candidates as $seed) {
             try {
                 $hosts = $this->fetchHttpHosts($seed);
-            } catch (Exception $e) {
+            } catch (Throwable) {
                 continue;
             }
 
@@ -204,7 +198,7 @@ class SniffingNodePool implements NodePoolInterface
     {
         if ($this->httpClient === null) {
             // 嗅探必须与主客户端使用同一 TLS 策略，并且必须设超时
-            $this->httpClient = PsrHttpClientFactory::make($this->sslVerification, self::PROBE_TIMEOUT_SECONDS);
+            $this->httpClient = PsrHttpClientFactory::make($this->sslVerification);
         }
         return $this->httpClient;
     }

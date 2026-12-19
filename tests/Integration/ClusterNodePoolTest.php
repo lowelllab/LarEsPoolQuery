@@ -2,24 +2,21 @@
 
 namespace Lowell\EsQueryBuilder\Tests\Integration;
 
+use Elasticsearch\Client as LegacyClient;
+use Elasticsearch\Connections\ConnectionInterface;
 use Lowell\EsQueryBuilder\Client\EsClientFactory;
 use Lowell\EsQueryBuilder\Client\SniffingNodePool;
 use Lowell\EsQueryBuilder\Tests\TestCase;
-use ReflectionObject;
 
 class ClusterNodePoolTest extends TestCase
 {
-    public function test_resurrect_and_sniff_pool_can_talk_to_cluster(): void
+    public function test_client_node_pool_can_talk_to_cluster(): void
     {
         if (!$this->integrationEnabled()) {
             $this->markTestSkipped('Set ES_INTEGRATION=1 and ES_PASSWORD in .env.testing');
         }
-        if (!class_exists(\Elastic\Elasticsearch\ClientBuilder::class)) {
-            // 软嗅探节点池是 8.x 传输层特性，7.x 走 sniff_on_start
-            $this->markTestSkipped('elasticsearch-php 8.x not installed');
-        }
 
-        $client = EsClientFactory::fromConfig([
+        $config = [
             'hosts' => [getenv('ES_HOSTS') ?: 'http://127.0.0.1:9200'],
             'username' => getenv('ES_USERNAME') ?: 'elastic',
             'password' => getenv('ES_PASSWORD'),
@@ -29,21 +26,32 @@ class ClusterNodePoolTest extends TestCase
                 'resurrect' => true,
                 'sniff_interval' => 1,
             ],
-        ]);
+        ];
+        $client = EsClientFactory::fromConfig($config);
 
         $info = $client->info();
         $this->assertNotEmpty($info['version']['number'] ?? null);
 
-        // Force sniff path then request again
         $raw = $client->raw();
-        $ref = new ReflectionObject($raw);
-        $transportProp = $ref->getProperty('transport');
-        $transportProp->setAccessible(true);
-        $pool = $transportProp->getValue($raw)->getNodePool();
-        $this->assertInstanceOf(SniffingNodePool::class, $pool);
-        $pool->resetSniffTimer();
+        if ($raw instanceof LegacyClient) {
+            // 7.x 使用原生连接池，sniff_interval 仅适用于 8.x/9.x。
+            $this->assertInstanceOf(ConnectionInterface::class, $raw->transport->getLastConnection());
+        } else {
+            $pool = $raw->getTransport()->getNodePool();
+            $this->assertInstanceOf(SniffingNodePool::class, $pool);
+            $pool->resetSniffTimer();
+
+            // 单独用固定的种子节点验证真实 HEAD / 探活，避免定时嗅探换池掩盖探活失败。
+            $config['node_pool']['sniff_interval'] = 0;
+            $fixed = EsClientFactory::fromConfig($config);
+            $node = $fixed->raw()->getTransport()->getNodePool()->nextNode();
+            $node->markAlive(false);
+            $this->assertSame($info['cluster_name'], $fixed->info()['cluster_name']);
+            $this->assertTrue($node->isAlive());
+        }
 
         $info2 = $client->info();
-        $this->assertNotEmpty($info2['cluster_name'] ?? null);
+        $this->assertNotEmpty($info['cluster_name'] ?? null);
+        $this->assertSame($info['cluster_name'], $info2['cluster_name'] ?? null);
     }
 }

@@ -1,15 +1,28 @@
 # lowell/laravel-es-query-builder
 
-Laravel 风格 Elasticsearch 查询构建器：链式 DSL、分页（from/size / search_after / scroll）、缓存、nested；通过适配层同时支持 elasticsearch-php **7.x** 与 **8.x**。
+Laravel 风格的 Elasticsearch 查询构建器，支持链式 DSL、分页（from/size、search_after、scroll）、缓存和 nested 查询。ES **7.17、8.x、9.x** 共用查询 API。
 
 ## 安装
 
 ```bash
-composer require lowell/laravel-es-query-builder
-composer require elasticsearch/elasticsearch:^8.15
-# ES 7 集群：composer require elasticsearch/elasticsearch:^7.17
+# 按集群版本选择一条安装命令，示例分别对应 ES 9.6、8.19、7.17
+composer require lowell/laravel-es-query-builder "elasticsearch/elasticsearch:9.6.*"
+# composer require lowell/laravel-es-query-builder "elasticsearch/elasticsearch:8.19.*"
+# composer require lowell/laravel-es-query-builder "elasticsearch/elasticsearch:7.17.*"
 php artisan vendor:publish --tag=es-query-builder-config
 ```
+
+要求 PHP ^8.2、Illuminate 11 或 12。官方客户端和 Guzzle 均为运行依赖。**已有应用升级前请在宿主的 `composer.json` 中明确约束客户端版本**，否则 Composer 可能选择比当前集群更新的主版本。建议与服务端主、次版本对齐，部署时使用宿主的 `composer.lock`。
+
+| 服务端 | 官方客户端 | 适配器 | 节点管理 |
+|---|---|---|---|
+| 7.17.x | 7.17.x | `Elasticsearch7Adapter` | 原生连接池，可开启启动嗅探 |
+| 8.x | 8.x | `Elasticsearch8Adapter` | 轮询、探活、可选定期嗅探 |
+| 9.x | 9.x | `Elasticsearch9Adapter` | 与 8.x 共用响应处理和节点管理 |
+
+`EsClientFactory::fromConfig()` 和 `wrap()` 根据实际加载的官方 `Client::VERSION` 选择适配器，遇到未知版本会报错。一个 Composer 安装只选择一个官方客户端版本。`wrap()` 也接受自定义 `EsClientInterface` 实例并原样返回。
+
+构建器默认读取一次集群信息。若服务端和客户端主版本不同，会记录警告以便排查滚动升级。此检查不额外发请求，也不会自动更换客户端。若服务端拒绝该版本的请求，可能在返回版本信息前就报错。正式部署按上表配对。
 
 ## 快速使用
 
@@ -35,7 +48,7 @@ $products = (new EsQueryBuilderIntegrated($client, 'products'))
 |-------------|------|
 | `force_minimum_should_match`（默认 true） | **仅** should（无 must/filter/must_not）且 msm 缺失/0 时强制为 1 |
 | should 语义歧义拦截 | must/filter 与 should 共存且未显式设 msm 时抛 `InvalidArgumentException`。ES 在这种组合下把 msm 默认成 0，should 只影响打分、不参与过滤——`where()->orWhere()` 会静默少返回数据。见下方「OR 查询的正确写法」 |
-| `expected_version` | 可选；非空时版本不一致才 warning |
+| `expected_version` | 可选，额外检查服务端的完整版本号，和期望值不符时告警 |
 | `skip_bootstrap` | 跳过 info+mapping（测试/子查询） |
 | `elasticsearch.prefix` | 容器解析 `default_index` 时自动前置；名字已带前缀则不重复拼接 |
 | `cache_ttl` | default 策略的基准：复杂查询 = 基准，简单查询 = 6 倍；`cache_strategy=custom` 时直接使用 |
@@ -103,7 +116,7 @@ ES_HOSTS=http://es1:9200,http://es2:9200,http://es3:9200
 # 留空则 retries = 节点数（跨节点重试）
 # ES_RETRIES=3
 ES_NODE_RESURRECT=true
-# ES 8.x：每隔 N 秒通过 /_nodes/http 刷新节点列表；0=关闭（默认，建议保持）
+# ES 8.x / 9.x 每隔 N 秒通过 /_nodes/http 刷新节点列表，0 表示关闭（默认）
 ES_SNIFF_INTERVAL=0
 # ES 7.x：原生 sniff on start
 ES_SNIFF_ON_START=false
@@ -111,8 +124,8 @@ ES_SNIFF_ON_START=false
 
 行为说明：
 - 请求失败时官方 Transport 将节点标 dead，并在 `retries` 内切换下一节点
-- `ES_NODE_RESURRECT=true` 时对 dead 节点 `HEAD /` 探活（支持 Basic Auth），恢复后重新加入轮询
-- `ES_SNIFF_INTERVAL>0`（8.x）会软嗅探集群 HTTP 发布地址并合并进节点池
+- 8.x / 9.x 在 `ES_NODE_RESURRECT=true` 时对故障节点发起 `HEAD /` 探活（支持 Basic Auth），恢复后重新加入轮询
+- `ES_SNIFF_INTERVAL>0`（8.x / 9.x）会探测集群 HTTP 发布地址并合并进节点池。探活和嗅探请求使用 Guzzle，连接与总请求超时均为 2 秒，沿用主客户端的 TLS 校验配置
 
 **软嗅探的适用条件**：`/_nodes/http` 返回的是集群自己看到的 `publish_address`。ES 跑在 Docker、
 k8s 或 NAT 之后时，该地址（如 `172.20.0.2:9200`）对应用侧通常不可路由。本包会在合并前对每个嗅探
@@ -122,10 +135,15 @@ k8s 或 NAT 之后时，该地址（如 `172.20.0.2:9200`）对应用侧通常�
 
 ## 测试
 
+CI 对 7.17.29、8.15.3、8.19.0、9.0.0、9.6.0 分别安装相同主次版本的 PHP 客户端，运行单测、真实集群集成测试及 MySQL 端到端测试。另有最小生产依赖检查，验证 SDK 9 在没有完整 Laravel 框架和 Testbench 的环境下能创建客户端及探活组件。
+
+**请使用独立的测试数据库和集群。** 集成测试会重建测试表及索引，包括 `ES_DEFAULT_INDEX` 指定的索引。开启联调需设置 `ES_INTEGRATION=1`、`ES_PASSWORD` 和 `DB_*`，并安装 `pdo_mysql`。可设置 `ES_TEST_SERVER_VERSION`（如 `9.6.0`）校验实际服务端版本及 SDK 主次版本。
+
 ```bash
-cp .env.testing.example .env.testing   # 填写 ES_PASSWORD / DB_*
+cp .env.testing.example .env.testing   # 仅填写测试环境的连接信息
 composer install
 composer test:unit
+# 测试其他集群版本时，在独立测试副本中执行 composer require "elasticsearch/elasticsearch:8.19.*" -W 等
 composer test:integration              # Docker ES @9200
 composer test:e2e                      # MySQL(13306) 灌数 → ES → 查询构建器全链路
 ```

@@ -2,10 +2,17 @@
 
 namespace Lowell\EsQueryBuilder\Tests\Unit;
 
+use Elastic\Transport\NodePool\Node;
 use Elastic\Transport\NodePool\Resurrect\NoResurrect;
+use GuzzleHttp\Client;
+use GuzzleHttp\Handler\MockHandler;
+use GuzzleHttp\Psr7\Response;
+use Lowell\EsQueryBuilder\Client\BasicAuthElasticsearchResurrect;
 use Lowell\EsQueryBuilder\Client\SniffingNodePool;
 use Lowell\EsQueryBuilder\Tests\Support\FakePsrHttpClient;
-use Lowell\EsQueryBuilder\Tests\TestCase;
+use PHPUnit\Framework\TestCase;
+use ReflectionMethod;
+use RuntimeException;
 
 /**
  * 软嗅探必须先验证 publish_address 是否可达再并入节点池，
@@ -20,7 +27,7 @@ class SniffingNodePoolTest extends TestCase
         parent::setUp();
 
         if (!class_exists(\Elastic\Transport\NodePool\SimpleNodePool::class)) {
-            $this->markTestSkipped('elastic/transport (elasticsearch-php 8.x) not installed');
+            $this->markTestSkipped('Node pool tests require elasticsearch-php 8.x or 9.x.');
         }
     }
 
@@ -123,5 +130,43 @@ class SniffingNodePoolTest extends TestCase
         $uris = $this->rotation($this->pool($http));
 
         $this->assertContains('http://172.20.0.2:9200', $uris);
+    }
+
+    public function test_resurrection_sends_authenticated_head_and_obeys_tls_and_timeout(): void
+    {
+        $resurrect = new BasicAuthElasticsearchResurrect('test-user', 'test-password', false);
+        $node = new Node('https://seed.example:9200');
+        // 只替换 Guzzle 的底层传输，让测试覆盖生产代码实际构造的客户端及请求选项。
+        $client = (new ReflectionMethod($resurrect, 'getClient'))->invoke($resurrect);
+        $this->assertInstanceOf(Client::class, $client);
+        $handler = new MockHandler([new Response(200), new Response(401), new RuntimeException('timeout')]);
+        $client->getConfig('handler')->setHandler($handler);
+
+        $this->assertTrue($resurrect->ping($node));
+        $this->assertSame('HEAD', $handler->getLastRequest()->getMethod());
+        $this->assertSame('Basic ' . base64_encode('test-user:test-password'), $handler->getLastRequest()->getHeaderLine('Authorization'));
+        $this->assertFalse($handler->getLastOptions()['verify']);
+        $this->assertSame(2.0, $handler->getLastOptions()['connect_timeout']);
+        $this->assertSame(2.0, $handler->getLastOptions()['timeout']);
+        $this->assertFalse($resurrect->ping($node), '401 不应使故障节点复活');
+        $this->assertFalse($resurrect->ping($node), '探活失败时继续选择其它节点');
+    }
+
+    public function test_sniffing_uses_bounded_http_client_with_tls_verification_by_default(): void
+    {
+        $pool = new SniffingNodePool(new NoResurrect(), 60);
+        $pool->setHosts(['https://seed.example:9200']);
+        $client = (new ReflectionMethod($pool, 'getHttpClient'))->invoke($pool);
+        $this->assertInstanceOf(Client::class, $client);
+        $handler = new MockHandler([new Response(200, [], '{"nodes":{}}')]);
+        $client->getConfig('handler')->setHandler($handler);
+
+        $pool->nextNode();
+        $this->assertSame('GET', $handler->getLastRequest()->getMethod());
+        $this->assertSame('/_nodes/http', $handler->getLastRequest()->getUri()->getPath());
+        $this->assertFalse($handler->getLastRequest()->hasHeader('Authorization'));
+        $this->assertTrue($handler->getLastOptions()['verify']);
+        $this->assertSame(2.0, $handler->getLastOptions()['connect_timeout']);
+        $this->assertSame(2.0, $handler->getLastOptions()['timeout']);
     }
 }

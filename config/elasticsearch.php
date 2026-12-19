@@ -10,7 +10,8 @@ return [
         'hosts' => array_values(array_filter(array_map('trim', explode(',', env('ES_HOSTS', 'http://127.0.0.1:9200'))))),
         'username' => env('ES_USERNAME'),
         'password' => env('ES_PASSWORD'),
-        'ssl_verification' => filter_var(env('ES_SSL_VERIFICATION', true), FILTER_VALIDATE_BOOLEAN),
+        // 交由工厂统一校验，避免拼写错误的字符串被提前转换为 false。
+        'ssl_verification' => env('ES_SSL_VERIFICATION', true),
         // null/empty => auto = max(count(hosts), 1) for cross-node failover retries
         'retries' => env('ES_RETRIES') !== null && env('ES_RETRIES') !== '' ? (int) env('ES_RETRIES') : null,
 
@@ -19,7 +20,7 @@ return [
             'resurrect' => filter_var(env('ES_NODE_RESURRECT', true), FILTER_VALIDATE_BOOLEAN),
             // ES PHP 7.x native sniff-on-start / SniffingConnectionPool
             'sniff_on_start' => filter_var(env('ES_SNIFF_ON_START', false), FILTER_VALIDATE_BOOLEAN),
-            // ES PHP 8.x soft sniff via GET /_nodes/http; 0 = disabled; seconds between refreshes
+            // ES PHP 8.x/9.x soft sniff via GET /_nodes/http; 0 = disabled; seconds between refreshes
             'sniff_interval' => (int) env('ES_SNIFF_INTERVAL', 0),
         ],
     ],

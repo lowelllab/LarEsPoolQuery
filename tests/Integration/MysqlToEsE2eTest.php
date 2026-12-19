@@ -255,7 +255,7 @@ SQL);
             $body[] = $doc;
         }
         $resp = $client->raw()->bulk(['body' => $body, 'refresh' => true]);
-        // 7.x 返回数组，8.x 返回 Elasticsearch 响应对象
+        // 7.17 返回数组，8.x / 9.x 返回 Elasticsearch 响应对象
         $resp = is_object($resp) ? $resp->asArray() : $resp;
         $this->assertFalse(!empty($resp['errors']), 'bulk indexing should succeed');
     }

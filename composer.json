@@ -1,6 +1,6 @@
 {
     "name": "lowell/laravel-es-query-builder",
-    "description": "Laravel-style Elasticsearch query builder with DSL generation, pagination, caching and dual client (7.x/8.x) support",
+    "description": "Laravel-style Elasticsearch query builder with DSL generation, pagination, caching and support for Elasticsearch 7.17, 8.x and 9.x",
     "type": "library",
     "license": "MIT",
     "homepage": "https://github.com/lowelllab/LarEsPoolQuery",
@@ -16,6 +16,8 @@
     },
     "require": {
         "php": "^8.2",
+        "elasticsearch/elasticsearch": "^7.17 || ^8.0 || ^9.0",
+        "guzzlehttp/guzzle": "^7.0",
         "illuminate/cache": "^11.0|^12.0",
         "illuminate/pagination": "^11.0|^12.0",
         "illuminate/support": "^11.0|^12.0",
@@ -25,13 +27,9 @@
         "psr/log": "^1.0|^2.0|^3.0"
     },
     "require-dev": {
-        "elasticsearch/elasticsearch": "^8.15",
         "mockery/mockery": "^1.6",
         "orchestra/testbench": "^9.0|^10.0",
         "phpunit/phpunit": "^10.5|^11.0"
-    },
-    "suggest": {
-        "elasticsearch/elasticsearch": "Required at runtime. Install ^7.17 for ES 7.x clusters or ^8.0 for ES 8.x clusters."
     },
     "autoload": {
         "psr-4": {

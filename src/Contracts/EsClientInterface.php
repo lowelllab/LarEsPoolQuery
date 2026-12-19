@@ -4,7 +4,7 @@ namespace Lowell\EsQueryBuilder\Contracts;
 
 /**
  * Normalized Elasticsearch client surface used by EsQueryBuilderIntegrated.
- * Adapters wrap elasticsearch-php 7.x or 8.x and always return arrays.
+ * Adapters wrap elasticsearch-php 7.17, 8.x or 9.x and normalize API responses to arrays.
  */
 interface EsClientInterface
 {
@@ -64,7 +64,7 @@ interface EsClientInterface
     public function getMapping(array $params): array;
 
     /**
-     * Underlying vendor client instance (7.x or 8.x).
+     * Underlying vendor client instance (7.17, 8.x or 9.x).
      */
     public function raw(): object;
 }
