@@ -15,6 +15,8 @@
 
 ## 1. 接入
 
+本页沿用 `EsQueryBuilderIntegrated`，与 `QueryRecipes.php` 的参数类型一致。新项目也可以使用 `Lowell\EsQueryBuilder\Query\QueryBuilder`，两个入口的查询方法相同。
+
 ```php
 use Lowell\EsQueryBuilder\Client\EsClientFactory;
 use Lowell\EsQueryBuilder\Contracts\EsClientInterface;

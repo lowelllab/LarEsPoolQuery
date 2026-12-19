@@ -26,18 +26,22 @@ php artisan vendor:publish --tag=es-query-builder-config
 
 ## 快速使用
 
+新代码可使用 `Lowell\EsQueryBuilder\Query\QueryBuilder`。已有应用继续使用 `EsQueryBuilderIntegrated` 即可。两个入口共用查询实现、字段映射缓存和结果缓存。Laravel 容器每次解析都会创建独立的构建器。
+
 ```php
 use Lowell\EsQueryBuilder\Client\EsClientFactory;
-use Lowell\EsQueryBuilder\EsQueryBuilderIntegrated;
+use Lowell\EsQueryBuilder\Query\QueryBuilder;
 
 $client = EsClientFactory::fromConfig(config('elasticsearch.client'));
-$products = (new EsQueryBuilderIntegrated($client, 'products'))
+$products = (new QueryBuilder($client, 'products'))
     ->where('status', 1)
     // 两参数等价于三参数的 '='；对 text 字段按 mapping 走 match，需要整词请用 name_cn.keyword
     ->where('name_cn', '沙发')
     ->orderBy('updated_at', 'desc')
     ->paginate(20);
 ```
+
+使用默认索引时可以直接调用 `app(QueryBuilder::class)`。手动切换到新入口时，如果闭包、参数或返回值显式声明了旧类，也要将类型改为 `QueryBuilder`。旧入口的 `newQuery()` 和闭包仍会收到 `EsQueryBuilderIntegrated` 实例。两种入口都能传给 `SearchAfterIterator`。
 
 需要 OR 语义时不要写成 `->where(...)->orWhere(...)`——那样 `orWhere` 不参与过滤，
 构建期会直接抛异常。正确写法见[下方章节](#or-查询的正确写法)。
@@ -60,8 +64,9 @@ $products = (new EsQueryBuilderIntegrated($client, 'products'))
 | 子查询 | 闭包自动 `newSubBuilder()`，不重复打 ES |
 | 缓存击穿 | 重试耗尽后回源查询，不返回空集合 |
 | `search_after` | 必须 `take()/size > 0`；游标读 `_sort`（`_source` 同名字段不会遮蔽） |
-| 缓存失效 | `EsQueryBuilderIntegrated::clearIndexCache($index)` 递增索引缓存版本，任意 Cache 驱动可用 |
-| 深分页 | 超过 `max_result_window` 会抛异常（`throw_exceptions=false` 时降级并告警），不会静默回到第 1 页 |
+| 缓存失效 | `QueryBuilder::clearIndexCache($index)` 同时失效普通查询、完整结果与分页缓存。复用已有实例也生效 |
+| 分页缓存 | 仅缓存记录和总数，页面链接使用当前请求的参数。字段别名不同的查询各自缓存 |
+| 深分页 | 普通分页超出 `max_result_window` 时抛异常或按配置告警降级。使用 `searchAfter()` 时请指定稳定排序和正数页大小，游标分页不发送 `from` |
 | 越界页码 | 与 Laravel `paginate()` 一致：返回空集，`currentPage()` 如实反映请求页码，不钳制到最后一页 |
 | `throw_exceptions` 的边界 | 只覆盖运行时故障（ES 不可达、查询被拒等）。调用方写错查询抛出的 `InvalidArgumentException` 一律原样上抛，不降级、不包装 |
 | `scrollPaginate` | 仅支持顺序翻页；默认 session 存储下跳页抛异常 |
@@ -155,7 +160,11 @@ E2E 会在 `estest` 库创建 `esqb_product*` 表并写入 12 条商品，同步
 
 | 路径 | 说明 |
 |------|------|
-| `src/` | 包源码 |
+| `src/EsQueryBuilderIntegrated.php` | 旧版兼容入口 |
+| `src/Query/` | 查询构建器、字段映射、条件校验、DSL 编译及查询执行 |
+| `src/Pagination/`、`src/Iterators/` | 普通分页、游标分页、Scroll 和顺序迭代 |
+| `src/Cache/` | 查询缓存键、索引版本、锁和重试 |
+| `src/Client/`、`src/Contracts/` | 官方客户端适配和节点管理 |
 | `config/` | Laravel 配置 |
 | `examples/` | 完整实例：SQL→索引→同步→查询，见 [`examples/README.md`](examples/README.md) |
 | `tests/` | Unit + Integration |

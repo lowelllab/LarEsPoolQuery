@@ -33,6 +33,25 @@ class WhereClauseTest extends TestCase
         $this->assertNotEmpty($dsl['query']['bool']['should']);
     }
 
+    public function test_nested_without_a_path_cannot_turn_into_a_top_level_group(): void
+    {
+        $this->expectException(\InvalidArgumentException::class);
+        $this->builder()->whereNested(null, fn ($q) => $q->where('status', 1));
+    }
+
+    public function test_dis_max_does_not_require_a_field(): void
+    {
+        $options = ['queries' => [['term' => ['status' => 1]]]];
+        $dsl = json_decode($this->builder()->where(null, 'dis_max', $options)->toSql(), true);
+        $this->assertSame(['dis_max' => $options], $dsl['query']['bool']['must'][0]);
+    }
+
+    public function test_range_requires_a_pair_of_positional_values(): void
+    {
+        $this->expectException(\InvalidArgumentException::class);
+        $this->builder()->whereBetween('price', ['min' => 1, 'max' => 2]);
+    }
+
     public function test_only_should_forces_minimum_should_match(): void
     {
         $builder = $this->builder()->orWhere('status', 1)->minimumShouldMatch(0);

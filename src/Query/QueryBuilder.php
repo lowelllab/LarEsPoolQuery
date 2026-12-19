@@ -1,0 +1,403 @@
+<?php
+
+namespace Lowell\EsQueryBuilder\Query;
+
+use Illuminate\Support\Arr;
+use Illuminate\Support\Facades\Log;
+use Lowell\EsQueryBuilder\Cache\CachesQueries;
+use Lowell\EsQueryBuilder\Client\EsClientFactory;
+use Lowell\EsQueryBuilder\Contracts\EsClientInterface;
+use Lowell\EsQueryBuilder\Pagination\PaginatesQueries;
+use Psr\Log\LoggerInterface;
+use Psr\Log\NullLogger;
+use Throwable;
+
+/**
+ * 一个实例对应一个查询。条件、映射、缓存、分页和执行模块共用该实例的状态，
+ * 不持有指回构建器的服务对象，clone 后可独立修改查询。
+ */
+class QueryBuilder
+{
+    use BuildsConditions;
+    use CachesQueries;
+    use ExecutesQueries;
+    use FieldMapping;
+    use PaginatesQueries;
+
+    /** @var EsClientInterface */
+    protected $client;
+    protected $index;
+    protected $config;
+    protected $health = null;
+    protected $dsl = [];
+    protected $select = [];
+    protected $fieldAliases = [];
+    protected $aggregations = [];
+    protected $preference = null;
+
+    // 保留旧版构建器的受保护属性，供已有子类使用。
+    protected $wheres = [];
+    protected $orders = [];
+
+    /**
+     * 构造函数
+     *
+     * @param EsClientInterface $client Elasticsearch客户端适配器
+     * @param string $index 索引名称
+     * @param array $config 配置选项
+     */
+    public function __construct(EsClientInterface $client, string $index, array $config = [])
+    {
+        $this->client = $client;
+        $this->index = $index;
+        $this->config = array_merge([
+            'log_queries' => config('elasticsearch.query_builder.log_queries', false),
+            'throw_exceptions' => config('elasticsearch.query_builder.throw_exceptions', true),
+            'cache_enabled' => config('elasticsearch.query_builder.cache_enabled', false),
+            'cache_ttl' => config('elasticsearch.query_builder.cache_ttl', 300),
+            'cache_prefix' => config('elasticsearch.query_builder.cache_prefix', 'es_query_'),
+            'cache_strategy' => config('elasticsearch.query_builder.cache_strategy', 'default'),
+            'cache_full_result_threshold' => config('elasticsearch.query_builder.cache_full_result_threshold', 1000), //当结果集预计小于此值时缓存完整结果
+            'cache_retry_max' => config('elasticsearch.query_builder.cache_retry_max', 3), //最大重试次数
+            'cache_retry_delay' => config('elasticsearch.query_builder.cache_retry_delay', 200000), //初始重试延迟（微秒）
+            'lock_ttl_factor' => config('elasticsearch.query_builder.lock_ttl_factor', 1.5), //锁TTL相对于缓存TTL的倍数
+            'max_result_window' => config('elasticsearch.query_builder.max_result_window', 10000), //Elasticsearch默认最大结果窗口大小
+            'skip_bootstrap' => config('elasticsearch.query_builder.skip_bootstrap', false), //测试/子查询时可跳过 info+mapping 往返
+            'like_prefers_keyword_subfield' => config('elasticsearch.query_builder.like_prefers_keyword_subfield', true),
+            'force_minimum_should_match' => config('elasticsearch.query_builder.force_minimum_should_match', true),
+            'expected_version' => config('elasticsearch.query_builder.expected_version', null),
+        ], $config);
+
+        // 宿主可能直接传入 .env 字符串（"false" 是 truthy），统一归一为布尔
+        $boolKeys = [
+            'log_queries',
+            'throw_exceptions',
+            'cache_enabled',
+            'skip_bootstrap',
+            'force_minimum_should_match',
+            'like_prefers_keyword_subfield',
+        ];
+        foreach ($boolKeys as $boolKey) {
+            $this->config[$boolKey] = filter_var($this->config[$boolKey], FILTER_VALIDATE_BOOLEAN);
+        }
+
+        $this->useCache = $this->config['cache_enabled'];
+        $this->cacheTTL = $this->config['cache_ttl'];
+        $this->cacheStrategy = $this->config['cache_strategy'];
+        $this->dsl['query'] = ['bool' => ['must' => [], 'should' => [], 'filter' => [], 'must_not' => []]];
+        $this->loadFieldsConfig();
+        if (empty($this->config['skip_bootstrap'])) {
+            $this->checkESVersion();
+            $this->bootstrapFieldMapping();
+        }
+    }
+
+    /**
+     * 检查ES版本兼容性
+     */
+    protected function checkESVersion()
+    {
+        try {
+            $versionResponse = $this->client->info();
+            $esVersion = $versionResponse['version']['number'] ?? '';
+            if (!empty($esVersion)) {
+                $this->health = true;
+                // 复用现有 info 响应。滚动升级期间允许相邻主版本暂时共存。
+                $sdkMajor = EsClientFactory::sdkMajor($this->client);
+                if ($sdkMajor !== null && preg_match('/^(\d+)\./', $esVersion, $matches)
+                    && (int) $matches[1] !== $sdkMajor) {
+                    Log::warning('Elasticsearch PHP client and server major versions differ', [
+                        'client_major' => $sdkMajor,
+                        'server_version' => $esVersion,
+                    ]);
+                }
+            }
+            $expected = $this->config['expected_version'] ?? null;
+            if (!empty($expected) && !empty($esVersion) && version_compare($esVersion, (string) $expected, '!=')) {
+                Log::warning('ES version mismatch', [
+                    'expected' => $expected,
+                    'actual' => $esVersion
+                ]);
+            }
+        } catch (Throwable $e) {
+            $this->health = false;
+            Log::error('Failed to check ES version', ['exception' => $e]);
+        }
+    }
+
+    public function checkESHealth()
+    {
+        try {
+            $versionResponse = $this->client->info();
+            return !empty($versionResponse['version']['number']);
+        } catch (Throwable $e) {
+            Log::error('Failed to check ES Health', ['exception' => $e]);
+            return false;
+        }
+    }
+
+    public function getHealth()
+    {
+        return $this->health;
+    }
+
+    /**
+     * 切换到指定索引
+     * @param string $index 索引名称
+     * @return $this
+     */
+    public function switchIndex(string $index)
+    {
+        if ($index === $this->index) {
+            return $this;
+        }
+        $this->index = $index;
+        $this->indexCacheVersion = null;
+        $this->reloadFieldMapping();
+        return $this;
+    }
+
+    /**
+     * 使用索引别名
+     * @param string $alias 索引别名
+     * @return $this
+     */
+    public function useAlias(string $alias)
+    {
+        return $this->switchIndex($alias);
+    }
+
+    /**
+     * 获取当前使用的索引名称
+     * @return string
+     */
+    public function getCurrentIndex()
+    {
+        return $this->index;
+    }
+
+    /** 使用约定的表名或表名与别名的组合作为索引名。 */
+    public function from($table, $as = null)
+    {
+        return $this->switchIndex($as ? $table . '_' . $as : $table);
+    }
+
+    /** 避免对子类使用 new static，宿主可能有不同的构造参数。 */
+    protected function createChildQuery(array $config): self
+    {
+        return new self($this->client, $this->index, $config);
+    }
+
+    /**
+     * 创建子查询构建器：继承 mapping，跳过 ES 往返。
+     */
+    protected function newSubBuilder(): self
+    {
+        $config = $this->config;
+        $config['skip_bootstrap'] = true;
+        $sub = $this->createChildQuery($config);
+        $sub->esFieldMapping = $this->esFieldMapping;
+        $sub->fieldAnalyzers = $this->fieldAnalyzers;
+        $sub->fieldsConfig = $this->fieldsConfig;
+        $sub->useFieldPrefix($this->fieldPrefix);
+        return $sub;
+    }
+
+    public function newQuery()
+    {
+        return $this->newSubBuilder();
+    }
+
+    /**
+     * 模拟 Laravel select：指定返回字段（对应 ES _source），支持字段别名
+     * 支持格式: field_name 或 field_name as alias_name
+     */
+    public function select(...$fields)
+    {
+        $this->select = [];
+        $this->fieldAliases = [];
+
+        $flattenedFields = Arr::flatten($fields);
+
+        foreach ($flattenedFields as $field) {
+            // 检查是否包含别名语法
+            if (preg_match('/^(.*?)(?:\s+as\s+|\s+)(\S+)$/i', $field, $matches)) {
+                $originalField = trim($matches[1]);
+                $alias = trim($matches[2]);
+                $this->select[] = $originalField;
+                $this->fieldAliases[$originalField] = $alias;
+            } else {
+                $this->select[] = $field;
+            }
+        }
+
+        return $this;
+    }
+
+    /**
+     * 条件性添加查询约束（模拟 Laravel when 语法）
+     * @param bool $condition 触发条件
+     * @param \Closure $callback 条件为 true 时执行的回调（接收当前查询构建器实例）
+     * @param \Closure|null $default 条件为 false 时执行的回调（可选）
+     * @return $this
+     */
+    public function when(bool $condition, \Closure $callback, ?\Closure $default = null)
+    {
+        if ($condition) {
+            // 条件为真时，执行回调（传入当前实例）
+            $callback($this);
+        } elseif ($default) {
+            // 条件为假且有默认回调时，执行默认回调
+            $default($this);
+        }
+        return $this;
+    }
+
+    /**
+     * 模拟Laravel orderBy：对应 ES sort
+     */
+    public function orderBy(string $field, string $direction = 'asc')
+    {
+        $this->dsl['sort'][] = [$field => ['order' => strtolower($direction)]];
+        return $this;
+    }
+
+    /**
+     *  ES sort
+     */
+    public function esSort(array $sort)
+    {
+        $this->dsl['sort'][] = $sort;
+        return $this;
+    }
+
+    public function getSort(): array
+    {
+        return $this->dsl['sort'] ?? [];
+    }
+
+    /**
+     * 指定节点偏好设置
+     *
+     * @param string $preference 节点偏好设置字符串
+     *        可选值：
+     *        - _local: 优先使用本地节点
+     *        - _primary: 只使用主节点
+     *        - _primary_first: 优先使用主节点，如果不可用则使用副本节点
+     *        - _only_node:nodeId: 只使用指定ID的节点
+     *        - _prefer_node:nodeId: 优先使用指定ID的节点
+     *        - _shards:2,3: 只使用指定的分片
+     *        - custom_string: 使用自定义字符串，相同的字符串会路由到相同的节点
+     * @return $this
+     */
+    public function preference(string $preference)
+    {
+        $this->preference = $preference;
+        return $this;
+    }
+
+    /**
+     * 添加脚本字段支持
+     */
+    public function addScriptField($name, $script)
+    {
+        $this->dsl['script_fields'][$name] = ['script' => $script];
+        return $this;
+    }
+
+    /**
+     * ES单字段去重
+     */
+    public function distinct(string $field)
+    {
+        $this->dsl['collapse'] = ['field' => $field];
+        return $this;
+    }
+
+    protected function normalizeMinimumShouldMatch(array $dsl): array
+    {
+        return $this->config['force_minimum_should_match']
+            ? QueryCompiler::normalizeMinimumShouldMatch($dsl)
+            : $dsl;
+    }
+
+    private function compiledDsl(): array
+    {
+        $this->assertShouldSemanticsAreExplicit($this->dsl['query']['bool'] ?? [], 'query');
+        return $this->normalizeMinimumShouldMatch($this->dsl);
+    }
+
+    public function toSql()
+    {
+        return json_encode($this->compiledDsl(), JSON_PRETTY_PRINT);
+    }
+
+    /**
+     * DSL 调试日志通道：宿主未配置 esdsl 通道时回退默认通道，日志本身不得影响查询。
+     */
+    protected function dslLogger(): LoggerInterface
+    {
+        try {
+            if (config('logging.channels.esdsl')) {
+                return Log::channel('esdsl');
+            }
+            return Log::getFacadeRoot();
+        } catch (Throwable $e) {
+            return new NullLogger();
+        }
+    }
+
+    /**
+     * 记录查询日志
+     */
+    protected function logQuery(array $params)
+    {
+        if ($this->config['log_queries']) {
+            $this->dslLogger()->debug('ES Query executed', [
+                'index' => $this->index,
+                'params' => $params,
+                'cache_used' => $this->useCache,
+            ]);
+        }
+    }
+
+    public function getBindings()
+    {
+        return [];
+    }
+
+    public function setBindings(array $bindings, $type = 'where')
+    {
+        return $this;
+    }
+
+    public function addBinding($value, $type = 'where')
+    {
+        return $this;
+    }
+
+    public function join($table, $first, $operator = null, $second = null, $type = 'inner', $where = false)
+    {
+        throw new \RuntimeException('Elasticsearch does not support join operations', 501);
+    }
+
+    public function union($query, $all = false)
+    {
+        throw new \RuntimeException('Elasticsearch does not support union operations', 501);
+    }
+
+    public function unionAll($query)
+    {
+        throw new \RuntimeException('Elasticsearch does not support union operations', 501);
+    }
+
+    public function lockForUpdate()
+    {
+        throw new \RuntimeException('Elasticsearch does not support lock operations', 501);
+    }
+
+    public function sharedLock()
+    {
+        throw new \RuntimeException('Elasticsearch does not support lock operations', 501);
+    }
+}

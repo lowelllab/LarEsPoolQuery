@@ -6,6 +6,7 @@ use Illuminate\Support\ServiceProvider;
 use Lowell\EsQueryBuilder\Client\EsClientFactory;
 use Lowell\EsQueryBuilder\Contracts\EsClientInterface;
 use Lowell\EsQueryBuilder\EsQueryBuilderIntegrated;
+use Lowell\EsQueryBuilder\Query\QueryBuilder;
 
 class EsQueryBuilderServiceProvider extends ServiceProvider
 {
@@ -19,18 +20,19 @@ class EsQueryBuilderServiceProvider extends ServiceProvider
             return EsClientFactory::fromConfig($config);
         });
 
-        $this->app->bind(EsQueryBuilderIntegrated::class, function ($app) {
-            $index = self::resolveIndexName(
-                (string) $app['config']->get('elasticsearch.default_index', 'products'),
-                (string) $app['config']->get('elasticsearch.prefix', '')
-            );
-            $builderConfig = $app['config']->get('elasticsearch.query_builder', []);
-            return new EsQueryBuilderIntegrated(
-                $app->make(EsClientInterface::class),
-                $index,
-                $builderConfig
-            );
-        });
+        foreach ([QueryBuilder::class, EsQueryBuilderIntegrated::class] as $builder) {
+            $this->app->bind($builder, function ($app) use ($builder) {
+                $index = self::resolveIndexName(
+                    (string) $app['config']->get('elasticsearch.default_index', 'products'),
+                    (string) $app['config']->get('elasticsearch.prefix', '')
+                );
+                return new $builder(
+                    $app->make(EsClientInterface::class),
+                    $index,
+                    $app['config']->get('elasticsearch.query_builder', [])
+                );
+            });
+        }
     }
 
     /**

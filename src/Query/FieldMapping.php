@@ -1,0 +1,390 @@
+<?php
+
+namespace Lowell\EsQueryBuilder\Query;
+
+use Illuminate\Support\Facades\Log;
+use Throwable;
+
+/**
+ * Mapping 的进程缓存、字段解析和类型规则。
+ * 保留受保护的解析钩子，允许应用按字段定制规则。
+ * @internal
+ */
+trait FieldMapping
+{
+    protected $fieldsConfig = [];
+    private $fieldPrefix = '';
+    protected $esFieldMapping = [];
+    protected $fieldAnalyzers = [];
+
+    /**
+     * 进程内 mapping 缓存：index => ['mappings'=>..., 'analyzers'=>...]
+     *
+     * @var array<string, array{mappings: array, analyzers: array}>
+     */
+    protected static $mappingCache = [];
+
+    /**
+     * 加载并缓存 index mapping（进程内）。
+     */
+    protected function bootstrapFieldMapping(): void
+    {
+        if (isset(self::$mappingCache[$this->index])) {
+            $this->esFieldMapping = self::$mappingCache[$this->index]['mappings'];
+            $this->fieldAnalyzers = self::$mappingCache[$this->index]['analyzers'];
+            return;
+        }
+
+        $this->loadFieldMapping($this->client->getMapping(['index' => $this->index]));
+        self::$mappingCache[$this->index] = [
+            'mappings' => $this->esFieldMapping,
+            'analyzers' => $this->fieldAnalyzers,
+        ];
+    }
+
+    /**
+     * @param string|null $index null 时清空全部
+     */
+    public static function clearMappingCache(?string $index = null): void
+    {
+        if ($index === null) {
+            self::$mappingCache = [];
+            return;
+        }
+        unset(self::$mappingCache[$index]);
+    }
+
+    /**
+     * 索引/别名变更后重新加载 mapping，避免沿用上一个索引的字段类型与分析器
+     */
+    protected function reloadFieldMapping(): void
+    {
+        $this->esFieldMapping = [];
+        $this->fieldAnalyzers = [];
+        if (!empty($this->config['skip_bootstrap'])) {
+            return;
+        }
+        try {
+            $this->bootstrapFieldMapping();
+        } catch (Throwable $e) {
+            Log::error('Failed to reload mapping after index switch', [
+                'index' => $this->index,
+                'exception' => $e,
+            ]);
+        }
+    }
+
+    /**
+     * 加载字段配置
+     */
+    protected function loadFieldsConfig()
+    {
+        $this->fieldsConfig = config('es-fields.products', []);
+    }
+
+    /**
+     * @param string $prefix
+     * @return $this
+     * 指定 nested 子查询的字段前缀。
+     */
+    public function useFieldPrefix(string $prefix)
+    {
+        $this->fieldPrefix = $prefix;
+        return $this;
+    }
+
+    /**
+     * 应用 nested 闭包的字段前缀（whereNested 时子构建器持有 path 前缀）
+     */
+    protected function qualifyField(string $field): string
+    {
+        if (empty($this->fieldPrefix)) {
+            return $field;
+        }
+        if (str_starts_with($field, $this->fieldPrefix . '.')) {
+            return $field;
+        }
+        return $this->fieldPrefix . '.' . $field;
+    }
+
+    /**
+     * wildcard / like 的目标字段：text 有 keyword 子字段时改打子字段。
+     * 可用 like_prefers_keyword_subfield=false 关闭。
+     */
+    protected function wildcardTargetField(string $field, array $queryRule): string
+    {
+        if (!($this->config['like_prefers_keyword_subfield'] ?? true)) {
+            return $field;
+        }
+        if (($queryRule['type'] ?? null) !== 'text' || empty($queryRule['has_keyword_subfield'])) {
+            return $field;
+        }
+        $subfield = $queryRule['keyword_subfield'] ?? null;
+        return is_string($subfield) && $subfield !== '' ? $subfield : $field;
+    }
+
+    /**
+     * 获取字段的原始映射配置（支持嵌套字段）
+     *
+     * @param string $field
+     * @return array
+     */
+    protected function getFieldMapping(string $field): array
+    {
+        $fieldParts = explode('.', $field);
+        $currentMapping = $this->esFieldMapping;
+        foreach ($fieldParts as $part) {
+            if (isset($currentMapping['properties'][$part])) {
+                $currentMapping = $currentMapping['properties'][$part];
+            } elseif (isset($currentMapping['fields'][$part])) {
+                // multi-fields 子字段，如 uniqid.keyword
+                $currentMapping = $currentMapping['fields'][$part];
+            } else {
+                Log::warning('Field not found in ES mapping', ['field' => $field]);
+                return [];
+            }
+        }
+
+        return $currentMapping;
+    }
+
+    /**
+     * 解析multi-fields子字段信息
+     *
+     * @param string $field 主字段名
+     * @param array $fieldMapping 主字段映射配置
+     * @return array 结构化的子字段信息（键为子字段名，值为详细配置）
+     */
+    protected function parseSubfields(string $field, array $fieldMapping): array
+    {
+        $subfields = [];
+
+        if (empty($fieldMapping['fields'])) {
+            return $subfields;
+        }
+
+        foreach ($fieldMapping['fields'] as $subfieldName => $subfieldConfig) {
+            // 递归获取子字段的查询规则（确保子字段类型也能被正确解析）
+            $subfieldFullName = "{$field}.{$subfieldName}";
+            $subfieldRule = $this->getQueryRuleByFieldType($subfieldFullName);
+            $subfields[$subfieldName] = array_merge([
+                'name' => $subfieldFullName,
+                'type' => $subfieldConfig['type'] ?? '',
+                'analyzer' => $subfieldConfig['analyzer'] ?? null,
+                'search_analyzer' => $subfieldConfig['search_analyzer'] ?? null,
+            ], $subfieldRule);
+        }
+
+        return $subfields;
+    }
+
+    /**
+     * 获取嵌套字段的属性列表
+     *
+     * @param string $field
+     * @return array
+     */
+    protected function getNestedProperties(string $field): array
+    {
+        $fieldMapping = $this->getFieldMapping($field);
+        $properties = $fieldMapping['properties'] ?? [];
+
+        // 只返回属性名列表（避免深层嵌套导致的性能问题）
+        return array_keys($properties);
+    }
+
+    /**
+     * 格式化日期格式（将数组转换为ES查询支持的逗号分隔字符串）
+     *
+     * @param array|string $formats
+     * @return string
+     */
+    protected function formatDateFormats($formats): string
+    {
+        if (is_string($formats)) {
+            return $formats;
+        }
+
+        return implode(',', $formats);
+    }
+
+    /**
+     * 根据字段在ES中的实际mapping获取对应的查询规则
+     * 优先使用ES实际映射信息，确保查询规则与实际索引结构一致
+     *
+     * @param string $field 字段名（支持嵌套字段，如"product_param.name"）
+     * @return array 查询规则配置
+     */
+    protected function getQueryRuleByFieldType(string $field): array
+    {
+        //从映射中获取字段实际配置（支持嵌套字段解析）
+        $fieldMapping = $this->getFieldMapping($field);
+        $fieldType = $fieldMapping['type'] ?? 'text'; //默认按文本处理
+
+        //基础规则初始化
+        $rule = [
+            'field' => $field,
+            'type' => $fieldType,
+            'supports' => [],
+            'default_operator' => 'term', //默认操作符
+        ];
+
+        //根据字段类型配置支持的查询操作和默认行为
+        switch ($fieldType) {
+            case 'keyword':
+                $rule['supports'] = ['term', 'terms', 'range', 'exists', 'wildcard', 'prefix', 'regexp'];
+                $rule['exact_match'] = true;
+                $rule['normalizer'] = $fieldMapping['normalizer'] ?? null;
+                $rule['default_operator'] = 'term';
+                break;
+
+            case 'long':
+            case 'integer':
+            case 'short':
+            case 'byte':
+            case 'double':
+            case 'float':
+                $rule['supports'] = ['term', 'terms', 'range', 'exists', 'gt', 'lt', 'gte', 'lte'];
+                $rule['numeric'] = true;
+                $rule['coerce'] = $fieldMapping['coerce'] ?? true; // 是否允许类型自动转换
+                $rule['default_operator'] = 'term';
+                break;
+
+            case 'text':
+                //解析所有子字段（multi-fields）
+                $subfields = $this->parseSubfields($field, $fieldMapping);
+
+                //提取主字段分析器信息
+                $rule['analyzer'] = $fieldMapping['analyzer'] ?? null;
+                $rule['search_analyzer'] = $fieldMapping['search_analyzer'] ?? null;
+                $rule['search_quote_analyzer'] = $fieldMapping['search_quote_analyzer'] ?? null;
+
+                //文本字段核心配置
+                $rule['supports'] = ['match', 'match_phrase', 'match_phrase_prefix', 'multi_match',
+                    'range', 'exists', 'prefix', 'wildcard', 'regexp', 'query_string'];
+                $rule['subfields'] = $subfields;
+                $rule['has_keyword_subfield'] = isset($subfields['keyword']);
+                $rule['keyword_subfield'] = $subfields['keyword']['name'] ?? null;
+                $rule['default_operator'] = 'match';
+                break;
+
+            case 'date':
+                $rule['supports'] = ['term', 'terms', 'range', 'exists'];
+                $rule['numeric'] = true; //日期在ES内部以数值存储
+                $rule['format'] = $this->formatDateFormats($fieldMapping['format'] ?? ['yyyy-MM-dd HH:mm:ss']);
+                $rule['default_operator'] = 'range';
+                break;
+
+            case 'nested':
+                $rule['supports'] = ['nested'];
+                $rule['properties'] = $this->getNestedProperties($field);
+                $rule['include_in_parent'] = $fieldMapping['include_in_parent'] ?? false;
+                $rule['include_in_root'] = $fieldMapping['include_in_root'] ?? false;
+                $rule['default_operator'] = 'nested';
+                break;
+
+            case 'object':
+                $rule['supports'] = ['term', 'match', 'range', 'exists'];
+                $rule['properties'] = $this->getNestedProperties($field);
+                $rule['default_operator'] = 'term';
+                break;
+
+            case 'boolean':
+                $rule['supports'] = ['term', 'exists'];
+                $rule['default_operator'] = 'term';
+                break;
+
+            case 'ip':
+                $rule['supports'] = ['term', 'terms', 'range', 'exists', 'prefix'];
+                $rule['default_operator'] = 'term';
+                break;
+
+            case 'geo_point':
+                $rule['supports'] = ['geo_distance', 'geo_bounding_box', 'geo_polygon', 'exists'];
+                $rule['default_operator'] = 'geo_distance';
+                break;
+
+            default:
+                //未知类型默认支持基础操作
+                $rule['supports'] = ['term', 'match', 'range', 'exists'];
+                $rule['unknown_type'] = true;
+                $rule['default_operator'] = 'match';
+                Log::warning('Unknown field type in mapping', [
+                    'field' => $field,
+                    'type' => $fieldType
+                ]);
+        }
+        return $rule;
+    }
+
+    /**
+     * @param array $mapping
+     * @return $this
+     * 加载 mapping（在使用 builder 前调用）
+     */
+    public function loadFieldMapping(array $mapping): self
+    {
+        $firstKey = array_key_first($mapping);
+        $mapping = $mapping[$firstKey];
+        $this->esFieldMapping = $mapping['mappings'];
+        $this->fieldAnalyzers = [];
+        if (isset($mapping['mappings']['properties'])) {
+            $this->flattenFieldMapping('', $mapping['mappings']['properties']);
+        } elseif (isset($mapping['properties'])) {
+            $this->flattenFieldMapping('', $mapping['properties']);
+        } else {
+            $this->flattenFieldMapping('', $mapping);
+        }
+        return $this;
+    }
+
+    /**
+     * 递归扁平化 properties，生成 field => analyzer 映射
+     */
+    protected function flattenFieldMapping(string $prefix, array $props)
+    {
+        foreach ($props as $field => $meta) {
+            $full = $prefix === '' ? $field : ($prefix . '.' . $field);
+
+            if (!empty($meta['analyzer'])) {
+                $this->fieldAnalyzers[$full] = $meta['analyzer'];
+            }
+
+            if (!empty($meta['fields']) && is_array($meta['fields'])) {
+                foreach ($meta['fields'] as $subName => $subMeta) {
+                    $subFull = $full . '.' . $subName;
+                    if (!empty($subMeta['analyzer'])) {
+                        $this->fieldAnalyzers[$subFull] = $subMeta['analyzer'];
+                    }
+                }
+            }
+
+            if (!empty($meta['properties']) && is_array($meta['properties'])) {
+                $this->flattenFieldMapping($full, $meta['properties']);
+            }
+        }
+    }
+
+    /**
+     * 根据字段名查 analyzer（支持 nested、multi-fields）
+     */
+    protected function getAnalyzerForField(string $field): ?string
+    {
+        $normalized = preg_replace('/\.keyword$/', '', $field);
+
+        if (isset($this->fieldAnalyzers[$normalized])) {
+            return $this->fieldAnalyzers[$normalized];
+        }
+
+        $parts = explode('.', $normalized);
+        $n = count($parts);
+        for ($i = 1; $i < $n; $i++) {
+            $suffix = implode('.', array_slice($parts, $i));
+            if (isset($this->fieldAnalyzers[$suffix])) {
+                return $this->fieldAnalyzers[$suffix];
+            }
+        }
+        $last = end($parts);
+        return $this->fieldAnalyzers[$last] ?? null;
+    }
+}

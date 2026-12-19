@@ -2,10 +2,12 @@
 
 namespace Lowell\EsQueryBuilder\Tests\Unit;
 
+use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\Cache;
 use Lowell\EsQueryBuilder\EsQueryBuilderIntegrated;
 use Lowell\EsQueryBuilder\Tests\Support\FakeEsClient;
 use Lowell\EsQueryBuilder\Tests\TestCase;
+use PHPUnit\Framework\Attributes\TestWith;
 
 class CacheAndPaginationTest extends TestCase
 {
@@ -38,74 +40,190 @@ class CacheAndPaginationTest extends TestCase
         $builder->searchAfter([1])->get();
     }
 
+    private function cachedBuilder(FakeEsClient $client): EsQueryBuilderIntegrated
+    {
+        return new class($client, 'test_index', [
+            'skip_bootstrap' => true,
+            'cache_enabled' => true,
+            'cache_prefix' => 'es_test_',
+            'cache_retry_max' => 1,
+            'cache_retry_delay' => 1000,
+        ]) extends EsQueryBuilderIntegrated {
+            public int $retries = 0;
+
+            public function lockCurrentPage(): void
+            {
+                Cache::put('lock:' . $this->generateCacheKey(), 1, 60);
+            }
+
+            protected function retryGetCache(string $cacheKey, ?string $fullKey = null): Collection
+            {
+                ++$this->retries;
+                return parent::retryGetCache($cacheKey, $fullKey);
+            }
+        };
+    }
+
+    private function singleHit(string $relation = 'eq'): FakeEsClient
+    {
+        return new FakeEsClient([], ['hits' => [
+            'total' => ['value' => 1, 'relation' => $relation],
+            'hits' => [['_id' => '9', '_source' => ['status' => 9], 'sort' => [9]]],
+        ]], 1);
+    }
+
     public function test_full_result_cache_is_readable(): void
     {
-        Cache::flush();
-        $client = new FakeEsClient([], [
-            'hits' => [
-                'total' => ['value' => 1],
-                'hits' => [
-                    ['_id' => '1', '_source' => ['status' => 1], 'sort' => [1]],
-                ],
-            ],
-        ]);
-        $builder = new EsQueryBuilderIntegrated($client, 'test_index', [
-            'skip_bootstrap' => true,
-            'cache_enabled' => true,
-            'cache_prefix' => 'es_test_',
-            'log_queries' => false,
-        ]);
-        $builder->cacheFullResult(true)->take(10);
-        $first = $builder->get();
-        $this->assertCount(1, $first);
+        $this->cachedBuilder($this->singleHit())->cacheFullResult()->take(10)->get();
 
-        $client2 = new FakeEsClient();
-        $builder2 = new EsQueryBuilderIntegrated($client2, 'test_index', [
-            'skip_bootstrap' => true,
-            'cache_enabled' => true,
-            'cache_prefix' => 'es_test_',
-            'log_queries' => false,
-        ]);
-        $builder2->cacheFullResult(true)->take(10);
-        $second = $builder2->get();
-        $this->assertCount(1, $second);
-        $searchCalls = array_filter($client2->calls, fn ($c) => $c['method'] === 'search');
-        $this->assertCount(0, $searchCalls);
+        $client = new FakeEsClient();
+        $slice = $this->cachedBuilder($client)->take(1)->get();
+        $this->assertSame(['9'], $slice->pluck('_id')->all());
+        $this->assertSame([], $client->calls);
     }
 
     public function test_cache_retry_falls_back_to_es(): void
     {
-        Cache::flush();
+        $client = $this->singleHit();
+        $builder = $this->cachedBuilder($client)->take(5);
+        $builder->lockCurrentPage();
+
+        $this->assertSame(['9'], $builder->get()->pluck('_id')->all());
+        $this->assertSame(1, $builder->retries);
+        $this->assertSame(['search'], array_column($client->calls, 'method'));
+    }
+
+    public function test_clear_index_cache_refreshes_get_and_paginate_on_the_same_builder(): void
+    {
+        $client = new class([], [], 1) extends FakeEsClient {
+            public string $id = 'before';
+
+            public function search(array $params): array
+            {
+                return ['hits' => ['hits' => [['_id' => $this->id]]]];
+            }
+        };
+        $builder = $this->cachedBuilder($client)->take(5);
+        $read = fn () => [$builder->get()->first()['_id'], $builder->paginate(5, 1)->items()[0]['_id']];
+        $this->assertSame(['before', 'before'], $read());
+        $client->id = 'after';
+        $this->assertSame(['before', 'before'], $read());
+
+        EsQueryBuilderIntegrated::clearIndexCache('test_index');
+        $this->assertSame(['after', 'after'], $read());
+    }
+
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function test_search_after_never_replays_the_first_page_from_full_cache(bool $locked): void
+    {
+        $first = $this->cachedBuilder($this->singleHit())->orderBy('status')->take(1)->cacheFullResult()->get();
+        $client = new FakeEsClient();
+        $cursor = $this->cachedBuilder($client)->orderBy('status')->take(1)
+            ->cacheFullResult()->searchAfter($first->last()['_sort']);
+        if ($locked) {
+            $cursor->lockCurrentPage();
+        }
+
+        $this->assertCount(0, $cursor->get());
+        $this->assertSame((int) $locked, $cursor->retries);
+        $this->assertSame([9], $client->calls[0]['params']['body']['search_after']);
+    }
+
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function test_select_aliases_are_isolated_in_get_and_paginate_caches(bool $full): void
+    {
+        $query = $this->cachedBuilder($this->singleHit())->cacheFullResult($full)->take(1);
+        foreach (['state', 'level'] as $alias) {
+            $query->select("status as {$alias}");
+            $this->assertSame(9, $query->get()->first()[$alias]);
+            $this->assertSame(9, $query->paginate(1, 1)->items()[0][$alias]);
+        }
+    }
+
+    public function test_lower_bound_total_cannot_prove_a_result_is_complete(): void
+    {
+        $client = $this->singleHit('gte');
+        $query = $this->cachedBuilder($client)->cacheFullResult()->take(1);
+        $query->get();
+        $query->skip(1)->get();
+        $this->assertSame(['search', 'search'], array_column($client->calls, 'method'));
+    }
+
+    public function test_cached_pages_rebuild_links_for_the_current_request(): void
+    {
+        $client = $this->singleHit();
+        $query = $this->cachedBuilder($client)->orderBy('status');
+        request()->query->set('view', 'first');
+        $query->paginate(1, 1);
+        request()->query->set('view', 'second');
+        $page = $query->paginate(1, 1);
+
+        $this->assertSame(['count', 'search'], array_column($client->calls, 'method'));
+        $this->assertStringContainsString('view=second', $page->url(2));
+        $this->assertSame([9], $page->last_sort);
+    }
+
+    public function test_business_sort_is_not_a_cursor_on_unsorted_results(): void
+    {
         $client = new FakeEsClient([], [
-            'hits' => [
-                'total' => ['value' => 1],
-                'hits' => [
-                    ['_id' => '9', '_source' => ['status' => 9], 'sort' => [9]],
-                ],
-            ],
-        ]);
-        $builder = new EsQueryBuilderIntegrated($client, 'test_index', [
-            'skip_bootstrap' => true,
-            'cache_enabled' => true,
-            'cache_prefix' => 'es_retry_',
-            'cache_retry_max' => 1,
-            'cache_retry_delay' => 1000,
-            'log_queries' => false,
-        ]);
+            'hits' => ['hits' => [['_id' => '1', '_source' => ['sort' => 3]]]],
+        ], 1);
+        $builder = $this->cachedBuilder($client);
+        $page = $builder->paginate(1);
+        $this->assertSame(3, $page->items()[0]['sort']);
+        $this->assertStringNotContainsString('last_sort', $page->url(2));
+        $this->assertNull($builder->getLastSortValue(collect([['_sort' => null, 'sort' => [3]]])));
+        $this->assertSame([3], $builder->getLastSortValue(collect([['sort' => [3]]])));
+    }
 
-        // Occupy lock so get() goes to retry path
-        $tmp = new EsQueryBuilderIntegrated($client, 'test_index', [
-            'skip_bootstrap' => true,
-            'cache_enabled' => true,
-            'cache_prefix' => 'es_retry_',
-            'log_queries' => false,
-        ]);
-        $key = (function () {
-            return $this->generateCacheKey();
-        })->call($tmp);
-        Cache::put('lock:' . $key, 1, 60);
+    public function test_search_after_uses_the_cursor_even_beyond_the_offset_window(): void
+    {
+        $client = $this->singleHit();
+        $page = $this->cachedBuilder($client)->orderBy('status')->searchAfter([8])->paginate(1, 10001);
+        $this->assertSame(10001, $page->currentPage());
+        $this->assertArrayNotHasKey('from', $client->calls[1]['params']);
+        $this->assertSame([8], $client->calls[1]['params']['body']['search_after']);
+    }
 
-        $result = $builder->take(5)->get();
-        $this->assertCount(1, $result);
+    public function test_search_after_requires_an_explicit_sort(): void
+    {
+        $this->expectException(\InvalidArgumentException::class);
+        $this->expectExceptionMessage('sort');
+        $this->cachedBuilder($this->singleHit())->take(1)->searchAfter([8])->get();
+    }
+
+    public function test_automatic_pagination_keeps_an_explicit_cursor_for_large_results(): void
+    {
+        $client = new FakeEsClient([], [], 200001);
+        $this->cachedBuilder($client)->orderBy('id')->searchAfter([20])->autoPaginate(10);
+        $this->assertSame(['count', 'search'], array_column($client->calls, 'method'));
+        $this->assertSame([20], $client->calls[1]['params']['body']['search_after']);
+        $this->assertArrayNotHasKey('scroll', $client->calls[1]['params']);
+    }
+
+    public function test_custom_scroll_store_keeps_the_latest_id_and_leaves_session_untouched(): void
+    {
+        $client = new class([], ['_scroll_id' => 'first'], 4) extends FakeEsClient {
+            public function scroll(array $params): array
+            {
+                parent::scroll($params);
+                return ['_scroll_id' => 'second', 'hits' => ['hits' => [['_id' => '3']]]];
+            }
+        };
+        $id = null;
+        $store = function ($next = null) use (&$id) {
+            return $id = $next ?? $id;
+        };
+        $query = $this->cachedBuilder($client)->orderBy('id');
+        $query->scrollPaginate(2, '30s', $store);
+        $this->assertSame('first', $id);
+        request()->merge(['page' => 2]);
+        $page = $query->scrollPaginate(2, '30s', $store);
+        $this->assertSame('3', $page->items()[0]['_id']);
+        $this->assertSame(['scroll_id' => 'first', 'scroll' => '30s'], $client->calls[3]['params']);
+        $this->assertSame('second', $id);
+        $this->assertFalse(session()->has('es_scroll_id'));
     }
 }

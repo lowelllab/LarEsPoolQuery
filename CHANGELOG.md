@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased — 2026-12-19（查询构建器模块化）
+
+### Changed
+- 增加 `Lowell\EsQueryBuilder\Query\QueryBuilder` 入口。原有 `EsQueryBuilderIntegrated` 继续支持链式调用、旧类型闭包、子类扩展和 Laravel 容器解析。
+- 拆分条件构建、字段映射、DSL 校验与编译、查询执行、分页和缓存。普通查询与分页共用计数逻辑。
+- 缓存键格式已更新，升级后首次查询会重新填充缓存，原有缓存按原 TTL 过期。
+- `searchAfter()` 需要显式排序，`whereNested()` 需要非空路径，`between`、`not between` 和日期等值区间需要使用 `[最小值, 最大值]`。无效输入会抛出 `InvalidArgumentException`。
+
+### Fixed
+- `clearIndexCache()` 对分页和复用的构建器生效。不同字段别名的缓存相互隔离，分页链接根据当前请求生成。
+- 游标分页跳过按偏移量切片的完整结果缓存，避免重复第一页。总数标记为 `gte` 时不再将命中记录作为完整结果缓存。
+- `search_after` 不再受偏移量窗口限制，未排序时业务字段 `sort` 不再被识别为游标。
+
 ## Unreleased — 2026-12-19（Elasticsearch 7.17 / 8.x / 9.x）
 
 ### Added

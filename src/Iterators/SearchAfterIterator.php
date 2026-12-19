@@ -2,7 +2,7 @@
 
 namespace Lowell\EsQueryBuilder\Iterators;
 
-use Lowell\EsQueryBuilder\EsQueryBuilderIntegrated;
+use Lowell\EsQueryBuilder\Query\QueryBuilder;
 use Illuminate\Support\Collection;
 use Iterator;
 use Illuminate\Support\Facades\Log;
@@ -15,7 +15,7 @@ use Illuminate\Support\Facades\Log;
 class SearchAfterIterator implements Iterator
 {
     /**
-     * @var EsQueryBuilderIntegrated 克隆后的查询构建器实例，避免污染原实例
+     * @var QueryBuilder 克隆后的查询构建器实例，避免污染原实例
      */
     private $builder;
 
@@ -42,10 +42,10 @@ class SearchAfterIterator implements Iterator
     /**
      * 构造函数
      *
-     * @param EsQueryBuilderIntegrated $builder 查询构建器实例
+     * @param QueryBuilder $builder 查询构建器实例
      * @throws \InvalidArgumentException 当未设置排序条件时抛出异常
      */
-    public function __construct(EsQueryBuilderIntegrated $builder)
+    public function __construct(QueryBuilder $builder)
     {
         // 克隆构建器避免影响外部实例
         $this->builder = clone $builder;
@@ -91,10 +91,7 @@ class SearchAfterIterator implements Iterator
     public function next(): void
     {
         // 提取当前页最后一条记录的排序值（_sort 为 ES 元数据，不会被同名 _source 字段遮蔽）
-        $lastRecord = $this->currentPage->last();
-        $this->lastSortValues = is_array($lastRecord)
-            ? ($lastRecord['_sort'] ?? $lastRecord['sort'] ?? null)
-            : null;
+        $this->lastSortValues = $this->builder->getLastSortValue($this->currentPage);
 
         // 获取下一页数据
         $this->currentPage = $this->fetchPage();
