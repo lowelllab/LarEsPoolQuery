@@ -8,6 +8,8 @@ use InvalidArgumentException;
 use Lowell\EsQueryBuilder\Contracts\DocumentClientInterface;
 use Lowell\EsQueryBuilder\Contracts\EsClientInterface;
 use Lowell\EsQueryBuilder\Contracts\IndexClientInterface;
+use Lowell\EsQueryBuilder\Contracts\PointInTimeClientInterface;
+use Lowell\EsQueryBuilder\Contracts\SqlClientInterface;
 
 /**
  * Builds a version-aware EsClientInterface from hosts/auth or an existing vendor client.
@@ -41,7 +43,7 @@ class EsClientFactory
      *         sniff_interval?: int
      *     }
      * } $config
-     * @return EsClientInterface&DocumentClientInterface&IndexClientInterface
+     * @return EsClientInterface&DocumentClientInterface&IndexClientInterface&PointInTimeClientInterface&SqlClientInterface
      */
     public static function fromConfig(array $config): EsClientInterface
     {
@@ -86,9 +88,14 @@ class EsClientFactory
         return new $adapter($client);
     }
 
-    /**
-     * SDK major for the bundled adapters. Custom clients need not expose a vendor SDK.
-     */
+    /** Read the SDK actually wrapped by this client, including its minor version. */
+    public static function sdkVersion(EsClientInterface $client): ?string
+    {
+        $raw = $client->raw();
+        return defined($raw::class . '::VERSION') && is_string($raw::VERSION) ? $raw::VERSION : null;
+    }
+
+    /** SDK major for the bundled adapters. Custom clients need not expose a vendor SDK. */
     public static function sdkMajor(EsClientInterface $client): ?int
     {
         foreach (self::ADAPTERS as $major => $adapter) {

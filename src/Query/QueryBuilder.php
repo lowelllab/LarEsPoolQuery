@@ -4,8 +4,10 @@ namespace Lowell\EsQueryBuilder\Query;
 
 use Illuminate\Support\Arr;
 use Illuminate\Support\Facades\Log;
+use Lowell\EsQueryBuilder\Advanced\Capabilities;
 use Lowell\EsQueryBuilder\Cache\CachesQueries;
 use Lowell\EsQueryBuilder\Client\EsClientFactory;
+use Lowell\EsQueryBuilder\Contracts\CapabilitiesInterface;
 use Lowell\EsQueryBuilder\Contracts\EsClientInterface;
 use Lowell\EsQueryBuilder\Pagination\PaginatesQueries;
 use Psr\Log\LoggerInterface;
@@ -29,6 +31,8 @@ class QueryBuilder
     protected $index;
     protected $config;
     protected $health = null;
+    private ?array $serverInfo = null;
+    private ?CapabilitiesInterface $capabilities = null;
     protected $dsl = [];
     protected $select = [];
     protected $fieldAliases = [];
@@ -99,6 +103,10 @@ class QueryBuilder
     {
         try {
             $versionResponse = $this->client->info();
+            $this->serverInfo = $versionResponse;
+            if (($this->config['capabilities'] ?? null) instanceof Capabilities) {
+                $this->config['capabilities']->rememberServerInfo($this->client, $versionResponse);
+            }
             $esVersion = $versionResponse['version']['number'] ?? '';
             if (!empty($esVersion)) {
                 $this->health = true;
@@ -123,6 +131,16 @@ class QueryBuilder
             $this->health = false;
             Log::error('Failed to check ES version', ['exception' => $e]);
         }
+    }
+
+    /** 复用构造阶段的 info()，子查询和普通查询不会额外探测版本。 */
+    public function capabilities(): CapabilitiesInterface
+    {
+        return $this->capabilities ??= $this->config['capabilities'] ?? new Capabilities(
+            $this->client,
+            config('elasticsearch.features', []),
+            $this->serverInfo,
+        );
     }
 
     public function checkESHealth()

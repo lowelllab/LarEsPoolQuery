@@ -25,6 +25,11 @@ return [
         ],
     ],
 
+    // 仅在有权使用 semantic_text 且已配置推理端点的部署上启用。其他功能可按 EsFeature 的值单独关闭。
+    'features' => [
+        'semantic_search' => env('ES_SEMANTIC_SEARCH_ENABLED', false),
+    ],
+
     'query_builder' => [
         'log_queries' => filter_var(env('ES_LOG_QUERIES', false), FILTER_VALIDATE_BOOLEAN),
         'throw_exceptions' => filter_var(env('ES_THROW_EXCEPTIONS', true), FILTER_VALIDATE_BOOLEAN),

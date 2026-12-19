@@ -5,12 +5,17 @@ namespace Lowell\EsQueryBuilder\Client;
 use Lowell\EsQueryBuilder\Contracts\DocumentClientInterface;
 use Lowell\EsQueryBuilder\Contracts\EsClientInterface;
 use Lowell\EsQueryBuilder\Contracts\IndexClientInterface;
+use Lowell\EsQueryBuilder\Contracts\PointInTimeClientInterface;
+use Lowell\EsQueryBuilder\Contracts\SqlClientInterface;
 
 /**
  * Adapter for elasticsearch-php 7.17 (Elasticsearch\Client).
  */
-class Elasticsearch7Adapter implements EsClientInterface, DocumentClientInterface, IndexClientInterface
+class Elasticsearch7Adapter implements EsClientInterface, DocumentClientInterface, IndexClientInterface,
+    PointInTimeClientInterface, SqlClientInterface
 {
+    use ValidatesResponses;
+    use SupportsAdvancedOperations;
     use SupportsWriteOperations;
 
     /** @var object */

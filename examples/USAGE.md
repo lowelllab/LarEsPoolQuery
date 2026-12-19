@@ -6,6 +6,7 @@
 
 ### 边界速记
 
+- [高级查询与版本能力](../README.md#高级查询与版本能力)覆盖 PIT、SQL、ES|QL、精确向量检索、kNN 和语义查询。`pitIterator()` 自动续用最新快照标识，不与已有的 `searchAfter()` 混用。
 - 本包支持查询和[文档、索引管理](../README.md#文档与索引管理)。SQL 同步由宿主处理，查询不支持 join/union。
 - `filter`+`should` 必须手写 `minimumShouldMatch(1)`。
 - nested 名值同层；keyword 字段勿乱加 `.keyword`；全文用 `match` 勿对 text 中间 like。

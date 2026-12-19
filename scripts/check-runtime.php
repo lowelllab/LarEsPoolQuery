@@ -3,6 +3,10 @@
 declare(strict_types=1);
 
 use Composer\InstalledVersions;
+use Lowell\EsQueryBuilder\Advanced\Capabilities;
+use Lowell\EsQueryBuilder\Advanced\PointInTime;
+use Lowell\EsQueryBuilder\Advanced\QueryLanguages;
+use Lowell\EsQueryBuilder\Advanced\VectorSearch;
 use Lowell\EsQueryBuilder\Client\EsClientFactory;
 use Lowell\EsQueryBuilder\Client\PsrHttpClientFactory;
 use Lowell\EsQueryBuilder\Document\BulkManager;
@@ -34,4 +38,8 @@ new DocumentManager($client);
 new BulkManager($client);
 new IndexManager($client);
 new AliasManager($client);
+$capabilities = new Capabilities($client);
+new PointInTime($client, $capabilities);
+new QueryLanguages($client, $capabilities);
+new VectorSearch($client, $capabilities);
 printf("Runtime OK: elasticsearch-php %s, %s\n", $version, get_class($client));

@@ -2,10 +2,12 @@
 
 namespace Lowell\EsQueryBuilder\Pagination;
 
+use Generator;
 use Illuminate\Pagination\LengthAwarePaginator;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\Log;
 use InvalidArgumentException;
+use Lowell\EsQueryBuilder\Advanced\PointInTime;
 use RuntimeException;
 use Throwable;
 
@@ -15,6 +17,44 @@ trait PaginatesQueries
     protected $offset = 0;
     protected $limit = 0;
     protected $searchAfter = null;
+
+    /**
+     * 在同一快照内遍历命中记录。保留条件、排序和字段别名，take() 限制总行数。
+     * PIT 管理自己的游标，且每次打开独立的快照，不读取普通分页缓存。
+     *
+     * @return Generator<int, array>
+     */
+    public function pitIterator(int $pageSize = 500, string $keepAlive = '1m'): Generator
+    {
+        return (clone $this)->iterateSnapshot($pageSize, $keepAlive);
+    }
+
+    private function iterateSnapshot(int $pageSize, string $keepAlive): Generator
+    {
+        if ($this->offset !== 0 || $this->limit < 0 || !empty($this->searchAfter)
+            || $this->preference !== null || $this->aggregations !== []) {
+            throw new InvalidArgumentException('PIT does not accept skip, negative take, search_after, preference or aggregations.');
+        }
+        // 保留子类 buildParams() 注入的过滤条件。不可移植的请求参数必须拒绝，不能悄悄丢掉。
+        $params = $this->buildParams();
+        if (array_diff(array_keys($params), ['index', 'body', '_source', 'size', 'from'])
+            || ($params['from'] ?? 0) !== 0 || (isset($params['size']) && $params['size'] !== $this->getLimit())) {
+            throw new InvalidArgumentException('PIT cannot safely apply custom request parameters or routing.');
+        }
+        $body = $params['body'];
+        if (array_key_exists('_source', $params)) {
+            $body['_source'] = $params['_source'];
+        }
+        $limit = $this->getLimit();
+        $pit = new PointInTime($this->client, $this->capabilities());
+        $size = $limit > 0 ? min($pageSize, $limit) : $pageSize;
+        foreach ($pit->iterate($params['index'], $body, $size, $keepAlive) as $key => $hit) {
+            yield $this->processResults(['hits' => ['hits' => [$hit]]])->first();
+            if ($limit > 0 && $key + 1 >= $limit) {
+                return;
+            }
+        }
+    }
 
     /**
      * 跳过指定数量的记录

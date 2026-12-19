@@ -2,17 +2,24 @@
 
 namespace Lowell\EsQueryBuilder\Client;
 
+use Lowell\EsQueryBuilder\Advanced\UnsupportedFeatureException;
 use Lowell\EsQueryBuilder\Contracts\DocumentClientInterface;
 use Lowell\EsQueryBuilder\Contracts\EsClientInterface;
+use Lowell\EsQueryBuilder\Contracts\EsqlClientInterface;
 use Lowell\EsQueryBuilder\Contracts\IndexClientInterface;
+use Lowell\EsQueryBuilder\Contracts\PointInTimeClientInterface;
+use Lowell\EsQueryBuilder\Contracts\SqlClientInterface;
 
 /**
  * Shared response handling for the 8.x and 9.x PHP clients.
  *
  * @internal
  */
-abstract class ModernElasticsearchAdapter implements EsClientInterface, DocumentClientInterface, IndexClientInterface
+abstract class ModernElasticsearchAdapter implements EsClientInterface, DocumentClientInterface, IndexClientInterface,
+    PointInTimeClientInterface, SqlClientInterface, EsqlClientInterface
 {
+    use ValidatesResponses;
+    use SupportsAdvancedOperations;
     use SupportsWriteOperations;
 
     /** @var object */
@@ -26,6 +33,14 @@ abstract class ModernElasticsearchAdapter implements EsClientInterface, Document
     public function info(): array
     {
         return $this->toArray($this->client->info());
+    }
+
+    public function esqlQuery(array $params): array
+    {
+        if (!method_exists($this->client, 'esql')) {
+            throw new UnsupportedFeatureException('ES|QL requires elasticsearch-php 8.11 or newer.');
+        }
+        return $this->requireResponse($this->client->esql()->query($params));
     }
 
     public function search(array $params): array

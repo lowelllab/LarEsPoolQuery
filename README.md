@@ -1,6 +1,6 @@
 # lowell/laravel-es-query-builder
 
-Laravel 风格的 Elasticsearch 查询构建器，支持链式 DSL、分页（from/size、search_after、scroll）、缓存和 nested 查询。ES **7.17、8.x、9.x** 共用查询、[文档写入、批量操作、索引和别名管理](#文档与索引管理) API。
+Laravel 风格的 Elasticsearch 查询构建器，支持链式 DSL、分页、缓存和 nested 查询。ES **7.17、8.x、9.x** 共用查询和[文档与索引管理](#文档与索引管理) API。使用 [PIT、SQL、ES|QL、向量和语义检索](#高级查询与版本能力) 前可检查部署能否使用对应功能。
 
 ## 安装
 
@@ -106,6 +106,106 @@ $qb->where('status', 1)->where(function ($q) {
 ```php
 $qb->where('status', 1)->orWhere('name_cn', 'match', '沙发')->minimumShouldMatch(0);
 ```
+
+## 高级查询与版本能力
+
+以下是本包使用的请求形式所要求的最低版本。服务端和官方 PHP 客户端必须同主版本，且两者都达到表中的版本。默认适用于 Elastic 标准发行版，未知版本、OSS 和 Serverless 需要宿主提供适合部署的能力判断。
+
+| 能力标识 | 最低版本 | 入口 |
+|---|---|---|
+| `point_in_time` | 7.17 | `QueryBuilder::pitIterator()`、`PointInTime::iterate()` |
+| `es_sql` | 7.17 | `QueryLanguages::sql()`、`sqlRows()`、`closeSqlCursor()` |
+| `vector_script_score` | 7.17 | `VectorSearch::exact()`，用余弦相似度精确扫描 |
+| `knn_search` | 8.4 | `VectorSearch::knn()`，使用搜索请求的顶层 `knn` |
+| `esql` | 8.11 | `QueryLanguages::esql()` |
+| `semantic_search` | 8.15 | `VectorSearch::semantic()`，需启用开关和推理服务 |
+| `esql_fork` | 9.1 | `QueryLanguages::esqlFork()` |
+
+```php
+use Lowell\EsQueryBuilder\Advanced\EsFeature;
+use Lowell\EsQueryBuilder\Advanced\QueryLanguages;
+use Lowell\EsQueryBuilder\Advanced\VectorSearch;
+use Lowell\EsQueryBuilder\Contracts\CapabilitiesInterface;
+
+$caps = app(CapabilitiesInterface::class);
+$canUseKnn = $caps->supports(EsFeature::KNN_SEARCH);
+$canUseSql = $caps->supports('es_sql');
+```
+
+`supports()` 检查适配器、版本和部署配置。未知能力返回 `false`，连接失败会抛出原始异常。`assertSupports()` 和不受支持的高级查询会抛出 `Lowell\EsQueryBuilder\Advanced\UnsupportedFeatureException`。版本检查不验证具体字段、账号权限、许可证或实时模型状态。服务端拒绝或返回不完整结果时会抛出异常。
+
+宿主可以在 `config/elasticsearch.php` 的 `features` 下按表中标识关闭能力，例如 `'esql' => false` 也会关闭 `esql_fork`。手动开启不能绕过版本要求。已发布旧配置的应用需手动合并新配置。自定义客户端可以绑定 `CapabilitiesInterface`，使用 PIT、SQL 或 ES|QL 还需实现相应的 `PointInTimeClientInterface`、`SqlClientInterface` 或 `EsqlClientInterface`。原有 `EsClientInterface` 保持兼容。
+
+### PIT 快照遍历
+
+```php
+use Lowell\EsQueryBuilder\Query\QueryBuilder;
+
+$rows = app(QueryBuilder::class)->useAlias('products')
+    ->where('stock', '>', 0)
+    ->select('sku as code', 'stock')
+    ->orderBy('stock', 'desc')
+    ->pitIterator(pageSize: 200, keepAlive: '2m');
+
+try {
+    foreach ($rows as $row) {
+        // 处理 $row['code'] 和 $row['stock']
+    }
+} finally {
+    unset($rows);
+}
+```
+
+创建迭代器时固定查询条件，开始迭代时打开快照。插入、删除和更新不会改变已打开的快照。每页沿用最新 PIT ID 和完整排序游标，自动补充 `_shard_doc`，不读写普通分页缓存。`take()` 限制总行数。请勿混用 `skip`、外部 `searchAfter`、`preference`、自定义路由、折叠或聚合。需要原始命中数据时可用 `app(\Lowell\EsQueryBuilder\Advanced\PointInTime::class)->iterate('products', $body)`。
+
+PIT 和 SQL 生成器会在读取结束、异常或销毁时尝试释放资源。提前 `break` 且仍持有生成器变量时应及时 `unset`。`keepAlive` 应覆盖处理一页数据所需的时间。参考 [Elastic 快照分页说明](https://www.elastic.co/docs/reference/elasticsearch/rest-apis/paginate-search-results)。
+
+### SQL 和 ES|QL
+
+```php
+$queries = app(QueryLanguages::class);
+$sql = 'SELECT sku, stock FROM "products" WHERE stock >= ? ORDER BY sku';
+foreach ($queries->sqlRows($sql, [10], fetchSize: 200) as [$sku, $stock]) {
+    // 按行处理，sqlRows 自动获取后续页面
+}
+
+if ($caps->supports('esql')) {
+    $table = $queries->esql('FROM products | WHERE stock >= ? | KEEP sku, stock | LIMIT 20', [10]);
+    $rows = $table['values'];
+}
+if ($caps->supports('esql_fork')) {
+    $branches = $queries->esqlFork('products', [
+        'WHERE stock == 0 | LIMIT 5',
+        'WHERE stock > 100 | LIMIT 5',
+    ]);
+}
+```
+
+`sql()` 返回第一页，若响应带 `cursor` 且无需继续读取，请调用 `closeSqlCursor($page['cursor'])`。`esql()` 和 `esqlFork()` 返回包含 `columns` 和 `values` 的原始表格，结果受 ES|QL 行数限制。`esqlFork()` 接收 2 至 8 个分支，`_fork` 标明来源。只使用应用控制的查询文本、索引名和分支，外部值用 `params` 绑定。原始查询中的具体命令由服务端校验。参考 [SQL 游标分页](https://www.elastic.co/docs/reference/query-languages/sql/sql-pagination)和 [FORK 命令](https://www.elastic.co/docs/reference/query-languages/esql/commands/fork)。
+
+### 向量与语义检索
+
+```php
+$vectors = app(VectorSearch::class);
+$vector = [1.0, 0.0, 0.0, 0.0]; // 必须匹配 embedding 的 dims
+$filter = ['range' => ['stock' => ['gt' => 0]]];
+if ($caps->supports('knn_search')) {
+    $response = $vectors->knn('products', 'embedding', $vector, 10, 100, $filter);
+} else {
+    $response = $vectors->exact('products', 'embedding', $vector, 10, $filter);
+}
+$hits = $response['hits']['hits'];
+
+if ($caps->supports('semantic_search')) {
+    $semantic = $vectors->semantic('products', 'description', '适合小客厅的沙发', 10, $filter);
+}
+```
+
+- `exact` 要求 `dense_vector` 字段，过滤后逐条计算 `cosineSimilarity + 1.0`，忽略缺少向量的文档。需要允许脚本评分和高开销查询。示例由应用显式选择精确扫描，大索引建议先缩小范围。
+- `knn` 要求可索引的 `dense_vector`，满足 `1 ≤ k ≤ numCandidates ≤ 10000`。过滤在选取候选时执行。两种方式的评分尺度可能不同。三个方法均保留原始 `_score`。
+- `semantic` 使用 [`semantic_text`](https://www.elastic.co/docs/reference/elasticsearch/mapping-reference/semantic-text) 的推理端点。确认许可、索引映射和推理服务可用后，在宿主环境设置 `ES_SEMANTIC_SEARCH_ENABLED=true`。默认关闭，包不会自动部署模型。新版 Elastic 将 [`semantic` 查询](https://www.elastic.co/docs/reference/query-languages/query-dsl/query-dsl-semantic-query)列为旧版语法，此处用于兼容 8.15 起的集群。
+
+独立使用时，可将同一个 `$client = EsClientFactory::fromConfig($config)` 和 `$caps = new \Lowell\EsQueryBuilder\Advanced\Capabilities($client)` 传入 `new VectorSearch($client, $caps)`、`new QueryLanguages($client, $caps)` 或 `new PointInTime($client, $caps)`。
 
 ## 文档与索引管理
 
@@ -242,7 +342,9 @@ composer test:integration              # Docker ES @9200
 composer test:e2e                      # MySQL(13306) 灌数 → ES → 查询构建器全链路
 ```
 
-密钥只放 `.env.testing`（已 gitignore）。  
+高级查询测试按真实服务端版本验证支持路径和拒绝路径。若测试集群已配置专用文本嵌入端点，可以在 `.env.testing` 设置 `ES_TEST_INFERENCE_ID`，在 ES 8.15+ 执行真实语义索引和检索。该测试向指定端点发送固定示例文本，可能产生推理费用。未设置时只验证语义能力开关及版本判断。
+
+密钥只放 `.env.testing`（已 gitignore）。
 E2E 会在 `estest` 库创建 `esqb_product*` 表并写入 12 条商品，同步到索引 `lowell_esqb_e2e_product`。
 
 ## 目录
@@ -252,6 +354,7 @@ E2E 会在 `estest` 库创建 `esqb_product*` 表并写入 12 条商品，同步
 | `src/EsQueryBuilderIntegrated.php` | 旧版兼容入口 |
 | `src/Query/` | 查询构建器、字段映射、条件校验、DSL 编译及查询执行 |
 | `src/Document/`、`src/Index/` | 单文档、批量及条件操作，索引与别名管理 |
+| `src/Advanced/` | 版本能力判断、PIT 快照遍历、SQL、ES|QL、向量和语义检索 |
 | `src/Pagination/`、`src/Iterators/` | 普通分页、游标分页、Scroll 和顺序迭代 |
 | `src/Cache/` | 查询缓存键、索引版本、锁和重试 |
 | `src/Client/`、`src/Contracts/` | 官方客户端适配和节点管理 |

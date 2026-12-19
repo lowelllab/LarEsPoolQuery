@@ -3,7 +3,9 @@
 namespace Lowell\EsQueryBuilder\Providers;
 
 use Illuminate\Support\ServiceProvider;
+use Lowell\EsQueryBuilder\Advanced\Capabilities;
 use Lowell\EsQueryBuilder\Client\EsClientFactory;
+use Lowell\EsQueryBuilder\Contracts\CapabilitiesInterface;
 use Lowell\EsQueryBuilder\Contracts\DocumentClientInterface;
 use Lowell\EsQueryBuilder\Contracts\EsClientInterface;
 use Lowell\EsQueryBuilder\Contracts\IndexClientInterface;
@@ -21,6 +23,13 @@ class EsQueryBuilderServiceProvider extends ServiceProvider
         $this->app->singleton(EsClientInterface::class, function ($app) {
             $config = $app['config']->get('elasticsearch.client', []);
             return EsClientFactory::fromConfig($config);
+        });
+
+        $this->app->singletonIf(CapabilitiesInterface::class, function ($app) {
+            return new Capabilities(
+                $app->make(EsClientInterface::class),
+                $app['config']->get('elasticsearch.features', []),
+            );
         });
 
         // 只在解析相应管理器时检查能力，保留仅实现查询接口的自定义客户端。
@@ -43,7 +52,9 @@ class EsQueryBuilderServiceProvider extends ServiceProvider
                 return new $builder(
                     $app->make(EsClientInterface::class),
                     $index,
-                    $app['config']->get('elasticsearch.query_builder', [])
+                    $app['config']->get('elasticsearch.query_builder', []) + [
+                        'capabilities' => $app->make(CapabilitiesInterface::class),
+                    ]
                 );
             });
         }

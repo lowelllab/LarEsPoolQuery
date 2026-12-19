@@ -1,0 +1,159 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Lowell\EsQueryBuilder\Advanced;
+
+use Generator;
+use InvalidArgumentException;
+use LogicException;
+use Lowell\EsQueryBuilder\Contracts\CapabilitiesInterface;
+use Lowell\EsQueryBuilder\Contracts\EsClientInterface;
+use Lowell\EsQueryBuilder\Contracts\PointInTimeClientInterface;
+use Lowell\EsQueryBuilder\Query\QueryValidator;
+use Lowell\EsQueryBuilder\Support\WriteGuard;
+use RuntimeException;
+use Throwable;
+use UnexpectedValueException;
+
+/** 使用同一个 PIT 和 search_after 逐页读取快照，不使用普通查询缓存。 */
+final class PointInTime
+{
+    private const CONFLICTS = [
+        'index', 'routing', 'preference', 'pit', 'keep_alive', 'from', 'size', 'search_after',
+        'scroll', 'slice', 'collapse', 'terminate_after', 'allow_partial_search_results',
+    ];
+
+    public function __construct(
+        private readonly EsClientInterface $client,
+        private readonly CapabilitiesInterface $capabilities,
+    ) {
+    }
+
+    /**
+     * 首次迭代时才打开 PIT。提前跳出循环且仍持有生成器变量时，请 unset 以立即释放。
+     *
+     * @return Generator<int, array<string, mixed>> 原始 hit，含 _source、sort 等返回字段。
+     */
+    public function iterate(
+        string $index,
+        array $body = [],
+        int $pageSize = 500,
+        string $keepAlive = '1m',
+    ): Generator {
+        WriteGuard::target($index);
+        if ($pageSize < 1 || !preg_match('/^[1-9][0-9]*(?:d|h|m|s|ms|micros|nanos)$/D', $keepAlive)) {
+            throw new InvalidArgumentException('PIT requires a positive pageSize and a positive keepAlive duration.');
+        }
+        foreach ($body as $key => $_) {
+            if (!is_string($key) || in_array($key, self::CONFLICTS, true)) {
+                throw new InvalidArgumentException("Invalid PIT search body parameter [{$key}].");
+            }
+        }
+        foreach (['query', 'post_filter'] as $key) {
+            if (is_array($body[$key] ?? null) && is_array($body[$key]['bool'] ?? null)) {
+                QueryValidator::assertShouldSemanticsAreExplicit($body[$key]['bool'], "PIT {$key}");
+            }
+        }
+        $body['sort'] = self::sort(array_key_exists('sort', $body) ? $body['sort'] : []);
+        $body['size'] = $pageSize;
+        $body['track_total_hits'] ??= false;
+
+        $client = $this->client;
+        if (!$client instanceof PointInTimeClientInterface) {
+            throw new LogicException('PIT iteration requires a client implementing PointInTimeClientInterface.');
+        }
+        $this->capabilities->assertSupports(EsFeature::POINT_IN_TIME);
+        $opened = $client->openPointInTime(['index' => $index, 'keep_alive' => $keepAlive]);
+        $id = self::id($opened['id'] ?? null);
+        $finished = false;
+        try {
+            ResponseGuard::assertComplete($opened);
+            do {
+                $body['pit'] = ['id' => $id, 'keep_alive' => $keepAlive];
+                // index、routing 和 preference 由 PIT 继承，搜索请求不能再次指定。
+                $response = $client->search(['body' => $body, 'allow_partial_search_results' => false]);
+                if (array_key_exists('pit_id', $response)) {
+                    $id = self::id($response['pit_id']);
+                }
+                ResponseGuard::assertComplete($response);
+                $hits = self::validatedHits($response, $body);
+                if (!$hits) {
+                    break;
+                }
+                $body['search_after'] = $hits[array_key_last($hits)]['sort'];
+                foreach ($hits as $hit) {
+                    yield $hit;
+                }
+            } while (count($hits) === $pageSize);
+            $finished = true;
+        } finally {
+            try {
+                $closed = $client->closePointInTime(['body' => ['id' => $id]]);
+                if (($closed['succeeded'] ?? null) !== true) {
+                    throw new RuntimeException('Elasticsearch failed to close the PIT.');
+                }
+            } catch (Throwable $error) {
+                // 正常读完时报告关闭错误。异常退出或销毁生成器时不能覆盖原始异常。
+                if ($finished) {
+                    throw $error;
+                }
+            }
+        }
+    }
+
+    private static function id(mixed $id): string
+    {
+        if (!is_string($id) || trim($id) === '') {
+            throw new UnexpectedValueException('Elasticsearch returned an invalid PIT ID.');
+        }
+        return $id;
+    }
+
+    /** 先校验整页，避免不完整或重复的游标导致输出重复、漏读或无限循环。 */
+    private static function validatedHits(array $response, array $body): array
+    {
+        $hits = $response['hits']['hits'] ?? null;
+        if (!is_array($hits) || !array_is_list($hits) || count($hits) > $body['size']) {
+            throw new UnexpectedValueException('Invalid PIT search hits.');
+        }
+        $after = $body['search_after'] ?? null;
+        $previous = null;
+        foreach ($hits as $hit) {
+            $sort = is_array($hit) ? ($hit['sort'] ?? null) : null;
+            if (!is_array($sort) || !array_is_list($sort) || count($sort) !== count($body['sort'])
+                || $sort === $after || $sort === $previous) {
+                throw new UnexpectedValueException('Missing, malformed or repeated PIT sort values.');
+            }
+            $previous = $sort;
+        }
+        return $hits;
+    }
+
+    /** 显式追加唯一的分片内文档序号，业务排序相同时也有稳定游标。 */
+    private static function sort(mixed $sort): array
+    {
+        if (!is_array($sort) || !array_is_list($sort)) {
+            $sort = [$sort];
+        }
+        $result = [];
+        $hasShardDoc = false;
+        foreach ($sort as $entry) {
+            if (is_string($entry) && trim($entry) !== '') {
+                $result[] = $entry;
+                $hasShardDoc = $hasShardDoc || $entry === '_shard_doc';
+            } elseif (is_array($entry) && !array_is_list($entry)) {
+                foreach ($entry as $field => $options) {
+                    $result[] = [$field => $options];
+                    $hasShardDoc = $hasShardDoc || $field === '_shard_doc';
+                }
+            } else {
+                throw new InvalidArgumentException('PIT sort expects field names or sort objects.');
+            }
+        }
+        if (!$hasShardDoc) {
+            $result[] = ['_shard_doc' => 'asc'];
+        }
+        return $result;
+    }
+}

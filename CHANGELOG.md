@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased — 2026-12-19（高级查询和版本能力）
+
+### Added
+- 新增 `CapabilitiesInterface`、`EsFeature` 和 `UnsupportedFeatureException`。高级查询按实际服务端和 SDK 版本、客户端接口及部署开关判断可用性。
+- ES 7.17 起支持 PIT 快照迭代、SQL 参数绑定与游标分页、基于 `script_score` 的精确余弦检索。两个查询入口都提供 `pitIterator()`。
+- ES 8.4 起支持带过滤的顶层 kNN，8.11 起支持 ES|QL，8.15 起支持 `semantic_text` 语义查询，9.1 起支持 ES|QL `FORK` 多分支查询。
+- 语义查询默认关闭。已发布配置的应用需要合并 `features`，配置推理端点并显式启用 `ES_SEMANTIC_SEARCH_ENABLED`。测试环境可设置 `ES_TEST_INFERENCE_ID` 验证推理流程。
+- 新增三代客户端的高级查询集成测试。覆盖快照期间的并发写入、SQL 游标释放、向量过滤、版本拒绝及部分结果检查。
+
 ## Unreleased — 2026-12-19（文档写入和索引管理）
 
 ### Added
