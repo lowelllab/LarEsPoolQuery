@@ -1,6 +1,6 @@
 # 宿主日更全量重建 + 别名切换（约 800 万级）
 
-> **包外能力。** 本说明供 Laravel 宿主对照落地；`lowell/laravel-es-query-builder` 只负责按别名查询，不提供 Schedule / Job / Canal / 别名流水线。  
+> 宿主负责调度、分片、数据校验和回滚。本包提供建索引、批量写入和切换别名的[管理器](../README.md#文档与索引管理)。
 > 伪代码骨架见 [`reindex/`](reindex/)（**不**参与 Composer autoload / 包测试）。
 
 ## 1. 目标与默认策略
@@ -24,7 +24,7 @@ $qb = new EsQueryBuilderIntegrated($client, 'products');
 $qb->useAlias('products');
 ```
 
-切别名后若启用了查询结果缓存，宿主须显式失效：`EsQueryBuilderIntegrated::clearIndexCache('products')`（按索引/别名递增缓存版本号，任意 Cache 驱动可用），或对构建器 `setVersion`。包不感知别名切换。
+使用 `app(\Lowell\EsQueryBuilder\Index\AliasManager::class)->switchTo('products', $newIndex)` 时，管理器会更新查询缓存版本并清理当前进程的 mapping。使用下文原生客户端骨架时，宿主需要调用 `EsQueryBuilderIntegrated::clearIndexCache('products')` 和 `EsQueryBuilderIntegrated::clearMappingCache('products')`。其他常驻进程也需要重新加载 mapping。
 
 ## 2. 架构总览
 

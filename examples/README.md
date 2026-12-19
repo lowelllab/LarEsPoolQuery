@@ -11,7 +11,8 @@
 | 范围内 | 范围外（宿主自建） |
 |--------|-------------------|
 | 链式拼装 ES bool DSL 并执行 search/count | MySQL 读写、CDC、定时全量/增量同步 |
-| 7.17 / 8.x / 9.x 客户端适配、分页、结果缓存 | 索引生命周期、ILM、别名切换流水线 |
+| 7.17 / 8.x / 9.x 客户端适配、分页、结果缓存 | 自动化调度、ILM、切换时机及回滚策略 |
+| 文档增删改、批量与按条件操作、索引和别名管理 | 业务数据装配、mapping 设计、上线前数据核验 |
 | nested / filter / match 等查询语义 | 自定义 analyzer、同义词、IK 安装与调参 |
 | 与 Laravel Cache / Pagination 集成 | 业务权限、多租户隔离、审计 |
 
@@ -31,7 +32,7 @@
 - MySQL `group_key` → ES `group`：列名与字段名可以不同，查询必须用 **ES 字段名**。
 - 软删、上下架以**已写入文档**为准；只改库不刷 ES 会出现读写不一致。
 - nested 数组在文档内是「快照」；子表变更后需重新索引该商品文档。
-- **日更全量重建 + 别名切换（约 800 万级，包外）**：见 [`daily-reindex-alias-switch.md`](daily-reindex-alias-switch.md) 与骨架 [`reindex/`](reindex/)。本包只查稳定别名（`useAlias`），不提供 Schedule / Job / 切流。
+- **日更全量重建与别名切换**可参考 [`daily-reindex-alias-switch.md`](daily-reindex-alias-switch.md) 与骨架 [`reindex/`](reindex/)。宿主调度和核验数据后，可用 `AliasManager::switchTo()` 切换别名。
 
 ### Mapping / 字段类型边界
 
@@ -162,18 +163,15 @@ WHERE p.deleted_at IS NULL AND p.status = 1
 ```php
 use Examples\ProductDocument;
 use Lowell\EsQueryBuilder\Client\EsClientFactory;
+use Lowell\EsQueryBuilder\Index\IndexManager;
 
 $client = EsClientFactory::fromConfig(config('elasticsearch.client'));
 $index = 'lowell_esqb_e2e_product'; // 或 config('elasticsearch.prefix') . 'product'
 
-$raw = $client->raw();
-if ($raw->indices()->exists(['index' => $index])->asBool()) {
-    $raw->indices()->delete(['index' => $index]);
+$indices = new IndexManager($client);
+if (!$indices->exists($index)) {
+    $indices->create($index, ProductDocument::indexBody());
 }
-$raw->indices()->create([
-    'index' => $index,
-    'body' => ProductDocument::indexBody(),
-]);
 ```
 
 curl 等价：
@@ -190,18 +188,18 @@ curl -u elastic:$ES_PASSWORD -X PUT "http://127.0.0.1:9200/lowell_esqb_e2e_produ
 
 ```php
 use Examples\ProductDocument;
+use Lowell\EsQueryBuilder\Document\BulkManager;
 
 // $product = esqb_product 一行（含 group_key）
 // $params / $attrs / $prices = 子表行数组
 $doc = ProductDocument::fromMysql($product, $params, $attrs, $prices);
 
-$client->raw()->bulk([
-    'refresh' => true,
-    'body' => [
-        ['index' => ['_index' => $index, '_id' => (string) $doc['id']]],
-        $doc,
-    ],
-]);
+$result = (new BulkManager($client))->indexMany($index, [
+    ['id' => $doc['id'], 'document' => $doc],
+], ['refresh' => 'wait_for']);
+if ($result['errors']) {
+    throw new RuntimeException("Failed to index {$result['failed']} product(s).");
+}
 ```
 
 文档形态（节选，`P-CHAIR-001`）：

@@ -1,6 +1,6 @@
 # lowell/laravel-es-query-builder
 
-Laravel 风格的 Elasticsearch 查询构建器，支持链式 DSL、分页（from/size、search_after、scroll）、缓存和 nested 查询。ES **7.17、8.x、9.x** 共用查询 API。
+Laravel 风格的 Elasticsearch 查询构建器，支持链式 DSL、分页（from/size、search_after、scroll）、缓存和 nested 查询。ES **7.17、8.x、9.x** 共用查询、[文档写入、批量操作、索引和别名管理](#文档与索引管理) API。
 
 ## 安装
 
@@ -107,10 +107,99 @@ $qb->where('status', 1)->where(function ($q) {
 $qb->where('status', 1)->orWhere('name_cn', 'match', '沙发')->minimumShouldMatch(0);
 ```
 
+## 文档与索引管理
+
+四个管理器都要求传入实际索引名或别名。它们不读取默认索引，也不自动拼接 `elasticsearch.prefix`。示例使用独立的演示索引，执行前请确认名称未被占用。
+
+```php
+use Lowell\EsQueryBuilder\Document\BulkManager;
+use Lowell\EsQueryBuilder\Document\DocumentManager;
+use Lowell\EsQueryBuilder\Index\AliasManager;
+use Lowell\EsQueryBuilder\Index\IndexManager;
+
+$indices = app(IndexManager::class);
+$aliases = app(AliasManager::class);
+$docs = app(DocumentManager::class);
+$bulk = app(BulkManager::class);
+
+$index = 'demo_products_v1';
+$alias = 'demo_products';
+$indices->create($index, [
+    'mappings' => ['properties' => [
+        'sku' => ['type' => 'keyword'],
+        'stock' => ['type' => 'integer'],
+    ]],
+]);
+$aliases->add($alias, $index, ['is_write_index' => true]);
+
+$created = $docs->create($alias, 1, ['sku' => 'A', 'stock' => 10]);
+$docs->update($alias, 1, ['stock' => 9], [
+    'if_seq_no' => $created['_seq_no'],
+    'if_primary_term' => $created['_primary_term'],
+    'refresh' => 'wait_for',
+]);
+$source = $docs->get($alias, 1)['_source'];
+$docs->upsert($alias, 2, ['sku' => 'B', 'stock' => 3]);
+$docs->delete($alias, 2);
+```
+
+`create` 只新增，重复 ID 抛出 409。`index($index, $id, $document)` 会完整替换同 ID 的文档，传入 `null` 由 ES 生成 ID。`update` 合并字段，`upsert` 在文档缺失时创建。`exists` 返回布尔值。SDK 的 404、409 等异常会向调用方传递，写入不会使用查询端的降级策略。
+
+### 批量与按条件操作
+
+```php
+$result = $bulk->execute($alias, [
+    ['action' => 'update', 'id' => 1, 'document' => ['stock' => 8]],
+    ['action' => 'create', 'id' => 3, 'document' => ['sku' => 'C', 'stock' => 2]],
+    ['action' => 'upsert', 'id' => 4, 'document' => ['sku' => 'D', 'stock' => 0]],
+], ['refresh' => 'wait_for', 'require_alias' => true], chunkSize: 500);
+
+if ($result['errors']) {
+    // items 与输入顺序一致。记录失败项，再决定是否重试。
+    foreach ($result['items'] as $item) {
+        $detail = reset($item);
+        if (isset($detail['error']) || $detail['status'] >= 300) {
+            report(new RuntimeException('Bulk failed for ID ' . ($detail['_id'] ?? '?')));
+        }
+    }
+}
+```
+
+`execute` 支持 `index/create/update/upsert/delete`，返回 `succeeded`、`failed`、`errors`、`items` 和累计 `took`。仅 `index` 可省略 `id`，`delete` 不带 `document`。删除缺失文档的 404 计为失败。`upsert` 在原始响应中对应 `update`。
+
+- 单一操作可用 `indexMany/createMany/updateMany/upsertMany`，每行省略 `action`。`deleteMany` 直接接收 ID 列表。
+- 默认每 500 条提交一次。大批量导入可将生成器传给 `executeBatches`，用 `foreach` 逐批消费结果，开始迭代才会发送请求。逐项失败会继续下一批，参数或传输异常中断执行，已成功的写入不会回滚。
+
+按条件操作接受单个 ES 查询子句。请先核对命中范围，必要时用 `max_docs` 限制数量。
+
+```php
+$query = ['term' => ['sku' => 'D']];
+$options = ['refresh' => true, 'max_docs' => 1];
+$updated = $docs->updateByQuery($alias, $query, ['stock' => 1], $options);
+$deleted = $docs->deleteByQuery($alias, $query, $options);
+```
+
+支持 `term/terms/ids/exists/range/prefix/match/match_phrase/nested/bool`。拒绝空条件、`match_all`、纯排除条件和多目标名称。`must/filter` 与 `should` 混用时必须显式设置 `minimum_should_match`。更新用参数化 Painless 替换指定顶层字段。两种操作均同步执行，`refresh` 只接受布尔语义。超时或响应包含失败项时抛出 `Lowell\EsQueryBuilder\Document\ByQueryException`，可从 `$e->response` 查看部分执行结果。
+
+### 索引和别名
+
+| 管理器 | 方法与行为 |
+|---|---|
+| `IndexManager` | `create` 可传 `settings/mappings/aliases`。`exists/get/getMapping/getSettings/refresh` 用于检查和刷新。`putMapping/putSettings/delete` 先读取别名元数据，只接受单个物理索引。 |
+| `AliasManager` | `add/remove/exists/get/indexesFor` 的首个参数均为别名。`indexesFor` 对缺失别名返回 `[]`。`update` 接受 ES 的 `add/remove` 动作列表，拒绝 `remove_index`。 |
+
+新索引建好、灌数并核验后，调用 `$aliases->switchTo('demo_products', 'demo_products_v2')`。管理器先读取绑定，再用一次 `_aliases` 请求移除旧关联并添加新关联，保留旧索引及已有的过滤、路由等配置。若多个旧绑定的配置冲突，需用第三个参数显式指定。宿主应串行执行同一别名的切换，并在删除旧索引前确认读写正常。
+
+### 缓存与接入
+
+- 写入后管理器会清理进程内 mapping 并更新 Laravel 查询缓存版本。别名查询还会跟踪 mapping 返回的物理索引版本。需要立即通过搜索读到结果时，单条和批量写入可用 [`refresh=wait_for`](https://www.elastic.co/docs/reference/elasticsearch/rest-apis/refresh-parameter)，或在整批导入后调用 `$indices->refresh($index)`。
+- 按条件写入和刷新通过索引元数据解析别名。缺少元数据读取权限时只能保证请求名失效。使用原生客户端、跳过 mapping 加载或在包外切换别名时，请对相关名称调用 `QueryBuilder::clearIndexCache($name)` 和 `QueryBuilder::clearMappingCache($name)`。常驻进程在其他进程切换映射后也要重新加载 mapping。
+- 工厂创建的适配器可直接传给四个管理器的构造函数。`EsClientInterface` 保持原样。自定义只读客户端可继续用于查询，需要写入时可在 Laravel 中另行绑定 `Contracts\DocumentClientInterface` 和 `Contracts\IndexClientInterface`。
+
 ## 使用边界（摘要）
 
-- **是** Laravel 风格 ES 查询构建器；**不是** SQL ORM / 同步管道 / 分析器运维工具。
-- 不支持 `join` / `union` / `lock`；数据写入与 mapping 由宿主负责。
+- 业务文档装配、同步调度、mapping 设计和分析器运维由宿主负责。
+- 查询构建器不支持 `join` / `union` / `lock`。
 - nested 参数名+值须同一 `whereNested`；已是 keyword 的字段不要再拼 `.keyword`。
 - 完整边界说明见 [`examples/README.md#使用边界说明`](examples/README.md#使用边界说明)，硬约束见 [`spec/global/constraints.md`](spec/global/constraints.md)。
 
@@ -162,6 +251,7 @@ E2E 会在 `estest` 库创建 `esqb_product*` 表并写入 12 条商品，同步
 |------|------|
 | `src/EsQueryBuilderIntegrated.php` | 旧版兼容入口 |
 | `src/Query/` | 查询构建器、字段映射、条件校验、DSL 编译及查询执行 |
+| `src/Document/`、`src/Index/` | 单文档、批量及条件操作，索引与别名管理 |
 | `src/Pagination/`、`src/Iterators/` | 普通分页、游标分页、Scroll 和顺序迭代 |
 | `src/Cache/` | 查询缓存键、索引版本、锁和重试 |
 | `src/Client/`、`src/Contracts/` | 官方客户端适配和节点管理 |

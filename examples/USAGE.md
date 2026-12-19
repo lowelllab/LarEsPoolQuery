@@ -6,7 +6,7 @@
 
 ### 边界速记
 
-- 本包只拼/执行 ES DSL，不做 SQL 同步、不做 join/union。
+- 本包支持查询和[文档、索引管理](../README.md#文档与索引管理)。SQL 同步由宿主处理，查询不支持 join/union。
 - `filter`+`should` 必须手写 `minimumShouldMatch(1)`。
 - nested 名值同层；keyword 字段勿乱加 `.keyword`；全文用 `match` 勿对 text 中间 like。
 - examples 不 autoload；mapping/样例数据以线上与 `composer test:e2e` 为准。

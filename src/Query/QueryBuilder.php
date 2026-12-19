@@ -197,6 +197,7 @@ class QueryBuilder
         $config['skip_bootstrap'] = true;
         $sub = $this->createChildQuery($config);
         $sub->esFieldMapping = $this->esFieldMapping;
+        $sub->mappingSources = $this->mappingSources;
         $sub->fieldAnalyzers = $this->fieldAnalyzers;
         $sub->fieldsConfig = $this->fieldsConfig;
         $sub->useFieldPrefix($this->fieldPrefix);

@@ -16,11 +16,13 @@ trait FieldMapping
     private $fieldPrefix = '';
     protected $esFieldMapping = [];
     protected $fieldAnalyzers = [];
+    /** @var list<string> 通过别名查询时，记录 getMapping 返回的物理索引。 */
+    private array $mappingSources = [];
 
     /**
      * 进程内 mapping 缓存：index => ['mappings'=>..., 'analyzers'=>...]
      *
-     * @var array<string, array{mappings: array, analyzers: array}>
+     * @var array<string, array{mappings: array, analyzers: array, sources: list<string>}>
      */
     protected static $mappingCache = [];
 
@@ -32,6 +34,7 @@ trait FieldMapping
         if (isset(self::$mappingCache[$this->index])) {
             $this->esFieldMapping = self::$mappingCache[$this->index]['mappings'];
             $this->fieldAnalyzers = self::$mappingCache[$this->index]['analyzers'];
+            $this->mappingSources = self::$mappingCache[$this->index]['sources'];
             return;
         }
 
@@ -39,6 +42,7 @@ trait FieldMapping
         self::$mappingCache[$this->index] = [
             'mappings' => $this->esFieldMapping,
             'analyzers' => $this->fieldAnalyzers,
+            'sources' => $this->mappingSources,
         ];
     }
 
@@ -52,6 +56,11 @@ trait FieldMapping
             return;
         }
         unset(self::$mappingCache[$index]);
+        foreach (self::$mappingCache as $name => $entry) {
+            if (in_array($index, $entry['sources'], true)) {
+                unset(self::$mappingCache[$name]);
+            }
+        }
     }
 
     /**
@@ -61,6 +70,7 @@ trait FieldMapping
     {
         $this->esFieldMapping = [];
         $this->fieldAnalyzers = [];
+        $this->mappingSources = [];
         if (!empty($this->config['skip_bootstrap'])) {
             return;
         }
@@ -324,6 +334,8 @@ trait FieldMapping
      */
     public function loadFieldMapping(array $mapping): self
     {
+        $this->mappingSources = array_values(array_diff(array_map('strval', array_keys($mapping)), [$this->index]));
+        sort($this->mappingSources, SORT_STRING);
         $firstKey = array_key_first($mapping);
         $mapping = $mapping[$firstKey];
         $this->esFieldMapping = $mapping['mappings'];

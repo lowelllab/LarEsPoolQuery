@@ -2,15 +2,19 @@
 
 namespace Lowell\EsQueryBuilder\Client;
 
+use Lowell\EsQueryBuilder\Contracts\DocumentClientInterface;
 use Lowell\EsQueryBuilder\Contracts\EsClientInterface;
+use Lowell\EsQueryBuilder\Contracts\IndexClientInterface;
 
 /**
  * Shared response handling for the 8.x and 9.x PHP clients.
  *
  * @internal
  */
-abstract class ModernElasticsearchAdapter implements EsClientInterface
+abstract class ModernElasticsearchAdapter implements EsClientInterface, DocumentClientInterface, IndexClientInterface
 {
+    use SupportsWriteOperations;
+
     /** @var object */
     private $client;
 

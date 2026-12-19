@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased — 2026-12-19（文档写入和索引管理）
+
+### Added
+- ES 7.17、8.x、9.x 共用 `DocumentManager` 和 `BulkManager`。支持单文档读写、乐观并发控制、按条件更新或删除、混合批次、流式分批和逐项错误结果。
+- `IndexManager` 支持创建、检查、刷新、更新 mapping 和 settings，以及删除指定物理索引。`AliasManager` 支持查询、增删和切换别名，可保留过滤与路由配置。
+- 写入通过独立的 `DocumentClientInterface` 和 `IndexClientInterface` 接入。已有 `EsClientInterface` 和查询入口保持兼容。
+
+### Changed
+- 管理器写入后使相关查询缓存和进程内 mapping 缓存失效。别名查询的缓存键包含已解析的物理索引版本。
+- 新增真实集群写入测试，覆盖 404、409、批量部分失败、条件写入、别名切换和缓存一致性。
+
 ## Unreleased — 2026-12-19（查询构建器模块化）
 
 ### Changed

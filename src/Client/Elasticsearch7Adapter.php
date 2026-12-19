@@ -2,13 +2,17 @@
 
 namespace Lowell\EsQueryBuilder\Client;
 
+use Lowell\EsQueryBuilder\Contracts\DocumentClientInterface;
 use Lowell\EsQueryBuilder\Contracts\EsClientInterface;
+use Lowell\EsQueryBuilder\Contracts\IndexClientInterface;
 
 /**
  * Adapter for elasticsearch-php 7.17 (Elasticsearch\Client).
  */
-class Elasticsearch7Adapter implements EsClientInterface
+class Elasticsearch7Adapter implements EsClientInterface, DocumentClientInterface, IndexClientInterface
 {
+    use SupportsWriteOperations;
+
     /** @var object */
     private $client;
 

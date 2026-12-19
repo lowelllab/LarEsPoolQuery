@@ -5,6 +5,10 @@ declare(strict_types=1);
 use Composer\InstalledVersions;
 use Lowell\EsQueryBuilder\Client\EsClientFactory;
 use Lowell\EsQueryBuilder\Client\PsrHttpClientFactory;
+use Lowell\EsQueryBuilder\Document\BulkManager;
+use Lowell\EsQueryBuilder\Document\DocumentManager;
+use Lowell\EsQueryBuilder\Index\AliasManager;
+use Lowell\EsQueryBuilder\Index\IndexManager;
 
 require dirname(__DIR__) . '/vendor/autoload.php';
 
@@ -26,4 +30,8 @@ if ($major >= 8) {
     PsrHttpClientFactory::make(true);
     PsrHttpClientFactory::make(false, 2.0);
 }
+new DocumentManager($client);
+new BulkManager($client);
+new IndexManager($client);
+new AliasManager($client);
 printf("Runtime OK: elasticsearch-php %s, %s\n", $version, get_class($client));

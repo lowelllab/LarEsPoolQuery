@@ -5,7 +5,9 @@ namespace Lowell\EsQueryBuilder\Client;
 use Elastic\Elasticsearch\Client as ModernClient;
 use Elasticsearch\Client as LegacyClient;
 use InvalidArgumentException;
+use Lowell\EsQueryBuilder\Contracts\DocumentClientInterface;
 use Lowell\EsQueryBuilder\Contracts\EsClientInterface;
+use Lowell\EsQueryBuilder\Contracts\IndexClientInterface;
 
 /**
  * Builds a version-aware EsClientInterface from hosts/auth or an existing vendor client.
@@ -39,6 +41,7 @@ class EsClientFactory
      *         sniff_interval?: int
      *     }
      * } $config
+     * @return EsClientInterface&DocumentClientInterface&IndexClientInterface
      */
     public static function fromConfig(array $config): EsClientInterface
     {

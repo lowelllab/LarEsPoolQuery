@@ -4,9 +4,12 @@ namespace Lowell\EsQueryBuilder\Providers;
 
 use Illuminate\Support\ServiceProvider;
 use Lowell\EsQueryBuilder\Client\EsClientFactory;
+use Lowell\EsQueryBuilder\Contracts\DocumentClientInterface;
 use Lowell\EsQueryBuilder\Contracts\EsClientInterface;
+use Lowell\EsQueryBuilder\Contracts\IndexClientInterface;
 use Lowell\EsQueryBuilder\EsQueryBuilderIntegrated;
 use Lowell\EsQueryBuilder\Query\QueryBuilder;
+use LogicException;
 
 class EsQueryBuilderServiceProvider extends ServiceProvider
 {
@@ -19,6 +22,17 @@ class EsQueryBuilderServiceProvider extends ServiceProvider
             $config = $app['config']->get('elasticsearch.client', []);
             return EsClientFactory::fromConfig($config);
         });
+
+        // 只在解析相应管理器时检查能力，保留仅实现查询接口的自定义客户端。
+        foreach ([DocumentClientInterface::class, IndexClientInterface::class] as $contract) {
+            $this->app->bindIf($contract, function ($app) use ($contract) {
+                $client = $app->make(EsClientInterface::class);
+                if (!$client instanceof $contract) {
+                    throw new LogicException("The configured client does not implement {$contract}. Bind it separately.");
+                }
+                return $client;
+            });
+        }
 
         foreach ([QueryBuilder::class, EsQueryBuilderIntegrated::class] as $builder) {
             $this->app->bind($builder, function ($app) use ($builder) {

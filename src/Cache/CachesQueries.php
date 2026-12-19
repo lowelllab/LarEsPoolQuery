@@ -156,6 +156,13 @@ trait CachesQueries
             'aliases' => $this->fieldAliases,
             'preference' => $this->preference,
         ] + $pagination;
+        // 切换别名后复用原查询对象，也要根据当前的物理索引计算缓存键。
+        if ($this->mappingSources && empty($this->config['skip_bootstrap'])) {
+            $this->bootstrapFieldMapping();
+        }
+        foreach ($this->mappingSources as $index) {
+            $data['source_versions'][$index] = QueryCacheManager::version(self::indexCacheVersionKey($index));
+        }
         return $this->config['cache_prefix'] . $prefix . md5(json_encode($data));
     }
 

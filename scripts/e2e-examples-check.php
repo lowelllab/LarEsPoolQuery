@@ -19,7 +19,9 @@ require dirname(__DIR__) . '/examples/QueryRecipes.php';
 use Examples\ProductDocument;
 use Examples\QueryRecipes;
 use Lowell\EsQueryBuilder\Client\EsClientFactory;
+use Lowell\EsQueryBuilder\Document\BulkManager;
 use Lowell\EsQueryBuilder\EsQueryBuilderIntegrated;
+use Lowell\EsQueryBuilder\Index\IndexManager;
 use Lowell\EsQueryBuilder\Providers\EsQueryBuilderServiceProvider;
 use Orchestra\Testbench\Foundation\Application as TestbenchApplication;
 
@@ -81,7 +83,8 @@ $client = EsClientFactory::fromConfig([
 ]);
 
 $index = (getenv('ES_DEFAULT_INDEX') ?: 'lowell_esqb_e2e_product') . '_examples';
-$raw = $client->raw();
+$indices = new IndexManager($client);
+$created = false;
 
 echo "== examples/ProductDocument + QueryRecipes against {$index} ==\n";
 
@@ -119,22 +122,14 @@ try {
     check('prices.sales_price → salesPrice', isset($chair['prices'][0]['salesPrice']));
 
     // 2. 用 examples 的 index body 建索引并灌数
-    try {
-        $raw->indices()->delete(['index' => $index]);
-    } catch (Throwable $e) {
-        // 首次运行没有该索引
+    if ($indices->exists($index)) {
+        $indices->delete($index);
     }
-    $raw->indices()->create(['index' => $index, 'body' => ProductDocument::indexBody()]);
-
-    $body = [];
-    foreach ($docs as $doc) {
-        $body[] = ['index' => ['_index' => $index, '_id' => (string) $doc['id']]];
-        $body[] = $doc;
-    }
-    $bulk = $raw->bulk(['body' => $body, 'refresh' => true]);
-    // 7.17 返回数组，8.x / 9.x 返回 Elasticsearch 响应对象
-    $bulk = is_object($bulk) ? $bulk->asArray() : $bulk;
-    check('bulk 无错误', empty($bulk['errors']));
+    $indices->create($index, ProductDocument::indexBody());
+    $created = true;
+    $rows = array_map(static fn (array $doc) => ['id' => $doc['id'], 'document' => $doc], $docs);
+    $bulk = (new BulkManager($client))->indexMany($index, $rows, ['refresh' => true], chunkSize: 5);
+    check('bulk 无错误', !$bulk['errors'] && $bulk['succeeded'] === count($docs));
 
     // 3. QueryRecipes 全部跑通
     EsQueryBuilderIntegrated::clearMappingCache($index);
@@ -167,10 +162,8 @@ try {
         check('fuzzyMultiAnd 结果均未软删 ' . $row['uniqid'], ($row['deleted_at'] ?? null) === null);
     }
 } finally {
-    try {
-        $raw->indices()->delete(['index' => $index]);
-    } catch (Throwable $e) {
-        // 清理失败不影响结论
+    if ($created) {
+        $indices->delete($index);
     }
 }
 
