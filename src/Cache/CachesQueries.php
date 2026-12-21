@@ -262,6 +262,10 @@ trait CachesQueries
             'version' => $this->version,
             'aliases' => $this->fieldAliases,
         ] + $requests;
+        if ($this->fieldAliases) {
+            // 带别名的旧缓存可能忽略了点路径，或已经覆盖了同名字段。
+            $data['projection_version'] = 2;
+        }
         // 物理索引名也可能已被复用为别名。共享映射失效后按当前绑定计算缓存键。
         if (empty($this->config['skip_bootstrap'])) {
             $this->bootstrapFieldMapping();

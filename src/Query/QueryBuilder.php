@@ -108,7 +108,7 @@ class QueryBuilder
         $this->loadFieldsConfig();
         if (empty($this->config['skip_bootstrap'])) {
             $this->checkESVersion();
-            $this->bootstrapFieldMapping();
+            $this->reloadFieldMapping();
         }
     }
 
@@ -196,7 +196,7 @@ class QueryBuilder
         $previous = $this->serverInfo['cluster_uuid'] ?? null;
         $this->loadServerInfo(true);
         if ($this->health && !$this->config['skip_bootstrap']
-            && $previous !== ($this->serverInfo['cluster_uuid'] ?? null)) {
+            && ($this->mappingRetryPending || $previous !== ($this->serverInfo['cluster_uuid'] ?? null))) {
             $this->reloadFieldMapping();
         }
         return $this->health;
@@ -214,12 +214,17 @@ class QueryBuilder
      */
     public function switchIndex(string $index)
     {
-        if ($index === $this->index) {
+        if ($index === $this->index && !$this->mappingRetryPending) {
             return $this;
         }
+        // 在副本上解析目标，严格模式失败时保留原索引、映射和缓存版本。
+        $target = clone $this;
+        $target->index = $index;
+        $target->indexCacheVersion = null;
+        $target->reloadFieldMapping();
         $this->index = $index;
         $this->indexCacheVersion = null;
-        $this->reloadFieldMapping();
+        $this->copyFieldMappingFrom($target);
         return $this;
     }
 
@@ -264,10 +269,7 @@ class QueryBuilder
         $config['skip_bootstrap'] = true;
         $sub = $this->createChildQuery($config);
         $sub->serverInfo = $this->serverInfo;
-        $sub->esFieldMapping = $this->esFieldMapping;
-        $sub->mappingSources = $this->mappingSources;
-        $sub->mappingConflicts = $this->mappingConflicts;
-        $sub->fieldAnalyzers = $this->fieldAnalyzers;
+        $sub->copyFieldMappingFrom($this);
         $sub->fieldsConfig = $this->fieldsConfig;
         $sub->useFieldPrefix($this->fieldPrefix);
         return $sub;
@@ -311,22 +313,7 @@ class QueryBuilder
      */
     public function select(...$fields)
     {
-        $this->select = [];
-        $this->fieldAliases = [];
-
-        $flattenedFields = Arr::flatten($fields);
-
-        foreach ($flattenedFields as $field) {
-            // 检查是否包含别名语法
-            if (preg_match('/^(.*?)(?:\s+as\s+|\s+)(\S+)$/i', $field, $matches)) {
-                $originalField = trim($matches[1]);
-                $alias = trim($matches[2]);
-                $this->select[] = $originalField;
-                $this->fieldAliases[$originalField] = $alias;
-            } else {
-                $this->select[] = $field;
-            }
-        }
+        [$this->select, $this->fieldAliases] = FieldProjection::parse(Arr::flatten($fields));
 
         return $this;
     }

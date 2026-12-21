@@ -40,7 +40,7 @@ trait OptimizesQueries
     /** 只展示 ES 请求的 body。SDK 的 index、routing 等外层参数不在其中。 */
     public function toDslJson(bool $pretty = false, bool $optimized = true): string
     {
-        $body = (clone $this)->buildParams()['body'];
+        $body = (clone $this)->checkedParams()['body'];
         if ($optimized) {
             $body = DslOptimizer::optimize($body, $this->config['optimization']);
         }
@@ -51,7 +51,7 @@ trait OptimizesQueries
     public function queryStats(): array
     {
         $options = $this->config['optimization'];
-        $body = (clone $this)->buildParams()['body'];
+        $body = (clone $this)->checkedParams()['body'];
         return QueryComplexityAnalyzer::analyze(
             $body,
             DslOptimizer::optimize($body, $options),
@@ -59,9 +59,21 @@ trait OptimizesQueries
         );
     }
 
-    private function preparedParams(bool $count = false): array
+    /** 先验证子类完成改写的原始条件，再进行计数、按 ID 限定等内部变换。 */
+    private function checkedParams(bool $count = false): array
     {
         $params = $this->buildParams($count);
+        foreach (['query', 'post_filter'] as $key) {
+            if (isset($params['body'][$key])) {
+                QueryValidator::assertQueryBooleans($params['body'][$key], $key);
+            }
+        }
+        return $params;
+    }
+
+    private function preparedParams(bool $count = false): array
+    {
+        $params = $this->checkedParams($count);
         if ($count) {
             $field = $params['body']['collapse']['field'] ?? null;
             $params = self::withoutHitOptions($params);

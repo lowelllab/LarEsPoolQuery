@@ -136,6 +136,10 @@ protected function resultCacheScope(): ?string
 
 `where()`、`select()`、`orderBy()`、`take()`、`distinct()` 等链式配置会保留在构建器中。`first()` 的单条限制、`first($columns)` 和 `get($columns)` 的临时列选择只对本次读取生效。`aggregate()` 和 `count($field)` 不会向后续搜索写入聚合，即使请求失败也不会留下临时指标。
 
+`select('profile.name as person', 'profile.age')` 会向 ES 请求两个原始路径，把 `name` 提到顶层 `person`，同时保留 `profile.age`。显式 `null` 会保留，缺失的路径不生成别名。`items.sku as codes` 按 ES 返回的对象数组顺序收集存在的值。需要逐项保留多个字段之间的对应关系时，请直接选择完整的 `items`。
+
+别名支持 `field as name` 和 `field name`。请给具体路径指定单个顶层名称，避免使用通配符、点号、`_id` 或 `_sort` 作为别名。一个路径不能同时投影成多个名称。输出键重名、父子路径重叠且其中一个改名时，`select()` 会抛出 `InvalidArgumentException` 并保留先前的选择。通配符匹配到额外的同名字段时，在处理响应时抛出 `UnexpectedValueException`。带别名的查询使用独立的投影版本，旧结果缓存会自然到期。
+
 ```php
 $products = new QueryBuilder($client, 'products');
 $products->where('status', 1)->orderBy('id')->select('id as item_id', 'name');
@@ -160,6 +164,9 @@ $doubleStock = $row['_fields']['double_stock'][0] ?? null;
 
 ### 条件与多索引映射
 
+- 条件值为 `null`、范围边界缺失或非有限数时会抛出 `InvalidArgumentException`。查询字段是否存在请用 `whereNull()` 和 `whereNotNull()`。单边范围请用 `where('cost', '>=', 0)`，双边范围请传入两个有效边界。精确匹配支持 `0`、`'0'`、`false` 和空字符串。全文查询、前缀和模糊模式不能留空。原生选项中的 `query`、`value` 和显式 `minimum_should_match` 也会校验。
+- 默认情况下，自动读取 Mapping 失败会抛出原异常。`switchIndex()`、`useAlias()` 和 `from()` 切换失败时保留原目标、原映射和已有查询。
+- 设置 `throw_exceptions=false` 后，构造或切换时可以暂时保留未就绪的新目标。再次切换到同名目标、健康检查成功或构造依赖映射的条件时会重试。若重试仍失败，依赖映射的条件会抛出异常，避免按错误的字段类型继续查询。直接指定 `term`、`match` 或范围条件时，编译这些条件无需重试 Mapping。执行时若无法核实索引来源，将绕过结果缓存。
 - `text` 字段的 `=` 使用 `match`，`!=` 和 `<>` 否定同一匹配条件，可能包含缺失该字段的文档。需要精确比较时使用映射中的 `keyword` 字段。默认 `match` 交给 ES 按字段的 `search_analyzer` 解析，需要指定分析器时显式传 `['query' => $text, 'analyzer' => 'standard']`。
 - `in` 和 `not in` 根据迭代顺序取值，稀疏数组、关联键和迭代器中的重复键都不会丢失候选值。`whereIn()` 和 `whereNotIn()` 接受数组，迭代器用 `where('id', 'in', $values)` 或 `whereArray()`。空列表、非标量或非有限数会在请求前被拒绝。含 `index` 或 `path` 键的输入按原生 terms lookup 校验，须提供 `index`、`id`、`path`，可选 `routing`。`whereArray()` 中任一条件无效时不会写入整批条件。
 - 多索引别名按字段合并映射。字段类型冲突会阻止依赖类型推断的 `=`、`!=`、`<>`、`match_phrase`。开启自动选择子字段时，类型或 `.keyword` 配置冲突也会阻止 `like` 和 `not like`。其他兼容字段仍可查询。应优先统一映射，或明确指定业务需要的字段和 `term`、`match` 等操作符。显式操作符不能保证不同映射拥有相同的检索语义。
@@ -169,8 +176,8 @@ $doubleStock = $row['_fields']['double_stock'][0] ?? null;
 
 | 配置 / 行为 | 说明 |
 |-------------|------|
-| `force_minimum_should_match`（默认 true） | **仅** should（无 must/filter/must_not）且 msm 缺失/0 时强制为 1 |
-| should 语义歧义拦截 | must/filter 与 should 共存且未显式设 msm 时抛 `InvalidArgumentException`。ES 在这种组合下把 msm 默认成 0，should 只影响打分、不参与过滤——`where()->orWhere()` 会静默少返回数据。见下方「OR 查询的正确写法」 |
+| `force_minimum_should_match`（默认 true） | 顶层存在 should 且没有 must/filter 时，缺省阈值固定为 1，包含 must_not 也适用。纯 should 的显式 0 沿用原规则转为 1。混合条件保留显式阈值 |
+| should 语义歧义拦截 | 同组 must/filter 与 should 共存且无阈值时抛 `InvalidArgumentException`。预览和执行都会检查 `buildParams()` 返回的 `query` 和 `post_filter`，包括其中的布尔分组 |
 | `expected_version` | 可选，额外检查服务端的完整版本号，和期望值不符时告警 |
 | `skip_bootstrap` | 跳过 info+mapping（测试/子查询） |
 | `elasticsearch.prefix` | 容器解析 `default_index` 时自动前置；名字已带前缀则不重复拼接 |
@@ -180,7 +187,7 @@ $doubleStock = $row['_fields']['double_stock'][0] ?? null;
 | 非法条件拦截 | 不支持的操作符、`between` 参数个数不对、`dis_max` 传标量、bool 子句名拼错，一律抛 `InvalidArgumentException`，不再静默丢弃条件（丢条件会让过滤失效） |
 | `query_string` 转义 | 除保留字符外，还会把大写 `AND`/`OR`/`NOT`/`TO` 降为小写。Lucene 只认大写形态，否则用户输入 `NOT 任意词` 可命中全库 |
 | DSL 调试日志 | `ES_LOG_QUERIES=true` 只记录请求结构和缓存状态。未配置 `esdsl` 通道时回退默认通道，日志失败不影响查询 |
-| 子查询 | 闭包自动 `newSubBuilder()`，不重复打 ES |
+| 子查询 | 闭包通过 `newSubBuilder()` 复用映射，映射失效或尚未加载成功时会先尝试恢复 |
 | 缓存击穿 | 重试耗尽后回源查询，不返回空集合 |
 | `search_after` | 必须 `take()/size > 0`；游标读 `_sort`（`_source` 同名字段不会遮蔽） |
 | 缓存失效 | `QueryBuilder::clearIndexCache($index)` 同时失效普通查询、完整结果与分页缓存。复用已有实例也生效 |
@@ -224,6 +231,8 @@ return ['items' => $page->items(), 'next' => $page->nextPageUrl()];
 Scroll 默认将 ES 原始 ID 保存在 session，链接只传随机 `scroll_token`。令牌绑定会话、用户、连接作用域、实际请求及投影。同查询有多个窗口时必须携带对应令牌。末页或读取异常时会尝试清理，提前退出可调用 `$query->clearScroll($page->scroll_token)`。同一会话可能并发写入时，请在 Laravel 路由上启用 `->block()` 并使用支持原子锁的共享存储。自定义回调继续管理原始 ID，自行保证隔离与顺序。跨请求使用默认会话时请使用工厂创建的客户端，或确保复用同一自定义客户端实例。
 
 ## OR 查询的正确写法
+
+如果子类会在 `buildParams()` 中追加授权过滤，`orWhere('tenant', 'A')->where('num', 'term', 3, 'must_not')` 默认仍要求命中租户 A。关闭 `force_minimum_should_match` 时，请显式调用 `minimumShouldMatch(1)` 或将 OR 条件放入独立闭包，避免追加过滤后出现歧义。
 
 ES 的 `bool` 与 SQL 的 `OR` 不是一回事：一旦 `bool` 里同时有 `must`/`filter` 和 `should`，
 `minimum_should_match` 默认为 **0**，`should` 就退化成纯打分项，完全不参与过滤。
@@ -475,6 +484,8 @@ $docs->delete($alias, 2);
 内置适配器对文档写入、每个 Bulk 分块、按条件写入、索引和别名变更禁用 SDK 自动重放。创建和推进 Scroll、打开 PIT、提交 SQL 和读取 SQL 下一页也只请求一次，响应丢失后应重新开始遍历。普通搜索仍使用客户端的读重试配置。上述防重放策略也适用于用 `EsClientFactory::wrap()` 包装的官方客户端。直接使用 `raw()`、自定义客户端、HTTP 代理和队列自己的重试策略由宿主控制。
 
 **响应丢失时，写入可能已生效。** 客户端会抛出异常，调用方应先核对服务端状态。需要业务去重时用稳定的业务 ID 和 `create`，遇到 409 时核对已有记录。需要防止覆盖并发更新时携带 `if_seq_no` 和 `if_primary_term`。自动生成 ID 的写入、已部分提交的 Bulk 和按条件写入都不宜直接重发。`retry_on_conflict` 只控制 ES 端的更新冲突处理。
+
+`update()` 使用 `if_seq_no` 和 `if_primary_term` 时，省略 `retry_on_conflict` 或将其设为 `0`。与正数重试次数同时传入时，本包会在写请求和缓存失效之前抛出 `InvalidArgumentException`。
 
 ### 批量与按条件操作
 

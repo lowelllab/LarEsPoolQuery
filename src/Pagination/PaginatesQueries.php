@@ -162,7 +162,7 @@ trait PaginatesQueries
             if ($columns !== ['*']) {
                 $query->select($columns);
             }
-            $params = $query->buildParams();
+            $params = $query->checkedParams();
             $query->assertOffsetParams($params);
             unset($params['track_total_hits']);
             $params['body']['track_total_hits'] = false;
@@ -360,7 +360,7 @@ trait PaginatesQueries
         }
 
         try {
-            $params = $this->buildParams();
+            $params = $this->checkedParams();
             if (($params['from'] ?? 0) !== 0 || ($params['body']['from'] ?? 0) !== 0
                 || array_intersect(['pit', 'search_after', 'collapse', 'slice'], array_keys($params['body']))) {
                 throw new InvalidArgumentException('Scroll cannot be combined with skip, PIT, search_after, collapse or slice.');

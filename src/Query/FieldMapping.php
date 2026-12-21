@@ -35,14 +35,22 @@ trait FieldMapping
     private static int $mappingRevision = 0;
     private ?int $loadedMappingRevision = null;
     private ?int $mappingGeneration = null;
+    /** 自动加载未成功时保留重试标志，与主动跳过引导、手动映射区分。 */
+    private bool $mappingRetryPending = false;
+
+    private function hasManualMapping(): bool
+    {
+        return $this->loadedMappingRevision === null && !$this->mappingRetryPending;
+    }
 
     /** 旧实例按需重新访问共享缓存，未失效的条目不会重新请求 ES。 */
     private function refreshInvalidatedMapping(): void
     {
-        if ($this->config['skip_bootstrap'] || $this->loadedMappingRevision === null) {
+        if ($this->config['skip_bootstrap'] || $this->hasManualMapping()) {
             return;
         }
         // 复用未附加条件的构建器时，首次推断前检查跨进程变更。避免每个 where 都访问 Redis。
+        // 此处重试仍失败就向调用方抛出，不能把未知字段当作 text 编译条件。
         if ($this->loadedMappingRevision !== self::$mappingRevision
             || (($this->mappingGeneration !== null || $this->mappingSources)
                 && QueryDependencies::singleIndex($this->index) && !array_filter($this->dsl['query']['bool'] ?? []))) {
@@ -54,6 +62,19 @@ trait FieldMapping
      * 加载并缓存 index mapping（进程内）。
      */
     protected function bootstrapFieldMapping(): void
+    {
+        if ($this->activeCache !== null && $this->hasManualMapping()) {
+            // 手动映射只定义字段规则。结果缓存仍须核实真实索引来源，不能覆盖调用方的推断规则。
+            $metadata = clone $this;
+            $metadata->resolveFieldMapping();
+            $this->mappingGeneration = $metadata->mappingGeneration;
+            $this->mappingSources = $metadata->mappingSources;
+            return;
+        }
+        $this->resolveFieldMapping();
+    }
+
+    private function resolveFieldMapping(): void
     {
         $cache = $this->activeCache ?? ClientCache::resolve($this->client);
         $generation = null;
@@ -79,10 +100,21 @@ trait FieldMapping
             $this->mappingConflicts = $entry['conflicts'];
             $this->mappingGeneration = $generation;
             $this->loadedMappingRevision = self::$mappingRevision;
+            $this->mappingRetryPending = false;
             return;
         }
 
-        $this->loadFieldMapping($this->client->getMapping(['index' => $this->index]));
+        try {
+            $this->loadFieldMapping($this->client->getMapping(['index' => $this->index]));
+        } catch (Throwable $error) {
+            $this->resetFieldMapping();
+            $this->mappingRetryPending = true;
+            if ($this->activeCache !== null && !$this->config['throw_exceptions'] && !($error instanceof InvalidArgumentException)) {
+                // 无法确认别名来源时，允许已编译的请求直接查询，但不能发布结果缓存。
+                throw new CacheUnavailable('Cannot resolve query mapping.', 0, $error);
+            }
+            throw $error;
+        }
         $this->mappingGeneration = $generation;
         $this->loadedMappingRevision = self::$mappingRevision;
         if (!$reusable) {
@@ -117,24 +149,44 @@ trait FieldMapping
         }
     }
 
-    /**
-     * 索引/别名变更后重新加载 mapping，避免沿用上一个索引的字段类型与分析器
-     */
-    protected function reloadFieldMapping(): void
+    private function copyFieldMappingFrom(self $source): void
+    {
+        $this->mappingGeneration = $source->mappingGeneration;
+        $this->loadedMappingRevision = $source->loadedMappingRevision;
+        $this->mappingRetryPending = $source->mappingRetryPending;
+        $this->esFieldMapping = $source->esFieldMapping;
+        $this->fieldAnalyzers = $source->fieldAnalyzers;
+        $this->mappingSources = $source->mappingSources;
+        $this->mappingConflicts = $source->mappingConflicts;
+    }
+
+    private function resetFieldMapping(): void
     {
         $this->mappingGeneration = null;
         $this->loadedMappingRevision = null;
+        $this->mappingRetryPending = false;
         $this->esFieldMapping = [];
         $this->fieldAnalyzers = [];
         $this->mappingSources = [];
         $this->mappingConflicts = [];
+    }
+
+    /** 索引/别名变更后重新加载 mapping，避免沿用上一个索引的字段类型与分析器。 */
+    protected function reloadFieldMapping(): void
+    {
+        $this->resetFieldMapping();
         if (!empty($this->config['skip_bootstrap'])) {
             return;
         }
+        $this->mappingRetryPending = true;
         try {
             $this->bootstrapFieldMapping();
         } catch (Throwable $e) {
-            $this->queryFailure('query.mapping', $e);
+            $fallback = !$this->config['throw_exceptions'] && !($e instanceof InvalidArgumentException);
+            $this->queryFailure('query.mapping', $e, $fallback);
+            if (!$fallback) {
+                throw $e;
+            }
         }
     }
 
@@ -162,6 +214,9 @@ trait FieldMapping
      */
     protected function qualifyField(string $field): string
     {
+        if (trim($field) === '') {
+            throw new InvalidArgumentException('Expected a non-empty field name.');
+        }
         if ($this->fieldPrefix === '') {
             return $field;
         }
@@ -172,16 +227,16 @@ trait FieldMapping
     }
 
     /** 多字段搜索只补前缀，保留字段名上的权重和通配符。 */
-    private function qualifyNestedFields(mixed $fields): array
+    private function qualifySearchFields(mixed $fields): array
     {
         $fields = is_string($fields) ? [$fields] : $fields;
         if (!is_array($fields) || $fields === []) {
-            throw new InvalidArgumentException('Nested search requires a non-empty list of fields.');
+            throw new InvalidArgumentException('Search requires a non-empty list of fields.');
         }
         $qualified = [];
         foreach ($fields as $field) {
-            if (!is_string($field) || trim($field) === '') {
-                throw new InvalidArgumentException('Nested search fields must be non-empty strings.');
+            if (!is_string($field)) {
+                throw new InvalidArgumentException('Search fields must be non-empty strings.');
             }
             $qualified[] = $this->qualifyField($field);
         }
@@ -416,6 +471,7 @@ trait FieldMapping
         }
         $this->fieldAnalyzers = [];
         $this->flattenFieldMapping('', $this->esFieldMapping['properties'] ?? []);
+        $this->mappingRetryPending = false;
         return $this;
     }
 

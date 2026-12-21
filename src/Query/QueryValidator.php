@@ -3,10 +3,50 @@
 namespace Lowell\EsQueryBuilder\Query;
 
 use InvalidArgumentException;
+use Lowell\EsQueryBuilder\Support\QueryStructure;
 
 /** @internal 在发送请求前拒绝会导致条件失效或语义不明确的输入。 */
 final class QueryValidator
 {
+    /** 校验扩展点返回的查询，仅进入明确的子查询位置，不把字段值或脚本参数当作 DSL。 */
+    public static function assertQueryBooleans(mixed $query, string $context, int $depth = 0): void
+    {
+        if ($query instanceof \stdClass) {
+            $query = (array) $query;
+        }
+        if (!is_array($query) || !$query) {
+            return;
+        }
+        if ($depth > 512) {
+            throw new InvalidArgumentException("Query nesting exceeds the supported depth in {$context}.");
+        }
+        if (array_is_list($query)) {
+            foreach ($query as $clause) {
+                self::assertQueryBooleans($clause, $context, $depth + 1);
+            }
+            return;
+        }
+        $type = array_key_first($query);
+        $children = QueryStructure::childKeys($type);
+        if (!$children) {
+            return;
+        }
+        $options = (array) $query[$type];
+        if ($type === 'bool') {
+            self::assertShouldSemanticsAreExplicit($options, $context);
+        }
+        foreach ($children as $key) {
+            if (!empty($options[$key])) {
+                self::assertQueryBooleans($options[$key], $context, $depth + 1);
+            }
+        }
+        if ($type === 'function_score') {
+            foreach ((array) ($options['functions'] ?? []) as $function) {
+                self::assertQueryBooleans(((array) $function)['filter'] ?? null, $context, $depth + 1);
+            }
+        }
+    }
+
     /**
      * must/filter 与 should 共存、且没有显式 minimum_should_match 时，ES 把 msm 默认成 0：
      * should 只影响打分，完全不参与过滤。从 Laravel 迁过来的 `where()->orWhere()` 正好落进
@@ -161,12 +201,53 @@ final class QueryValidator
         return $lookup;
     }
 
+    /** 校验原生选项中的实际值，保留选项和标量类型，避免把 null 当成无界范围或空模式。 */
+    public static function assertOperand(string $field, string $operator, mixed $value): void
+    {
+        if (is_array($value)) {
+            if (in_array($operator, ['match', 'query_string', 'multi_match'], true)
+                && array_key_exists('minimum_should_match', $value)) {
+                self::assertMinimumShouldMatch($value['minimum_should_match'], $operator);
+            }
+            $value = match ($operator) {
+                'term', 'prefix' => $value['value'] ?? null,
+                'match', 'match_phrase', 'multi_match', 'query_string' => $value['query'] ?? null,
+                default => null,
+            };
+        }
+
+        // 按 JSON 编码后的标量校验枚举及 Carbon 等日期对象，普通 DateTime 的 JSON 是对象。
+        if ($value instanceof \BackedEnum) {
+            $value = $value->value;
+        } elseif ($value instanceof \DateTimeInterface && $value instanceof \JsonSerializable) {
+            $value = $value->jsonSerialize();
+        }
+        if (!is_scalar($value) || (is_float($value) && !is_finite($value))) {
+            throw new InvalidArgumentException(sprintf(
+                'Operator "%s" on field "%s" requires a non-null, finite scalar value. '
+                . 'For missing fields use whereNull() or whereNotNull().',
+                $operator, $field
+            ));
+        }
+
+        // term 允许精确匹配空字符串。不可用 empty()，否则 0、"0" 和 false 也会被拒绝。
+        if (($operator !== 'term' && is_string($value) && trim($value) === '')
+            || ($value === false && in_array($operator, ['like', 'not like', 'query_string'], true))) {
+            throw new InvalidArgumentException(sprintf(
+                'Operator "%s" on field "%s" requires a non-blank value.', $operator, $field
+            ));
+        }
+    }
+
     public static function assertRange(string $field, string $operator, mixed $value): void
     {
         if (!is_array($value) || !array_is_list($value) || count($value) !== 2) {
             throw new InvalidArgumentException(
                 sprintf('%s on field "%s" requires exactly two values [min, max].', $operator, $field)
             );
+        }
+        foreach ($value as $bound) {
+            self::assertOperand($field, $operator, $bound);
         }
     }
 
@@ -176,6 +257,17 @@ final class QueryValidator
             throw new InvalidArgumentException(
                 sprintf('dis_max on field "%s" requires an array of query options.', $field)
             );
+        }
+        if (!is_array($value['queries'] ?? null) || !$value['queries'] || !array_is_list($value['queries'])) {
+            throw new InvalidArgumentException('dis_max requires a non-empty list of queries.');
+        }
+        foreach ($value['queries'] as $query) {
+            if ($query instanceof \stdClass) {
+                $query = (array) $query;
+            }
+            if (!is_array($query) || array_is_list($query)) {
+                throw new InvalidArgumentException('dis_max requires query objects.');
+            }
         }
     }
 }

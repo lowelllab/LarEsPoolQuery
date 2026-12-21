@@ -60,11 +60,7 @@ trait ExecutesQueries
     {
         $source = $hit['_source'] ?? [];
         if ($this->fieldAliases) {
-            $aliased = [];
-            foreach ($source as $field => $value) {
-                $aliased[$this->fieldAliases[$field] ?? $field] = $value;
-            }
-            $source = $aliased;
+            $source = FieldProjection::apply($source, $this->fieldAliases);
         }
         $scripts = $this->dsl['script_fields'] ?? [];
         if ($scripts && isset($hit['fields'])) {
@@ -133,7 +129,7 @@ trait ExecutesQueries
         }
 
         // 必须在 buildParams() 之后判断，子类可能在此注入租户过滤、路由或投影。
-        $params = $query->buildParams();
+        $params = $query->checkedParams();
         if ($query->canGetById($params)) {
             $hit = $query->getById($id, $params);
             // 其他进程可能在解析映射后把物理索引替换为同名别名。GET 不执行别名过滤，
@@ -293,7 +289,7 @@ trait ExecutesQueries
         $query = clone $this;
         $query->skip(0)->take(0)->clearSearchAfter();
         $query->aggregations = [$alias => [$type => array_merge(['field' => $field], $options)]];
-        $params = self::aggregationParams(self::withoutHitOptions($query->buildParams()));
+        $params = self::aggregationParams(self::withoutHitOptions($query->checkedParams()));
         $response = $query->client->search($query->finalizeParams($params));
         ResponseGuard::assertComplete($response);
         $agg = $response['aggregations'][$alias] ?? null;

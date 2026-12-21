@@ -130,6 +130,11 @@ final class WriteGuard
         if (isset($options['if_seq_no']) !== isset($options['if_primary_term'])) {
             throw new InvalidArgumentException('Supply if_seq_no and if_primary_term together.');
         }
+        if (isset($options['if_seq_no']) && ($options['retry_on_conflict'] ?? 0) > 0) {
+            throw new InvalidArgumentException(
+                'A positive retry_on_conflict cannot be combined with if_seq_no and if_primary_term.'
+            );
+        }
         return $options;
     }
 }

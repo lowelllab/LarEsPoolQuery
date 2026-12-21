@@ -5,6 +5,9 @@
 1. 如果已发布 Laravel 配置，将 `'visibility' => env('ES_WRITE_VISIBILITY', 'eventual')` 合并到 `elasticsearch.write`。需写后可搜时设为 `searchable`，删除与之冲突的 `refresh=false` 配置和调用，关闭自动刷新的索引使用 `ES_WRITE_REFRESH=true`。重建配置缓存并重启常驻进程。
 2. 结果键由第 5 版升级到第 6 版，旧条目自然到期。分批部署时先更新所有写入端，完成前暂停依赖别名和外部名单的结果缓存。所有读写端使用同一 Redis 仓库及前缀，重新构造依赖旧映射的查询。回滚前清理受影响目标的版本，避免恢复读取旧结果。
 3. 动态索引、相对日期等查询会直接回源，请关注 `cache.get` 和 `cache.paginate` 的 `bypass` 事件。多进程部署参照 [失效补偿](README.md#缓存失效失败与补偿) 接入独立持久化回调，确保重试只更新缓存。
+4. 检查子类 `buildParams()` 内的 `query` 和 `post_filter`。同组混用 `must/filter` 和 `should` 时显式指定 `minimum_should_match`，仅用作评分时填 `0`。移除条件值及范围中的 `null`，改用单边比较或 `whereNull()`。条件更新同时传入 `if_seq_no` 和 `if_primary_term` 时，删除正数 `retry_on_conflict`。
+5. 检查 `select()` 的别名。点路径别名会生成顶层字段，重复输出名称、同一路径多个名称、覆盖 `_id` 或 `_sort` 的别名会报错。带别名的旧查询结果会自动换键。
+6. 默认模式切换到不存在的索引会抛出原异常，并保留原索引。捕获后请先确认目标再继续查询。允许目标暂时缺失的应用可设 `throw_exceptions=false`，目标就绪后再次切换到同名索引或重新创建条件。依赖映射的条件在恢复失败时仍会抛出异常。
 
 ## 升级到 1.0.0
 

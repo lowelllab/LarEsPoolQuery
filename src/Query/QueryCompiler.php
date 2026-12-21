@@ -10,16 +10,22 @@ final class QueryCompiler
 {
     public static function condition(string $field, string $operator, mixed $value, array $rule): array
     {
+        // 这三个入口在本地转字符串，不能依赖 JSON 编码器处理枚举。
+        if (in_array($operator, ['like', 'not like', 'query_string'], true)) {
+            if ($value instanceof \BackedEnum) {
+                $value = $value->value;
+            } elseif ($value instanceof \Stringable) {
+                $value = (string) $value;
+            }
+        }
         switch ($operator) {
             case '=':
-                if ($rule['default_operator'] === 'match') {
-                    return ['match' => [$field => $value]];
-                }
-                if ($rule['default_operator'] === 'range' && is_array($value) && count($value) === 2) {
+                if ($rule['default_operator'] === 'range' && is_array($value) && array_is_list($value)) {
                     QueryValidator::assertRange($field, $operator, $value);
                     return ['range' => [$field => ['gte' => $value[0], 'lte' => $value[1]]]];
                 }
-                return ['term' => [$field => $value]];
+                $type = $rule['default_operator'] === 'match' ? 'match' : 'term';
+                return self::condition($field, $type, $value, $rule);
             case '!=':
             case '<>':
                 // text 的等号是 match，否定时也必须使用同一个正向条件。
@@ -28,10 +34,12 @@ final class QueryCompiler
             case '<':
             case '>=':
             case '<=':
+                QueryValidator::assertOperand($field, $operator, $value);
                 $comparison = ['>' => 'gt', '<' => 'lt', '>=' => 'gte', '<=' => 'lte'][$operator];
                 return ['range' => [$field => [$comparison => $value]]];
             case 'like':
             case 'not like':
+                QueryValidator::assertOperand($field, $operator, $value);
                 $pattern = EsQueryString::escapeWildcard(trim((string) $value), true);
                 $condition = ['wildcard' => [$field => $pattern]];
                 return $operator === 'like' ? $condition : self::negate($condition);
@@ -47,6 +55,7 @@ final class QueryCompiler
             case 'term':
             case 'prefix':
             case 'match':
+                QueryValidator::assertOperand($field, $operator, $value);
                 // 未显式指定 analyzer 时，由 ES 按字段的 search_analyzer 解析 match。
                 return [$operator => [$field => $value]];
             case 'match_phrase':
@@ -57,12 +66,14 @@ final class QueryCompiler
                         $rule['type'] ?? 'unknown'
                     ));
                 }
+                QueryValidator::assertOperand($field, $operator, $value);
                 return ['match_phrase' => [$field => $value]];
             case 'dis_max':
                 QueryValidator::assertDisMax($field, $value);
                 return ['dis_max' => $value];
             case 'query_string':
             case 'multi_match':
+                QueryValidator::assertOperand($field, $operator, $value);
                 if (!is_array($value)) {
                     $value = [
                         'query' => $operator === 'query_string' ? EsQueryString::escapeQueryString((string) $value) : $value,
@@ -89,12 +100,13 @@ final class QueryCompiler
         $hasShould = !empty($bool['should']);
         $hasMust = !empty($bool['must']);
         $hasFilter = !empty($bool['filter']);
-        $hasMustNot = !empty($bool['must_not']);
-        if (!$hasShould || $hasMust || $hasFilter || $hasMustNot) {
+        if (!$hasShould || $hasMust || $hasFilter) {
             return $dsl;
         }
+        // must_not 不会使 should 变为可选。提前固定默认阈值，避免子类追加 filter 时改变原组含义。
+        // 保留仅 should 时显式 0 强制为 1 的历史规则，带排除条件时尊重显式阈值。
         $msm = $bool['minimum_should_match'] ?? null;
-        if ($msm === null || $msm === 0 || $msm === '0') {
+        if ($msm === null || (empty($bool['must_not']) && ($msm === 0 || $msm === '0'))) {
             $dsl['query']['bool']['minimum_should_match'] = 1;
         }
         return $dsl;

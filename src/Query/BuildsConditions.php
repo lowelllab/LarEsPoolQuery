@@ -36,6 +36,12 @@ trait BuildsConditions
             return $this;
         }
 
+        if (!is_string($field) || trim($field) === '' || !is_string($operator) || trim($operator) === '') {
+            throw new InvalidArgumentException('where requires a non-empty field name and operator.');
+        }
+        if ($value === null) {
+            throw new InvalidArgumentException('Use whereNull() or whereNotNull() to query missing fields.');
+        }
         $condition = $this->buildWhereCondition($field, $operator, $value);
 
         if ($condition) {
@@ -183,13 +189,18 @@ trait BuildsConditions
         // 多字段选项自带目标字段，避免查询 multi_match / query_string 伪字段的 mapping。
         if (is_array($value) && in_array($operator, ['multi_match', 'query_string'], true)) {
             $this->guardListValue($field, $operator, $value, []);
-            if ($this->fieldPrefix !== '' && array_key_exists('fields', $value)) {
-                $value['fields'] = $this->qualifyNestedFields($value['fields']);
+            if (array_key_exists('fields', $value)) {
+                $value['fields'] = $this->qualifySearchFields($value['fields']);
             }
             return QueryCompiler::condition($field, $operator, $value, []);
         }
 
         $field = $this->qualifyField($field);
+        // 显式 term、范围等不依赖字段推断。直接校验并编译，避免映射重试掩盖参数错误。
+        if (!in_array($operator, ['=', '!=', '<>', 'match_phrase', 'like', 'not like'], true)) {
+            $this->guardListValue($field, $operator, $value, []);
+            return QueryCompiler::condition($field, $operator, $value, []);
+        }
         $this->assertCompatibleMapping($field, $operator);
         $rule = $this->getQueryRuleByFieldType($field);
         $this->guardListValue($field, $operator, $value, $rule);
@@ -271,6 +282,7 @@ trait BuildsConditions
 
     public function minimumShouldMatch($value)
     {
+        QueryValidator::assertMinimumShouldMatch($value, 'query');
         if (!isset($this->dsl['query']['bool'])) {
             $this->dsl['query']['bool'] = [];
         }
