@@ -60,6 +60,13 @@ class WhereClauseTest extends TestCase
         $this->assertSame(1, $dsl['query']['bool']['minimum_should_match']);
     }
 
+    public function test_null_minimum_cannot_disable_should_conditions(): void
+    {
+        $this->expectException(\InvalidArgumentException::class);
+        $this->expectExceptionMessage('minimum_should_match');
+        $this->builder()->where('status', 1)->orWhere('group', 'A')->minimumShouldMatch(null)->toSql();
+    }
+
     public function test_like_escapes_wildcard_metacharacters(): void
     {
         $dsl = json_decode($this->builder()->where('name_cn', 'like', 'a*b%')->toSql(), true);

@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased（数据隔离与写入安全）
+
+### Fixed
+- `newQuery()` 和默认闭包片段保留宿主子类、授权及路由，公开新查询切换索引时按配置加载目标映射。普通条件、聚合和分页会重置，强制过滤请通过每次执行的 `buildParams()` 等机制应用。
+- 物理索引名改为过滤别名后，旧实例重新使用当前映射。`find()` 丢弃无法确认实际物理名的 GET 命中并用原目标搜索。结果缓存会跟踪重新解析后的物理索引。
+- `find()` 也执行 `processResults()`，避免按 ID 读取跳过子类的字段裁剪。默认返回格式不增加排序元数据。
+- 嵌套 bool 和按条件写入中的显式 `minimum_should_match` 会校验类型与格式，拒绝 null 等可能使 should 失效的输入。
+- 内置适配器将按条件更新、删除的 HTTP 部分失败结果统一为 `ByQueryException`，保留进度、HTTP 状态和原异常。无法判定进度时继续抛出原异常。
+
+### Changed
+- 结果缓存键升级，旧条目按 TTL 过期。覆盖 `processResults()` 的子类默认跳过结果缓存，可覆盖 `resultCacheScope(): ?string` 显式声明可共享的权限和输出版本。升级时检查自定义处理器及跨进程的映射失效逻辑。
+
 ## Unreleased（批量写入安全与独立运行）
 
 ### Added

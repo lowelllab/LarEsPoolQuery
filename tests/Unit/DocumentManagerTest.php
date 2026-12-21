@@ -135,6 +135,67 @@ final class DocumentManagerTest extends TestCase
         (new DocumentManager($client))->deleteByQuery('products', $query, $options);
     }
 
+    #[TestWith([null])]
+    #[TestWith([''])]
+    #[TestWith([" \t"])]
+    #[TestWith([false])]
+    #[TestWith([1.0])]
+    #[TestWith([[]])]
+    #[TestWith(['not a number'])]
+    #[TestWith(['1.5'])]
+    #[TestWith(['101%'])]
+    #[TestWith(['-101%'])]
+    #[TestWith(['2147483648'])]
+    #[TestWith(['2<'])]
+    #[TestWith(['2<-25% 1<-3'])]
+    #[TestWith(['2<-25% 9<bad'])]
+    public function test_invalid_minimum_is_rejected_even_inside_a_nested_write(mixed $minimum): void
+    {
+        $client = $this->createMock(DocumentClientInterface::class);
+        $client->expects($this->never())->method('deleteByQuery');
+        $filter = ['bool' => [
+            'must' => [['term' => ['items.active' => true]]],
+            'should' => [['term' => ['items.id' => 1]]],
+            'minimum_should_match' => $minimum,
+        ]];
+        $query = ['nested' => ['path' => 'items', 'query' => ['bool' => ['filter' => $filter]]]];
+        $this->expectException(InvalidArgumentException::class);
+        $this->expectExceptionMessage('minimum_should_match');
+        (new DocumentManager($client))->deleteByQuery('products', $query);
+    }
+
+    public function test_invalid_match_minimum_does_not_reach_update_by_query(): void
+    {
+        $client = $this->createMock(DocumentClientInterface::class);
+        $client->expects($this->never())->method('updateByQuery');
+        $query = ['match' => ['name' => ['query' => 'blue chair', 'minimum_should_match' => null]]];
+        $this->expectException(InvalidArgumentException::class);
+        $this->expectExceptionMessage('minimum_should_match');
+        (new DocumentManager($client))->updateByQuery('products', $query, ['active' => false]);
+    }
+
+    #[TestWith([0])]
+    #[TestWith(['0'])]
+    #[TestWith([-1])]
+    #[TestWith(['-25%'])]
+    #[TestWith(['75%'])]
+    #[TestWith(['3<90%'])]
+    #[TestWith(['3 < 90%'])]
+    #[TestWith(['2<-25% 9<-3'])]
+    public function test_explicit_write_minimum_is_passed_through(int|string $minimum): void
+    {
+        $client = $this->createMock(DocumentClientInterface::class);
+        $query = ['bool' => [
+            'filter' => ['term' => ['tenant' => 'A']],
+            'should' => [['term' => ['active' => true]]],
+            'minimum_should_match' => $minimum,
+        ]];
+        $client->expects($this->once())->method('updateByQuery')
+            ->with($this->callback(fn (array $params) => $params['body']['query'] === $query))
+            ->willReturn(['updated' => 1, 'timed_out' => false, 'failures' => []]);
+        (new DocumentManager($client))->updateByQuery('products', $query, ['price' => 2]);
+    }
+
     public function test_update_by_query_keeps_values_out_of_the_script_and_reports_partial_failure(): void
     {
         $client = $this->createMock(DocumentClientInterface::class);

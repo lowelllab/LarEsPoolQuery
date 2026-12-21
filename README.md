@@ -95,9 +95,29 @@ $page = $query->withCache()->orderBy('id')->paginate(20);
 ```
 
 - `whereArray` 的字段键配合 `in`、`not in`、`between`、`not between` 时始终按字段值解析。显式条件可写成 `[['status', 'term', 1]]`。非法三元组和 `null` 会抛出 `InvalidArgumentException`，查缺失字段请用 `whereNull`。
-- `find` 保留当前过滤、路由、字段选择和别名，忽略分页且不改写原查询。已确认物理索引的简单无条件查询保留实时 GET。带条件、过滤别名或未解析目标时使用带 ID 过滤的搜索，写后需等 refresh 才能搜到。确认未命中返回 `null`，索引缺失、权限错误、网络异常和不完整响应会抛出。
+- `newQuery()` 清空本包的普通条件、字段选择、聚合、分页及临时缓存选项。它通过浅克隆保留子类类型、宿主属性、客户端、配置与当前索引。**上例的普通 `where('tenant_id', …)` 会被清空**，每次创建查询都应重新设置。若使用子类统一约束，请在每次执行的 `buildParams()` 中加入授权条件，并覆盖计数和搜索两条路径。构造函数中的普通 where 也会被重置。闭包条件继续复用映射，宿主自定义 `createChildQuery()` 时应保留完整配置和授权上下文。
+- `find` 保留当前过滤、路由、字段选择和别名，忽略分页且不改写原查询。已确认物理索引的简单无条件查询保留实时 GET。共享映射失效时重新解析目标。若 GET 命中的 `_index` 缺失或与目标不符，将丢弃这份文档，按原目标重新搜索。带条件、过滤别名或未解析目标也使用 ID 搜索，写后需等 refresh 才能搜到。未命中或结果处理器移除该行时返回 `null`，索引缺失、权限错误、网络异常和不完整响应会抛出。
+- `DocumentManager::get()`、`exists()` 等直接操作使用原生 ID 端点。Elastic 的[别名过滤](https://www.elastic.co/docs/manage-data/data-store/aliases)不适用于 GET。按 ID 读写前请独立校验权限。需要强制走搜索的读取应显式传入租户过滤条件。
 - `cache_scope` 只划分缓存，数据访问范围仍由授权和查询过滤决定。固定作用域可配置 `ES_CACHE_SCOPE`，动态租户、角色或权限版本请逐个构建器传入字符串或整数。启用缓存后，最终搜索请求和分页计数请求会参与计算缓存键，包括子类 `buildParams()` 注入的条件。
 - 工厂创建的客户端按连接与凭据指纹、可用的集群 UUID 和作用域隔离结果。自行包装的 SDK 和自定义客户端仅在同一实例内复用。进程内 mapping 缓存也区分客户端与作用域。`clearIndexCache($index)` 和 `clearMappingCache($index)` 会跨作用域使同名目标失效。升级后原有结果缓存按 TTL 自然过期。
+
+### 自定义字段裁剪与结果缓存
+
+`find()` 和列表读取都执行 `processResults()`。按 ID 查找时传入单条命中的 `hits.hits` 结构，默认不附加分页排序字段。若覆盖了 `processResults()`，普通查询、完整结果和分页默认跳过结果缓存，映射缓存仍可用。这样即使不同角色使用完全相同的搜索请求，也不会复用另一角色已经处理的记录。
+
+若相同策略下的结果可以安全共享，在子类中覆盖以下方法。示例中的角色和权限版本由宿主根据当前登录身份提供。
+
+```php
+protected function resultCacheScope(): ?string
+{
+    return json_encode(
+        [$this->role, $this->permissionVersion, 'product-projection-v2'],
+        JSON_THROW_ON_ERROR,
+    );
+}
+```
+
+每次读取都会重新获取标识，并结合具体类名、`cache_scope`、最终请求和数据版本生成缓存键。若还依赖用户、门店或单独的字段授权，请一并纳入标识。自定义处理器返回 `null` 或空白标识时回源。仅覆盖 `buildParams()` 的子类继续按最终请求隔离缓存。缓存标识不能代替访问控制，敏感字段应尽量在 ES 字段投影阶段排除。
 
 ## 重要行为
 
@@ -452,7 +472,13 @@ $updated = $docs->updateByQuery($alias, $query, ['stock' => 1], $options);
 $deleted = $docs->deleteByQuery($alias, $query, $options);
 ```
 
-支持 `term/terms/ids/exists/range/prefix/match/match_phrase/nested/bool`。拒绝空条件、`match_all`、纯排除条件和多目标名称。`must/filter` 与 `should` 混用时必须显式设置 `minimum_should_match`。更新用参数化 Painless 替换指定顶层字段。两种操作均同步执行，`refresh` 只接受布尔语义。超时或响应包含失败项时抛出 `Lowell\EsQueryBuilder\Document\ByQueryException`，可从 `$e->response` 查看部分执行结果。
+支持 `term/terms/ids/exists/range/prefix/match/match_phrase/nested/bool`。拒绝空条件、`match_all`、纯排除条件和多目标名称。更新用参数化 Painless 替换指定顶层字段。两种操作均同步执行，`refresh` 只接受布尔语义。
+
+**限定写入范围。** 租户等强制条件放入 `filter`。各层 `must/filter` 与 `should` 混用时必须显式设置 `minimum_should_match`。允许 32 位有符号整数、绝对值不超过 100 的整数百分比、阈值为递增正整数的条件表达式（如 `2<-25% 9<-3`）。混合条件中显式 `0` 允许 should 仅影响评分。`null`、空串和错误格式在发送前会被拒绝。构建器的 bool 和按条件写入的 match 也会校验显式阈值。
+
+**处理部分失败。** 即使收到 HTTP 4xx 或 5xx，也可能已经更新或删除了部分文档。内置适配器识别出包含执行进度和失败项或超时标记的错误响应时，会抛出 `Lowell\EsQueryBuilder\Document\ByQueryException`。从 `$e->response` 读取 `updated` 或 `deleted`、`failures` 和 `timed_out`。HTTP 失败时可用 `getCode()` 和 `getPrevious()` 查看状态及原异常。正常响应中报告超时、失败或缺失必要结果时同样抛出该异常，此时可能没有 HTTP 错误码。
+
+普通请求错误和无法识别的传输失败保留原异常。没有可靠响应时，执行进度可能未知。先按业务 ID 核对已提交的变更，再决定如何补偿，避免直接重放整批请求。异常链和原始失败项可能包含敏感数据，请只记录必要的统计信息。
 
 ### 索引和别名
 

@@ -10,8 +10,4 @@ use Lowell\EsQueryBuilder\Query\QueryBuilder;
  */
 class EsQueryBuilderIntegrated extends QueryBuilder
 {
-    protected function createChildQuery(array $config): self
-    {
-        return new self($this->client, $this->index, $config);
-    }
 }

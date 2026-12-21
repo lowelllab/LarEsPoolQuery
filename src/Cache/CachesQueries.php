@@ -5,6 +5,7 @@ namespace Lowell\EsQueryBuilder\Cache;
 use Illuminate\Contracts\Cache\Repository;
 use Illuminate\Support\Collection;
 use Lowell\EsQueryBuilder\Observability\Telemetry;
+use ReflectionMethod;
 
 /** @internal 将当前构建器的查询状态转换为缓存键和缓存策略。 */
 trait CachesQueries
@@ -100,13 +101,39 @@ trait CachesQueries
         );
     }
 
+    /**
+     * 覆盖 processResults 的子类默认不缓存已处理的记录。需要复用时，请返回包含当前角色、
+     * 权限及输出规则版本的稳定标识。相同标识必须保证同一请求的可见字段和处理方式一致。
+     */
+    protected function resultCacheScope(): ?string
+    {
+        return null;
+    }
+
+    private function resultCacheIdentity(): ?string
+    {
+        $scope = $this->resultCacheScope();
+        if ($scope !== null) {
+            return trim($scope) === '' ? null : hash('sha256', serialize([static::class, $scope]));
+        }
+
+        // 兼容入口和仅自定义 buildParams 的子类仍可共享默认结果。类名本身无法区分动态角色。
+        $processor = new ReflectionMethod($this, 'processResults');
+        return $processor->getDeclaringClass()->getName() === self::class ? 'default' : null;
+    }
+
     private function withCacheSnapshot(array $requests, callable $callback, callable $fallback): mixed
     {
+        $identity = $this->resultCacheIdentity();
+        if ($identity === null) {
+            return $fallback();
+        }
+
         $previous = $this->cacheSnapshot;
         $previousCache = $this->activeCache;
         try {
             $this->activeCache = ClientCache::resolve($this->client) ?? throw new CacheUnavailable('No cache repository.');
-            $this->cacheSnapshot = $this->cacheKeyData($requests);
+            $this->cacheSnapshot = $this->cacheKeyData($requests, $identity);
             return $callback();
         } catch (CacheUnavailable) {
             $this->cacheSignal(isset($requests['count']), 'error');
@@ -206,19 +233,20 @@ trait CachesQueries
     }
 
     /** 缓存身份取决于子类处理后的请求，含 routing、动态过滤及分页计数请求。 */
-    private function cacheKeyData(array $requests): array
+    private function cacheKeyData(array $requests, ?string $identity = null): array
     {
         $data = [
-            // 旧条目可能包含未经完整性检查的部分响应。
-            'schema' => 2,
+            // 旧条目未区分结果处理策略，不能复用。
+            'schema' => 3,
+            'result_policy' => $identity ?? $this->resultCacheIdentity(),
             'scope' => $this->cacheScopeKey(),
             'index' => $this->index,
             'index_cache_version' => $this->indexCacheVersion(),
             'version' => $this->version,
             'aliases' => $this->fieldAliases,
         ] + $requests;
-        // 切换别名后复用原查询对象，也要根据当前的物理索引计算缓存键。
-        if ($this->mappingSources && empty($this->config['skip_bootstrap'])) {
+        // 物理索引名也可能已被复用为别名。共享映射失效后按当前绑定计算缓存键。
+        if (empty($this->config['skip_bootstrap'])) {
             $this->bootstrapFieldMapping();
         }
         $sources = $this->mappingSources;

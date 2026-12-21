@@ -14,6 +14,9 @@ use UnexpectedValueException;
 /** @internal 生成请求参数、执行查询，并统一处理命中记录和聚合结果。 */
 trait ExecutesQueries
 {
+    /** 仅在 find 的临时副本上启用，保留文档本身的 sort / _sort 字段。 */
+    private bool $singleDocument = false;
+
     protected function buildParams(bool $count = false)
     {
         $params = ['index' => $this->index, 'body' => $this->compiledDsl()];
@@ -47,6 +50,9 @@ trait ExecutesQueries
     {
         return (new Collection($response['hits']['hits'] ?? []))->map(function ($hit) {
             $source = $this->documentSource($hit);
+            if ($this->singleDocument) {
+                return $source;
+            }
             $source['_sort'] = $hit['sort'] ?? null;
             if (!array_key_exists('sort', $source)) {
                 $source['sort'] = $hit['sort'] ?? null;
@@ -123,25 +129,40 @@ trait ExecutesQueries
 
         // 必须在 buildParams() 之后判断，子类可能在此注入租户过滤、路由或投影。
         $params = $query->buildParams();
-        $hit = $query->canGetById($params)
-            ? $query->getById($id, $params)
-            : $query->searchById($id, $params);
+        if ($query->canGetById($params)) {
+            $hit = $query->getById($id, $params);
+            // 其他进程可能在解析映射后把物理索引替换为同名别名。GET 不执行别名过滤，
+            // 只有响应确认实际物理名时才能交付文档，否则用原始请求按 ID 搜索。
+            if ($hit !== null && ($hit['_index'] ?? null) !== $params['index']) {
+                self::clearMappingCache($params['index']);
+                $hit = $query->searchById($id, $params);
+            }
+        } else {
+            $hit = $query->searchById($id, $params);
+        }
         if ($hit === null) {
             return null;
         }
         if ((string) ($hit['_id'] ?? '') !== $id) {
             throw new UnexpectedValueException('Elasticsearch returned a missing or unexpected document ID.');
         }
-        return new Collection($query->documentSource($hit));
+        // 与 PIT 迭代一样交给宿主的结果处理器，禁止在记录被过滤后回退到原始文档。
+        $query->singleDocument = true;
+        $row = $query->processResults(['hits' => ['hits' => [$hit]]])->first();
+        return $row === null ? null : new Collection($row);
     }
 
     private function canGetById(array $params): bool
     {
-        // GET 不会应用别名过滤器。只有已解析的物理索引、空查询才走实时读取。
-        return !$this->config['skip_bootstrap'] && $this->esFieldMapping && !$this->mappingSources
-            && $params['index'] === $this->index
-            && !array_diff(array_keys($params), ['index', 'body', '_source', 'preference', 'routing'])
-            && $params['body'] === ['query' => ['bool' => ['must' => [], 'should' => [], 'filter' => [], 'must_not' => []]]];
+        if ($this->config['skip_bootstrap'] || !$this->esFieldMapping || $this->mappingSources
+            || $params['index'] !== $this->index
+            || array_diff(array_keys($params), ['index', 'body', '_source', 'preference', 'routing'])
+            || $params['body'] !== ['query' => ['bool' => ['must' => [], 'should' => [], 'filter' => [], 'must_not' => []]]]) {
+            return false;
+        }
+        // 管理器会使共享映射失效。旧实例也必须使用当前映射，命中缓存时没有额外请求。
+        $this->bootstrapFieldMapping();
+        return !empty($this->esFieldMapping) && !$this->mappingSources;
     }
 
     private function getById(string $id, array $params): ?array

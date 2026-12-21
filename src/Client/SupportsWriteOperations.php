@@ -4,6 +4,8 @@ namespace Lowell\EsQueryBuilder\Client;
 
 use Elastic\Elasticsearch\Client as ModernClient;
 use Elasticsearch\Client as LegacyClient;
+use Lowell\EsQueryBuilder\Document\ByQueryException;
+use Psr\Http\Message\ResponseInterface;
 use Throwable;
 use UnexpectedValueException;
 
@@ -34,7 +36,49 @@ trait SupportsWriteOperations
         }
 
         $endpoint = $namespace === null ? $client : $client->{$namespace}();
-        return $this->requireResponse($endpoint->$method($params));
+        try {
+            $raw = $endpoint->$method($params);
+            return $this->requireResponse($raw);
+        } catch (Throwable $error) {
+            if ($method === 'updateByQuery' || $method === 'deleteByQuery') {
+                $counter = $method === 'updateByQuery' ? 'updated' : 'deleted';
+                $this->throwIfByQueryResult($counter, $error, $raw ?? null);
+            }
+            throw $error;
+        }
+    }
+
+    /** 按条件写入即使 HTTP 失败也可能已提交部分文档。只转换含执行进度的结果。 */
+    private function throwIfByQueryResult(string $counter, Throwable $error, mixed $raw): void
+    {
+        $status = (int) $error->getCode();
+        if ($status < 400 || $status > 599) {
+            return;
+        }
+        try {
+            // 8/9 默认从 SDK 异常取 PSR-7 响应，禁用异常时保留原始响应。7.17 直接以响应体作为异常消息。
+            if ($raw === null && method_exists($error, 'getResponse')) {
+                $raw = $error->getResponse();
+            }
+            $body = match (true) {
+                $raw instanceof ResponseInterface => json_decode((string) $raw->getBody(), true, 512, JSON_THROW_ON_ERROR),
+                is_object($raw) && method_exists($raw, 'asArray') => $raw->asArray(),
+                $this instanceof Elasticsearch7Adapter => json_decode($error->getMessage(), true, 512, JSON_THROW_ON_ERROR),
+                default => null,
+            };
+        } catch (Throwable) {
+            // 读取响应失败时保留原异常，不能推断写入结果。
+            return;
+        }
+        if (!is_array($body) || array_key_exists('error', $body)
+            || !is_int($body[$counter] ?? null) || $body[$counter] < 0) {
+            return;
+        }
+        $failures = $body['failures'] ?? null;
+        if (($body['timed_out'] ?? false) === true
+            || (is_array($failures) && array_is_list($failures) && is_array($failures[0] ?? null))) {
+            throw new ByQueryException($body, $status, $error);
+        }
     }
 
     public function index(array $params): array

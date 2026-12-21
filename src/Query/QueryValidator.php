@@ -19,7 +19,11 @@ final class QueryValidator
      */
     public static function assertShouldSemanticsAreExplicit(array $bool, string $context): void
     {
-        if (empty($bool['should']) || array_key_exists('minimum_should_match', $bool)) {
+        if (array_key_exists('minimum_should_match', $bool)) {
+            self::assertMinimumShouldMatch($bool['minimum_should_match'], $context);
+            return;
+        }
+        if (empty($bool['should'])) {
             return;
         }
         // must_not 不影响 ES 的 msm 默认值，只有 must / filter 会把它压成 0
@@ -35,6 +39,38 @@ final class QueryValidator
             . 'To keep should as a scoring boost only, call minimumShouldMatch(0) explicitly.',
             $context
         ));
+    }
+
+    /** null 会使混合 bool 退回默认阈值 0。允许显式 0、整数、百分比和递增的条件组合。 */
+    public static function assertMinimumShouldMatch(mixed $value, string $context): void
+    {
+        $spec = is_int($value) || is_string($value) ? trim((string) $value) : '';
+        if (self::isMinimumThreshold($spec)) {
+            return;
+        }
+
+        // 只在校验时消除比较符两侧的空格。保留原始表达式发给 ES。
+        $previous = 0;
+        $spec = str_replace([' <', '< '], '<', $spec);
+        foreach (explode(' ', $spec) as $part) {
+            if (!preg_match('/^([0-9]+)<(.+)$/D', $part, $match)
+                || (int) $match[1] <= $previous || (int) $match[1] > 2147483647
+                || !self::isMinimumThreshold($match[2])) {
+                throw new InvalidArgumentException("Invalid minimum_should_match in {$context}.");
+            }
+            $previous = (int) $match[1];
+        }
+    }
+
+    private static function isMinimumThreshold(string $value): bool
+    {
+        if (!preg_match('/^[+-]?[0-9]+%?$/D', $value)) {
+            return false;
+        }
+        $number = (int) $value;
+        return str_ends_with($value, '%')
+            ? $number >= -100 && $number <= 100
+            : $number >= -2147483648 && $number <= 2147483647;
     }
 
     /**

@@ -62,6 +62,9 @@ final class WriteGuard
                 if (($value['zero_terms_query'] ?? 'none') !== 'none') {
                     throw new InvalidArgumentException('A write query cannot match all documents on zero terms.');
                 }
+                if ($type === 'match' && array_key_exists('minimum_should_match', $value)) {
+                    QueryValidator::assertMinimumShouldMatch($value['minimum_should_match'], 'by-query match');
+                }
                 $value = $value[$type === 'prefix' ? 'value' : 'query'] ?? null;
             }
             if (!is_scalar($value) || (is_string($value) && trim($value) === '')) {

@@ -86,13 +86,66 @@ class FindQueryTest extends TestCase
         $this->assertArrayNotHasKey('filter', $inner);
     }
 
+    public function test_find_checks_the_current_mapping_after_invalidation_of_a_physical_index(): void
+    {
+        $client = new class extends FakeEsClient {
+            public bool $migrated = false;
+
+            public function getMapping(array $params): array
+            {
+                $mapping = parent::getMapping($params);
+                return $this->migrated ? ['physical_v2' => $mapping['test_index']] : $mapping;
+            }
+        };
+        $query = new QueryBuilder($client, 'test_index');
+        $client->migrated = true;
+        QueryBuilder::clearMappingCache('test_index');
+        $client->calls = [];
+
+        $this->assertNull($query->find('7'));
+        $this->assertSame(['getMapping', 'search'], array_column($client->calls, 'method'));
+        $this->assertSame('test_index', $client->calls[1]['params']['index']);
+
+        $client->calls = [];
+        $query->withCache()->get();
+        $query->get();
+        QueryBuilder::clearIndexCache('physical_v2');
+        $query->get();
+        $this->assertSame(['search', 'search'], array_column($client->calls, 'method'));
+    }
+
+    public function test_find_discards_unverified_get_hits_and_searches_with_the_original_projection(): void
+    {
+        foreach (['physical_v2', null] as $actual) {
+            $client = new class extends FakeEsClient {
+                public ?string $actual;
+
+                public function get(array $params): array
+                {
+                    parent::get($params);
+                    return array_filter(['_index' => $this->actual, '_id' => '7', '_source' => ['name' => 'hidden']]);
+                }
+            };
+            $client->actual = $actual;
+            $query = new QueryBuilder($client, 'test_index');
+            $client->calls = [];
+
+            $this->assertNull($query->select('name as label')->find('7'));
+            $this->assertSame(['get', 'search'], array_column($client->calls, 'method'));
+            $params = $client->calls[1]['params'];
+            $this->assertSame('test_index', $params['index']);
+            $this->assertSame(['name'], $params['_source']);
+            $this->assertSame([['ids' => ['values' => ['7']]]], $params['body']['query']['bool']['filter']);
+        }
+    }
+
     public function test_find_direct_get_preserves_projection_and_field_aliases(): void
     {
         $client = new class extends FakeEsClient {
             public function get(array $params): array
             {
                 parent::get($params);
-                return ['_id' => '0', 'found' => true, '_source' => ['name' => 'desk']];
+                return ['_index' => 'test_index', '_id' => '0', 'found' => true, '_source' => ['name' => 'desk']];
             }
         };
         $query = new QueryBuilder($client, 'test_index');
@@ -100,6 +153,45 @@ class FindQueryTest extends TestCase
         $this->assertSame(['title' => 'desk', '_id' => '0'], $query->select('name as title')->find(0)->all());
         $this->assertSame('get', $client->calls[0]['method']);
         $this->assertSame(['name'], $client->calls[0]['params']['_source']);
+    }
+
+    public function test_find_applies_result_policy_to_get_and_search_without_injecting_sort_metadata(): void
+    {
+        $client = new class extends FakeEsClient {
+            private const HIT = [
+                '_index' => 'test_index', '_id' => '7',
+                '_source' => ['name' => 'desk', 'cost' => 100, 'sort' => 'business', '_sort' => 5],
+            ];
+
+            public function get(array $params): array
+            {
+                parent::get($params);
+                return self::HIT;
+            }
+
+            public function search(array $params): array
+            {
+                parent::search($params);
+                return ['hits' => ['hits' => [self::HIT + ['sort' => [7]]]]];
+            }
+        };
+        $query = new class($client, 'test_index') extends QueryBuilder {
+            public bool $visible = true;
+
+            protected function processResults(array $response)
+            {
+                return parent::processResults($response)
+                    ->filter(fn () => $this->visible)
+                    ->map(fn ($row) => array_diff_key($row, ['cost' => true]));
+            }
+        };
+        $query->select('name as label', 'sort', '_sort', 'cost');
+        $expected = ['label' => 'desk', 'sort' => 'business', '_sort' => 5, '_id' => '7'];
+        $this->assertSame($expected, $query->find(7)->all());
+        $this->assertSame($expected, $query->where('status', 1)->find(7)->all());
+        $this->assertSame([7], $query->get()->first()['_sort']);
+        $query->visible = false;
+        $this->assertNull($query->find(7));
     }
 
     public function test_find_distinguishes_missing_document_from_missing_index_on_each_sdk(): void

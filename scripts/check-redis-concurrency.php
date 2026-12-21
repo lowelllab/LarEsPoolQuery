@@ -66,6 +66,12 @@ if ($worker) {
     $query = new class($client, $index, [
         'skip_bootstrap' => true, 'cache_enabled' => true, 'cache_retry_delay' => 30000, 'cache_retry_max' => 6,
     ]) extends QueryBuilder {
+        // 所有 worker 使用相同投影。覆写处理器只为统计实际加载次数。
+        protected function resultCacheScope(): ?string
+        {
+            return 'worker-v1';
+        }
+
         protected function processResults(array $response)
         {
             Cache::increment('searches');
@@ -112,12 +118,21 @@ try {
     // 旧请求完成时锁已过期且被另一进程接管。旧请求不得删除新持有者的锁或覆盖其数据。
     $query = new class($client, $index, ['cache_enabled' => true, 'skip_bootstrap' => true]) extends QueryBuilder {
         public $successor;
+
+        protected function resultCacheScope(): ?string
+        {
+            return 'takeover-v1';
+        }
+
         protected function determineLockTTL()
         {
             return 1;
         }
         protected function processResults(array $response)
         {
+            if ($this->successor !== null) {
+                return parent::processResults($response);
+            }
             usleep(1100000);
             $key = $this->generateCacheKey();
             $this->successor = Cache::lock('lock:' . $key, 10);
@@ -130,7 +145,9 @@ try {
     checkConcurrency($query->successor->isOwnedByCurrentProcess(), 'Old owner released the new lock.');
     checkConcurrency($query->get()->first()['num'] === 43, 'Old owner overwrote the new cache.');
     $query->successor->release();
-    $reader = new QueryBuilder($client, $index, ['cache_enabled' => true, 'skip_bootstrap' => true]);
+    $plain = new QueryBuilder($client, $index, ['cache_enabled' => true, 'skip_bootstrap' => true]);
+    checkConcurrency($plain->get()->first()['num'] === 42, 'Unexpected result from a different output policy.');
+    $reader = $query->newQuery();
     checkConcurrency($reader->get()->first()['num'] === 43, 'Missing shared result.');
     Cache::forget($key);
     checkConcurrency($reader->get()->first()['num'] === 42, 'Reused stale result after version eviction.');

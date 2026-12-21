@@ -5,7 +5,9 @@ declare(strict_types=1);
 namespace Lowell\EsQueryBuilder\Tests\Integration;
 
 use Lowell\EsQueryBuilder\Contracts\EsClientInterface;
+use Lowell\EsQueryBuilder\Document\DocumentManager;
 use Lowell\EsQueryBuilder\Index\AliasManager;
+use Lowell\EsQueryBuilder\Index\IndexManager;
 use Lowell\EsQueryBuilder\Query\QueryBuilder;
 use Lowell\EsQueryBuilder\Tests\Support\IntegrationIndex;
 use Lowell\EsQueryBuilder\Tests\TestCase;
@@ -69,6 +71,51 @@ final class ScopedQueryTest extends TestCase
         $query = new QueryBuilder($this->client, $alias);
         $this->assertNull($query->find(2));
         $this->assertSame('a', $query->find(1)['group']);
+    }
+
+    public function test_existing_find_respects_filtered_alias_after_managed_or_external_replacement(): void
+    {
+        $indices = $this->app->make(IndexManager::class);
+        $aliases = $this->app->make(AliasManager::class);
+        $filter = ['term' => ['group' => 'a']];
+        foreach (['managed', 'external'] as $migration) {
+            $name = $this->index->name() . '_' . $migration;
+            $indices->create($name, [
+                'settings' => ['number_of_replicas' => 0],
+                'mappings' => ['properties' => ['group' => ['type' => 'keyword']]],
+            ]);
+            try {
+                $old = new QueryBuilder($this->client, $name);
+            } finally {
+                if ($migration === 'managed') {
+                    $indices->delete($name);
+                } else {
+                    $this->client->raw()->indices()->delete(['index' => $name]);
+                }
+            }
+            if ($migration === 'managed') {
+                $aliases->add($name, $this->index->name(), ['filter' => $filter]);
+            } else {
+                // 模拟另一进程的迁移，保留本进程旧的物理索引映射。
+                $this->client->raw()->indices()->putAlias([
+                    'name' => $name, 'index' => $this->index->name(), 'body' => ['filter' => $filter],
+                ]);
+            }
+            $this->assertNull($old->find(2), $migration);
+            $this->assertSame(['label' => 'a', '_id' => '1'], $old->find(1, ['group as label'])->all());
+            $this->assertNull((new QueryBuilder($this->client, $name))->find(2));
+
+            // 旧对象的缓存也要跟踪别名背后的物理索引。文档移出可见组后不能再命中。
+            $id = $migration === 'managed' ? 3 : 4;
+            $old->withCache()->where('id', $id);
+            $this->assertCount(1, $old->get());
+            $this->assertSame(1, $old->paginate(1, 1)->total());
+            $this->app->make(DocumentManager::class)->update(
+                $this->index->name(), $id, ['group' => 'b'], ['refresh' => true],
+            );
+            $this->assertCount(0, $old->get());
+            $this->assertSame(0, $old->paginate(1, 1)->total());
+        }
     }
 
     public function test_cache_scope_isolates_the_same_request_and_write_invalidates_both_scopes(): void

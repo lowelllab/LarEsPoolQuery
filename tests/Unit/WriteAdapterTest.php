@@ -2,11 +2,13 @@
 
 namespace Lowell\EsQueryBuilder\Tests\Unit;
 
+use GuzzleHttp\Psr7\Response;
 use Lowell\EsQueryBuilder\Client\Elasticsearch7Adapter;
 use Lowell\EsQueryBuilder\Client\Elasticsearch8Adapter;
 use Lowell\EsQueryBuilder\Client\Elasticsearch9Adapter;
 use Lowell\EsQueryBuilder\Contracts\DocumentClientInterface;
 use Lowell\EsQueryBuilder\Contracts\IndexClientInterface;
+use Lowell\EsQueryBuilder\Document\ByQueryException;
 use PHPUnit\Framework\Attributes\TestWith;
 use PHPUnit\Framework\TestCase;
 use RuntimeException;
@@ -132,6 +134,90 @@ final class WriteAdapterTest extends TestCase
         $this->expectException(RuntimeException::class);
         $this->expectExceptionCode(409);
         $client->create([]);
+    }
+
+    #[TestWith([Elasticsearch7Adapter::class, 'updateByQuery', 'updated'])]
+    #[TestWith([Elasticsearch8Adapter::class, 'deleteByQuery', 'deleted'])]
+    #[TestWith([Elasticsearch9Adapter::class, 'updateByQuery', 'updated'])]
+    public function test_by_query_http_failures_keep_the_progress_and_original_error(
+        string $adapter,
+        string $operation,
+        string $counter,
+    ): void {
+        $result = [$counter => 2, 'timed_out' => false, 'failures' => [['status' => 409, 'id' => 'sensitive']]];
+        $json = json_encode($result, JSON_THROW_ON_ERROR);
+        $error = $adapter === Elasticsearch7Adapter::class
+            ? new RuntimeException($json, 409)
+            : new class($json) extends RuntimeException {
+                public function __construct(private string $json)
+                {
+                    parent::__construct('Conflict', 409);
+                }
+
+                public function getResponse(): Response
+                {
+                    return new Response(409, [], $this->json);
+                }
+            };
+        $raw = $this->raw($error);
+        $client = new $adapter($raw);
+        try {
+            $client->$operation(['index' => 'products']);
+            $this->fail('Partial write must throw.');
+        } catch (ByQueryException $e) {
+            $this->assertSame($result, $e->response);
+            $this->assertSame(409, $e->getCode());
+            $this->assertSame($error, $e->getPrevious());
+            $this->assertStringNotContainsString('sensitive', $e->getMessage());
+            $this->assertCount(1, $raw->calls);
+        }
+    }
+
+    public function test_by_query_timeout_preserves_results_when_sdk_http_exceptions_are_disabled(): void
+    {
+        $result = ['deleted' => 4, 'timed_out' => true, 'failures' => []];
+        $client = new Elasticsearch9Adapter($this->raw($this->response(408, $result)));
+        try {
+            $client->deleteByQuery([]);
+            $this->fail('A timed-out delete must throw.');
+        } catch (ByQueryException $e) {
+            $this->assertSame($result, $e->response);
+            $this->assertSame(408, $e->getCode());
+        }
+    }
+
+    #[TestWith(['{"error":{"type":"bad_request"},"status":400}', 400])]
+    #[TestWith(['{"updated":1,"failures":[{"status":400}]}', 400])]
+    #[TestWith(['{"deleted":1,"failures":[],"timed_out":false}', 500])]
+    #[TestWith(['{"deleted":1,"failures":[{"status":409}]}', 0])]
+    #[TestWith(['not JSON', 503])]
+    public function test_unknown_by_query_failures_propagate_unchanged(string $message, int $status): void
+    {
+        $error = new RuntimeException($message, $status);
+        $client = new Elasticsearch7Adapter($this->raw($error));
+        try {
+            $client->deleteByQuery([]);
+            $this->fail('Unknown write outcome must throw.');
+        } catch (Throwable $e) {
+            $this->assertSame($error, $e);
+        }
+    }
+
+    public function test_unreadable_response_cannot_replace_the_original_exception(): void
+    {
+        $error = new class('Bad gateway', 502) extends RuntimeException {
+            public function getResponse(): never
+            {
+                throw new RuntimeException('Body unavailable.');
+            }
+        };
+        $client = new Elasticsearch8Adapter($this->raw($error));
+        try {
+            $client->updateByQuery([]);
+            $this->fail('A failed update must throw.');
+        } catch (Throwable $e) {
+            $this->assertSame($error, $e);
+        }
     }
 
     #[TestWith(['exists', 401])]

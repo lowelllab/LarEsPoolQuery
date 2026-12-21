@@ -8,6 +8,7 @@ use InvalidArgumentException;
 use Lowell\EsQueryBuilder\Contracts\EsClientInterface;
 use Lowell\EsQueryBuilder\Contracts\IndexClientInterface;
 use Lowell\EsQueryBuilder\Document\BulkManager;
+use Lowell\EsQueryBuilder\Document\ByQueryException;
 use Lowell\EsQueryBuilder\Document\DocumentManager;
 use Lowell\EsQueryBuilder\EsQueryBuilderIntegrated;
 use Lowell\EsQueryBuilder\Index\AliasManager;
@@ -184,6 +185,100 @@ class WriteManagementTest extends TestCase
         $this->assertSame(1, $deleted['deleted']);
         $this->assertFalse($this->documents->exists($index, 1));
         $this->assertSame(2, $this->documents->get($index, 2)['_source']['price']);
+    }
+
+    public function test_null_minimum_cannot_widen_update_or_delete_scope(): void
+    {
+        $index = $this->createIndex();
+        $this->bulk->indexMany($index, [
+            ['id' => 1, 'document' => ['sku' => 'A', 'price' => 1]],
+            ['id' => 2, 'document' => ['sku' => 'B', 'price' => 1]],
+        ], ['refresh' => true]);
+        $query = ['bool' => [
+            'filter' => ['term' => ['price' => 1]],
+            'should' => [['term' => ['sku' => 'A']]],
+            'minimum_should_match' => null,
+        ]];
+        foreach ([
+            fn () => $this->documents->updateByQuery($index, $query, ['price' => 3]),
+            fn () => $this->documents->deleteByQuery($index, $query),
+        ] as $write) {
+            try {
+                $write();
+                $this->fail('An ambiguous write must be rejected.');
+            } catch (InvalidArgumentException $error) {
+                $this->assertStringContainsString('minimum_should_match', $error->getMessage());
+            }
+        }
+        foreach ([1, 2] as $id) {
+            $this->assertSame(1, $this->documents->get($index, $id)['_source']['price']);
+        }
+
+        $query['bool']['minimum_should_match'] = '2<-25% 9<-3';
+        $this->assertSame(1, $this->documents->deleteByQuery($index, $query, ['refresh' => true])['deleted']);
+        $this->assertFalse($this->documents->exists($index, 1));
+        $this->assertTrue($this->documents->exists($index, 2));
+    }
+
+    public function test_by_query_http_failure_exposes_partial_progress_across_mixed_mappings(): void
+    {
+        $alias = $this->prefix . '_mixed';
+        $integer = $this->createIndex();
+        $keyword = $this->createIndex('v2', ['mappings' => ['properties' => [
+            'sku' => ['type' => 'keyword'],
+            'price' => ['type' => 'keyword'],
+        ]]]);
+        foreach ([$integer, $keyword] as $index) {
+            $this->aliases->add($alias, $index);
+            $this->documents->index($index, 1, ['sku' => 'A', 'price' => 1], ['refresh' => true]);
+        }
+        $cached = (new QueryBuilder($this->app->make(EsClientInterface::class), $keyword))->withCache();
+        $this->assertSame(1, $cached->get()->first()['price']);
+        try {
+            $this->documents->updateByQuery(
+                $alias,
+                ['term' => ['sku' => 'A']],
+                ['price' => 'unavailable'],
+                ['refresh' => true],
+            );
+            $this->fail('The integer mapping must reject the invalid value.');
+        } catch (ByQueryException $error) {
+            $this->assertSame(400, $error->getCode());
+            $this->assertSame(400, $error->getPrevious()?->getCode());
+            $this->assertSame(1, $error->response['updated']);
+            $this->assertCount(1, $error->response['failures']);
+            $this->assertSame($integer, $error->response['failures'][0]['index']);
+        }
+        $this->assertSame(1, $this->documents->get($integer, 1)['_source']['price']);
+        $this->assertSame('unavailable', $this->documents->get($keyword, 1)['_source']['price']);
+        $this->assertSame('unavailable', $cached->get()->first()['price']);
+    }
+
+    public function test_delete_by_query_reports_committed_deletes_on_a_blocked_index_failure(): void
+    {
+        $alias = $this->prefix . '_deletions';
+        $blocked = $this->createIndex('blocked');
+        $writable = $this->createIndex('writable');
+        foreach ([$blocked, $writable] as $index) {
+            $this->aliases->add($alias, $index);
+            $this->documents->index($index, 1, ['sku' => 'A'], ['refresh' => true]);
+        }
+        $this->indices->putSettings($blocked, ['index.blocks.write' => true]);
+        $cached = (new QueryBuilder($this->app->make(EsClientInterface::class), $alias))->withCache();
+        $this->assertSame(2, $cached->paginate(5, 1)->total());
+        try {
+            $this->documents->deleteByQuery($alias, ['term' => ['sku' => 'A']], ['refresh' => true]);
+            $this->fail('The blocked index must reject the delete.');
+        } catch (ByQueryException $error) {
+            $this->assertSame(403, $error->getCode());
+            $this->assertSame(403, $error->getPrevious()?->getCode());
+            $this->assertSame(1, $error->response['deleted']);
+            $this->assertCount(1, $error->response['failures']);
+            $this->assertSame($blocked, $error->response['failures'][0]['index']);
+        }
+        $this->assertTrue($this->documents->exists($blocked, 1));
+        $this->assertFalse($this->documents->exists($writable, 1));
+        $this->assertSame(1, $cached->paginate(5, 1)->total());
     }
 
     public function test_manage_mapping_settings_and_delete_only_the_physical_index(): void

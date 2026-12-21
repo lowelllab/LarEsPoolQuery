@@ -57,6 +57,7 @@ class QueryBuilder
     protected $health = null;
     private ?array $serverInfo = null;
     private ?CapabilitiesInterface $capabilities = null;
+    private $initialCacheVersion;
     protected $dsl = [];
     protected $select = [];
     protected $fieldAliases = [];
@@ -99,15 +100,22 @@ class QueryBuilder
             $this->config[$boolKey] = filter_var($this->config[$boolKey], FILTER_VALIDATE_BOOLEAN);
         }
 
-        $this->useCache = $this->config['cache_enabled'];
-        $this->cacheTTL = $this->config['cache_ttl'];
-        $this->cacheStrategy = $this->config['cache_strategy'];
-        $this->dsl['query'] = ['bool' => ['must' => [], 'should' => [], 'filter' => [], 'must_not' => []]];
+        $this->initialCacheVersion = $this->version;
+        $this->initializeQuery();
         $this->loadFieldsConfig();
         if (empty($this->config['skip_bootstrap'])) {
             $this->checkESVersion();
             $this->bootstrapFieldMapping();
         }
+    }
+
+    private function initializeQuery(): void
+    {
+        $this->singleDocument = false;
+        $this->dsl['query'] = ['bool' => ['must' => [], 'should' => [], 'filter' => [], 'must_not' => []]];
+        $this->useCache = $this->config['cache_enabled'];
+        $this->cacheTTL = $this->config['cache_ttl'];
+        $this->cacheStrategy = $this->config['cache_strategy'];
     }
 
     /** 仅使用已启动的宿主配置，避免仅安装 Illuminate 组件时依赖 Laravel 全局函数。 */
@@ -229,10 +237,10 @@ class QueryBuilder
         return $this->switchIndex($as ? $table . '_' . $as : $table);
     }
 
-    /** 避免对子类使用 new static，宿主可能有不同的构造参数。 */
+    /** 闭包条件片段的扩展点。默认也保留子类，避免片段单独执行时丢失权限。 */
     protected function createChildQuery(array $config): self
     {
-        return new self($this->client, $this->index, $config);
+        return $this->freshQuery($config);
     }
 
     /**
@@ -252,9 +260,36 @@ class QueryBuilder
         return $sub;
     }
 
+    /**
+     * 新的可执行查询保留子类构造时注入的授权、路由及客户端上下文。
+     * 只清空本包的查询状态，沿用原始 skip_bootstrap，允许切换目标时正常加载映射。
+     *
+     * @return static
+     */
     public function newQuery()
     {
-        return $this->newSubBuilder();
+        return $this->freshQuery($this->config);
+    }
+
+    /** 宿主构造参数可能与基类不同，clone 保留子类状态且不触发额外的 ES 请求。 */
+    private function freshQuery(array $config): static
+    {
+        $query = clone $this;
+        $query->config = $config;
+        $query->dsl = [];
+        $query->initializeQuery();
+        $query->select = $query->fieldAliases = $query->aggregations = [];
+        $query->wheres = $query->orders = [];
+        $query->preference = null;
+        $query->offset = $query->limit = 0;
+        $query->searchAfter = null;
+        $query->cursorPage = false;
+        $query->cacheFullResult = false;
+        $query->version = $this->initialCacheVersion;
+        $query->indexCacheVersion = null;
+        $query->cacheSnapshot = null;
+        $query->activeCache = null;
+        return $query;
     }
 
     /**
