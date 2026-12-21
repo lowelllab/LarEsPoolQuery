@@ -81,7 +81,7 @@ trait CachesQueries
 
     private function getCachedResults(): Collection
     {
-        $params = $this->buildParams();
+        $params = $this->preparedParams();
         return $this->withCacheSnapshot(['search' => $params], fn () => $this->readCachedResults($params));
     }
 
@@ -105,7 +105,7 @@ trait CachesQueries
         $hit = $cache->read($this->applyPaginationToCachedResult(...));
         if ($hit !== null) {
             if ($this->config['log_queries']) {
-                $this->dslLogger()->debug('ES cache hit', ['key' => $cacheKey, 'index' => $this->index]);
+                $this->debugDsl('ES cache hit', ['key' => $cacheKey, 'index' => $this->index]);
             }
             return $hit;
         }
@@ -117,7 +117,7 @@ trait CachesQueries
             $ttl = $this->determineCacheTTL();
             $cache->put($result, $ttl, $complete);
             if ($this->config['log_queries']) {
-                $this->dslLogger()->debug('ES cache updated', ['key' => $cacheKey, 'ttl' => $ttl]);
+                $this->debugDsl('ES cache updated', ['key' => $cacheKey, 'ttl' => $ttl]);
             }
             return $result;
         });
@@ -138,7 +138,7 @@ trait CachesQueries
         }
 
         Log::warning('ES cache retry exhausted, falling back to ES', ['key' => $cacheKey]);
-        $params = $this->cacheSnapshot['search'] ?? $this->buildParams();
+        $params = $this->cacheSnapshot['search'] ?? $this->preparedParams();
         $result = $this->processResults($this->client->search($params));
         $cache->put($result, min($this->determineCacheTTL(), 60));
         return $result;
@@ -219,12 +219,12 @@ trait CachesQueries
 
     protected function generateCacheKey()
     {
-        return $this->queryCacheKey($this->cacheSnapshot ?? $this->cacheKeyData(['search' => $this->buildParams()]));
+        return $this->queryCacheKey($this->cacheSnapshot ?? $this->cacheKeyData(['search' => $this->preparedParams()]));
     }
 
     protected function generateFullResultCacheKey()
     {
-        $data = $this->cacheSnapshot ?? $this->cacheKeyData(['search' => $this->buildParams()]);
+        $data = $this->cacheSnapshot ?? $this->cacheKeyData(['search' => $this->preparedParams()]);
         unset($data['search']['from'], $data['search']['size']);
         return $this->queryCacheKey($data + ['full_result' => true], 'full:');
     }

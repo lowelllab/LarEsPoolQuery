@@ -83,7 +83,7 @@ class FindQueryTest extends TestCase
         $query->orWhere('status', 'term', 1)->find(7);
         $inner = $client->calls[0]['params']['body']['query']['bool']['must'][0]['bool'];
         $this->assertSame([['term' => ['status' => 1]]], $inner['should']);
-        $this->assertSame([], $inner['filter']);
+        $this->assertArrayNotHasKey('filter', $inner);
     }
 
     public function test_find_direct_get_preserves_projection_and_field_aliases(): void

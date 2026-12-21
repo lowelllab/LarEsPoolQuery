@@ -51,5 +51,21 @@ return [
         // like/wildcard 打在 text 的 keyword 子字段上（analyzed text 上的 wildcard 基本无效）
         'like_prefers_keyword_subfield' => filter_var(env('ES_LIKE_PREFERS_KEYWORD_SUBFIELD', true), FILTER_VALIDATE_BOOLEAN),
         'force_minimum_should_match' => filter_var(env('ES_FORCE_MINIMUM_SHOULD_MATCH', true), FILTER_VALIDATE_BOOLEAN),
+        'optimization' => [
+            'enabled' => env('ES_DSL_OPTIMIZE', true),
+            'remove_empty_clauses' => true,
+            'deduplicate_filters' => true,
+            'simplify_bool' => true,
+            // 仅在无评分上下文合并等价的精确 OR。应用需评估索引的 max_terms_count。
+            'merge_exact_terms' => env('ES_DSL_MERGE_EXACT_TERMS', false),
+            'complexity' => [
+                'enabled' => true,
+                'mode' => env('ES_DSL_LIMIT_MODE', 'warn'),
+                'max_depth' => env('ES_DSL_MAX_DEPTH'),
+                'max_nested' => env('ES_DSL_MAX_NESTED'),
+                'max_clauses' => env('ES_DSL_MAX_CLAUSES'),
+                'max_dsl_bytes' => env('ES_DSL_MAX_BYTES'),
+            ],
+        ],
     ],
 ];

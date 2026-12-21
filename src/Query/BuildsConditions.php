@@ -73,8 +73,74 @@ trait BuildsConditions
         if (!is_string($path) || trim($path) === '') {
             throw new InvalidArgumentException('whereNested requires a non-empty path.');
         }
-        $fullPath = $this->fieldPrefix ? $this->fieldPrefix . '.' . $path : $path;
-        return $this->addConditionGroup($callback, $boolean, 'whereNested', $fullPath);
+        return $this->addConditionGroup($callback, $boolean, 'whereNested', $this->qualifyField($path));
+    }
+
+    /**
+     * 在同一子对象内精确匹配所有固定条件，并用一个 terms 匹配任一候选值。
+     * @param array<string, scalar> $conditions 传 [] 时只限制候选字段
+     * @param non-empty-array<array-key, scalar> $values
+     */
+    public function whereNestedIn(
+        string $path,
+        array $conditions,
+        string $field,
+        array $values,
+        string $boolean = 'filter'
+    ): static {
+        if (trim($field) === '' || $values === []) {
+            throw new InvalidArgumentException('whereNestedIn requires a field and at least one value.');
+        }
+        $unique = [];
+        foreach ($values as $value) {
+            self::assertNestedValue($value);
+            // array_unique 会将不同类型的 0、"0" 等候选值合并。
+            $unique[serialize($value)] = $value;
+        }
+
+        return $this->whereNested($path, static function (self $child) use ($conditions, $field, $unique) {
+            foreach ($conditions as $key => $value) {
+                if (!is_string($key) || trim($key) === '') {
+                    throw new InvalidArgumentException('whereNestedIn expects named fields for fixed conditions.');
+                }
+                self::assertNestedValue($value);
+                $child->where($key, 'term', $value, 'filter');
+            }
+            $child->whereIn($field, array_values($unique), 'filter');
+        }, $boolean);
+    }
+
+    /**
+     * 同一属性多选，不同属性分别在独立的 nested 子对象上过滤。
+     * @param non-empty-array<string, non-empty-array<array-key, scalar>> $attributes
+     */
+    public function whereAttributes(
+        array $attributes,
+        string $path = 'product_param',
+        string $nameField = 'name_cn.keyword',
+        string $valueField = 'value_cn.keyword'
+    ): static {
+        if ($attributes === []) {
+            throw new InvalidArgumentException('whereAttributes requires at least one attribute.');
+        }
+        // 整批成功后才追加条件，避免后续属性无效时留下部分过滤。
+        $query = clone $this;
+        foreach ($attributes as $name => $values) {
+            if (!is_string($name) || !is_array($values)) {
+                throw new InvalidArgumentException('whereAttributes expects attribute names mapped to value arrays.');
+            }
+            $query->whereNestedIn($path, [$nameField => $name], $valueField, $values);
+        }
+        $this->dsl = $query->dsl;
+        return $this;
+    }
+
+    private static function assertNestedValue(mixed $value): void
+    {
+        if (!is_scalar($value) || (is_string($value) && trim($value) === '')
+            || (is_float($value) && !is_finite($value))) {
+            throw new InvalidArgumentException('Nested filters require non-empty strings, finite numbers or booleans.');
+        }
     }
 
     private function addConditionGroup(\Closure $callback, string $boolean, string $method, ?string $path = null): self
@@ -117,9 +183,18 @@ trait BuildsConditions
 
     protected function buildWhereCondition($field, $operator, $value)
     {
+        $operator = strtolower((string) $operator);
+        // 多字段选项自带目标字段，避免查询 multi_match / query_string 伪字段的 mapping。
+        if (is_array($value) && in_array($operator, ['multi_match', 'query_string'], true)) {
+            $this->guardListValue($field, $operator, $value, []);
+            if ($this->fieldPrefix !== '' && array_key_exists('fields', $value)) {
+                $value['fields'] = $this->qualifyNestedFields($value['fields']);
+            }
+            return QueryCompiler::condition($field, $operator, $value, []);
+        }
+
         $field = $this->qualifyField($field);
         $rule = $this->getQueryRuleByFieldType($field);
-        $operator = strtolower((string) $operator);
         $this->guardListValue($field, $operator, $value, $rule);
 
         if ($operator === 'like' || $operator === 'not like') {

@@ -1,0 +1,148 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Lowell\EsQueryBuilder\Query\Optimization;
+
+use InvalidArgumentException;
+use stdClass;
+
+/** @internal 统计显式 DSL 节点。不会推测分词、terms lookup 或 Lucene 重写后的子句数量。 */
+final class QueryComplexityAnalyzer
+{
+    private const LIMITS = [
+        'max_depth' => 'max_depth',
+        'max_nested' => 'nested_count',
+        'max_clauses' => 'leaf_count',
+        'max_dsl_bytes' => 'optimized_bytes',
+    ];
+
+    /** 默认没有阈值，普通请求可以完全跳过遍历和序列化。 */
+    public static function hasLimits(array $limits = []): bool
+    {
+        return self::thresholds($limits) !== [];
+    }
+
+    /**
+     * 顶层计数属于优化后的查询。字节数包含完整请求体，计数仅含 query 与 post_filter。
+     * 只返回超限信息，由调用方按 mode 决定告警或拒绝执行，便于超限后仍可查看统计。
+     */
+    public static function analyze(array $body, array $optimized, array $limits = []): array
+    {
+        $thresholds = self::thresholds($limits);
+        // 先编码，再遍历。无效 UTF-8、过深或循环引用的输入应直接抛出 JsonException。
+        $bytes = strlen(json_encode($body, JSON_THROW_ON_ERROR));
+        $same = $body === $optimized;
+        $optimizedBytes = $same ? $bytes : strlen(json_encode($optimized, JSON_THROW_ON_ERROR));
+        $before = self::counts($body);
+        $stats = $same ? $before : self::counts($optimized);
+        $stats['before'] = $before;
+        $stats['dsl_bytes'] = $bytes;
+        $stats['optimized_bytes'] = $optimizedBytes;
+        $stats['warnings'] = [];
+        foreach ($thresholds as $key => $limit) {
+            $actual = $stats[self::LIMITS[$key]];
+            if ($actual > $limit) {
+                $stats['warnings'][] = sprintf('%s exceeded (%d > %d)', $key, $actual, $limit);
+            }
+        }
+        return $stats;
+    }
+
+    /** @return array<string, int> */
+    private static function thresholds(array $limits): array
+    {
+        if (!$limits) {
+            return [];
+        }
+        $enabled = filter_var($limits['enabled'] ?? true, FILTER_VALIDATE_BOOLEAN, FILTER_NULL_ON_FAILURE);
+        if ($enabled === null) {
+            throw new InvalidArgumentException('optimization.complexity.enabled must be a boolean.');
+        }
+        if (!in_array($limits['mode'] ?? 'warn', ['warn', 'throw'], true)) {
+            throw new InvalidArgumentException('optimization.complexity.mode must be warn or throw.');
+        }
+
+        $thresholds = [];
+        foreach (self::LIMITS as $key => $_) {
+            $value = $limits[$key] ?? null;
+            if ($value === null || $value === '') {
+                continue;
+            }
+            if ((!is_int($value) && !is_string($value))
+                || filter_var($value, FILTER_VALIDATE_INT, ['options' => ['min_range' => 0]]) === false) {
+                throw new InvalidArgumentException("optimization.complexity.{$key} must be a non-negative integer.");
+            }
+            $thresholds[$key] = (int) $value;
+        }
+        return $enabled ? $thresholds : [];
+    }
+
+    /** @return array<string, int> */
+    private static function counts(array $body): array
+    {
+        $stats = [
+            'bool_count' => 0,
+            'nested_count' => 0,
+            'term_count' => 0,
+            'terms_count' => 0,
+            'terms_values' => 0,
+            'leaf_count' => 0,
+            'max_depth' => 0,
+        ];
+        self::visit($body['query'] ?? null, 1, $stats);
+        self::visit($body['post_filter'] ?? null, 1, $stats);
+        return $stats;
+    }
+
+    /** 列表和单个查询简写具有相同深度，未知查询作为一个叶子处理，避免将业务字段识别成子查询。 */
+    private static function visit(mixed $query, int $depth, array &$stats): void
+    {
+        if ($query instanceof stdClass) {
+            $query = (array) $query;
+        }
+        if (!is_array($query) || !$query) {
+            return;
+        }
+        if (array_is_list($query)) {
+            foreach ($query as $child) {
+                self::visit($child, $depth, $stats);
+            }
+            return;
+        }
+
+        $type = array_key_first($query);
+        $options = (array) $query[$type];
+        $stats['max_depth'] = max($stats['max_depth'], $depth);
+        if (in_array($type, ['bool', 'nested', 'term', 'terms'], true)) {
+            ++$stats[$type . '_count'];
+        }
+        $children = match ($type) {
+            'bool' => ['must', 'filter', 'should', 'must_not'],
+            'nested', 'has_parent', 'has_child', 'script_score', 'function_score' => ['query'],
+            'constant_score' => ['filter'],
+            'dis_max' => ['queries'],
+            'boosting' => ['positive', 'negative'],
+            'pinned' => ['organic'],
+            default => [],
+        };
+        if (!$children) {
+            ++$stats['leaf_count'];
+        }
+        foreach ($children as $key) {
+            self::visit($options[$key] ?? null, $depth + 1, $stats);
+        }
+        if ($type === 'function_score') {
+            foreach ((array) ($options['functions'] ?? []) as $function) {
+                self::visit(((array) $function)['filter'] ?? null, $depth + 1, $stats);
+            }
+        } elseif ($type === 'terms') {
+            // 只计算显式列表长度。lookup 指向其他文档，不能将其选项数量算作候选值数。
+            foreach ($options as $values) {
+                if (is_array($values) && array_is_list($values)) {
+                    $stats['terms_values'] += count($values);
+                }
+            }
+        }
+    }
+}

@@ -3,6 +3,7 @@
 namespace Lowell\EsQueryBuilder\Query;
 
 use Illuminate\Support\Facades\Log;
+use InvalidArgumentException;
 use Throwable;
 use WeakMap;
 
@@ -114,13 +115,30 @@ trait FieldMapping
      */
     protected function qualifyField(string $field): string
     {
-        if (empty($this->fieldPrefix)) {
+        if ($this->fieldPrefix === '') {
             return $field;
         }
         if (str_starts_with($field, $this->fieldPrefix . '.')) {
             return $field;
         }
         return $this->fieldPrefix . '.' . $field;
+    }
+
+    /** 多字段搜索只补前缀，保留字段名上的权重和通配符。 */
+    private function qualifyNestedFields(mixed $fields): array
+    {
+        $fields = is_string($fields) ? [$fields] : $fields;
+        if (!is_array($fields) || $fields === []) {
+            throw new InvalidArgumentException('Nested search requires a non-empty list of fields.');
+        }
+        $qualified = [];
+        foreach ($fields as $field) {
+            if (!is_string($field) || trim($field) === '') {
+                throw new InvalidArgumentException('Nested search fields must be non-empty strings.');
+            }
+            $qualified[] = $this->qualifyField($field);
+        }
+        return $qualified;
     }
 
     /**

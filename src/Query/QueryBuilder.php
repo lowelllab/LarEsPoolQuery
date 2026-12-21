@@ -24,6 +24,7 @@ class QueryBuilder
     use CachesQueries;
     use ExecutesQueries;
     use FieldMapping;
+    use OptimizesQueries;
     use PaginatesQueries;
 
     /** @var EsClientInterface */
@@ -72,6 +73,7 @@ class QueryBuilder
             'force_minimum_should_match' => config('elasticsearch.query_builder.force_minimum_should_match', true),
             'expected_version' => config('elasticsearch.query_builder.expected_version', null),
         ], $config);
+        $this->config['optimization'] = $this->optimizationOptions($config['optimization'] ?? []);
 
         // 宿主可能直接传入 .env 字符串（"false" 是 truthy），统一归一为布尔
         $boolKeys = [
@@ -348,11 +350,6 @@ class QueryBuilder
         return $this->normalizeMinimumShouldMatch($this->dsl);
     }
 
-    public function toSql()
-    {
-        return json_encode($this->compiledDsl(), JSON_PRETTY_PRINT);
-    }
-
     /**
      * DSL 调试日志通道：宿主未配置 esdsl 通道时回退默认通道，日志本身不得影响查询。
      */
@@ -368,13 +365,20 @@ class QueryBuilder
         }
     }
 
-    /**
-     * 记录查询日志
-     */
+    private function debugDsl(string $message, array $context): void
+    {
+        try {
+            $this->dslLogger()->debug($message, $context);
+        } catch (Throwable) {
+            // 日志通道的写入故障不应阻止查询或缓存返回。
+        }
+    }
+
+    /** 记录查询日志 */
     protected function logQuery(array $params)
     {
         if ($this->config['log_queries']) {
-            $this->dslLogger()->debug('ES Query executed', [
+            $this->debugDsl('ES Query executed', [
                 'index' => $this->index,
                 'params' => $params,
                 'cache_used' => $this->useCache,

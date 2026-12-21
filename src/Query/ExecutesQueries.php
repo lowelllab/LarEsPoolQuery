@@ -38,9 +38,6 @@ trait ExecutesQueries
             $params['preference'] = $this->preference;
         }
 
-        if (!empty($this->config['log_queries'])) {
-            $this->dslLogger()->debug('Built ES params', ['params' => json_encode($params, JSON_UNESCAPED_UNICODE)]);
-        }
         return $params;
     }
 
@@ -82,7 +79,7 @@ trait ExecutesQueries
         if ($this->useCache) {
             return $this->getCachedResults();
         }
-        return $this->processResults($this->client->search($this->buildParams()));
+        return $this->processResults($this->client->search($this->preparedParams()));
     }
 
     /**
@@ -164,7 +161,7 @@ trait ExecutesQueries
         $params['body']['query'] = ['bool' => $bool];
         unset($params['body']['size']);
         $params['size'] = 1;
-        $response = $this->client->search($params);
+        $response = $this->client->search($this->finalizeParams($params));
         ResponseGuard::assertComplete($response);
         $hits = $response['hits']['hits'] ?? null;
         if (!is_array($hits) || ($hits && !is_array($hits[0] ?? null))) {
@@ -176,8 +173,7 @@ trait ExecutesQueries
     /** count 和分页走同一个计数入口，由外层按各自的返回类型处理异常。 */
     private function queryTotal(?array $params = null): int
     {
-        $params ??= $this->buildParams(true);
-        unset($params['_source'], $params['body']['sort']);
+        $params ??= $this->preparedParams(true);
 
         // _count 不支持聚合，collapse 的去重计数通过 cardinality 返回。
         if (isset($this->dsl['collapse']['field']) || isset($params['body']['aggs'])) {
@@ -239,7 +235,7 @@ trait ExecutesQueries
                 $type => array_merge(['field' => $field], $options)
             ];
 
-            $params = $this->buildParams();
+            $params = $this->preparedParams();
             $params['size'] = 0; // 不需要返回文档，只需要聚合结果
             $response = $this->client->search($params);
 

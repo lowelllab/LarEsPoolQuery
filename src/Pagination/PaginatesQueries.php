@@ -36,7 +36,7 @@ trait PaginatesQueries
             throw new InvalidArgumentException('PIT does not accept skip, negative take, search_after, preference or aggregations.');
         }
         // 保留子类 buildParams() 注入的过滤条件。不可移植的请求参数必须拒绝，不能悄悄丢掉。
-        $params = $this->buildParams();
+        $params = $this->preparedParams();
         if (array_diff(array_keys($params), ['index', 'body', '_source', 'size', 'from'])
             || ($params['from'] ?? 0) !== 0 || (isset($params['size']) && $params['size'] !== $this->getLimit())) {
             throw new InvalidArgumentException('PIT cannot safely apply custom request parameters or routing.');
@@ -181,8 +181,8 @@ trait PaginatesQueries
     /** @return array{search: array, count: array} */
     private function pageRequests(int $page, int $perPage): array
     {
-        $count = $this->buildParams(true);
-        $params = $this->buildParams();
+        $count = $this->preparedParams(true);
+        $params = $this->preparedParams();
         if (empty($this->searchAfter)) {
             $params['from'] = ($page - 1) * $perPage;
         }
@@ -197,7 +197,7 @@ trait PaginatesQueries
             $page = min(max(1, (int) (request()->page ?? 1)), max(1, (int) ceil($total / $perPage)));
             $paginator = new ScrollPaginator($this->client);
             $response = $paginator->fetch($page, $scroll, function () use ($perPage, $scroll) {
-                $params = $this->buildParams();
+                $params = $this->preparedParams();
                 $params['size'] = $perPage;
                 $params['scroll'] = $scroll;
                 $this->logQuery($params);

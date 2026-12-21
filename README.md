@@ -130,6 +130,76 @@ $qb->where('status', 1)->where(function ($q) {
 $qb->where('status', 1)->orWhere('name_cn', 'match', '沙发')->minimumShouldMatch(0);
 ```
 
+## 嵌套属性多选
+
+按仓库示例的 `product_param` 映射，以下查询筛选蓝色或红色的实木商品。每个属性对应一个 `nested`。属性名和值在同一子对象内匹配，不同属性可以来自不同子对象。
+
+```php
+use Lowell\EsQueryBuilder\Query\QueryBuilder;
+
+$query = app(QueryBuilder::class)
+    ->where('status', 'term', 1, 'filter')
+    ->whereAttributes([
+        '颜色' => ['蓝色', '红色'],
+        '材质' => ['实木'],
+    ]);
+
+$stats = $query->queryStats();
+$rows = $query->get();
+```
+
+同一个属性有 100 个候选值时，`whereAttributes` 生成一个 `terms` 列表。已知属性结构时优先使用该方法。可用 `whereAttributes($attributes, 'specs', 'key', 'value')` 改写默认路径 `product_param`、属性名字段 `name_cn.keyword` 和属性值字段 `value_cn.keyword`。使用适合精确查询的字段。
+
+更通用的 `whereNestedIn` 支持多个固定条件，默认在外层 `filter` 中查询。固定条件传 `[]` 时只检查候选字段。最后一个参数传 `'must_not'` 表示排除所有包含匹配子对象的父文档。
+
+```php
+$query = app(QueryBuilder::class)->whereNestedIn(
+    'product_param',
+    ['name_cn.keyword' => '颜色'],
+    'value_cn.keyword',
+    ['蓝色', '红色']
+);
+```
+
+属性集合及每组候选值不能为空。值按类型去重，保留 `0`、`'0'` 和 `false`。空字符串、`null` 及无效条件抛出 `InvalidArgumentException`。若业务允许不选属性，请在调用前判断。多层 `whereNested` 支持相对路径和完整路径。嵌套内 `whereMultiMatch` 和 `whereQueryString` 的字段列表会自动补前缀，并保留 `^2` 等权重。
+
+## DSL 优化与复杂度
+
+两个构建器入口共用优化器。子类 `buildParams()` 追加的条件参与优化、复杂度校验和缓存键计算。默认清理非空 bool 中的空子句，去除重复的简单精确过滤、范围及存在性条件，精简不改变评分的单条件包装。保留根 bool、完整空查询、否定、显式最少命中数及独立的 nested 作用域。聚合、脚本和业务字段值不参与改写。
+
+```php
+$pretty = $query->toSql();                       // 格式化的查询体
+$compact = $query->toDslJson();                  // 紧凑 JSON
+$original = $query->toDslJson(optimized: false); // 本次优化前的查询体
+$stats = $query->queryStats();                   // 不执行搜索
+$control = (clone $query)->optimizeDsl(false);   // 按原始结构执行对照查询
+```
+
+`queryStats()` 顶层计数对应优化后结果，`before` 包含优化前计数。`bool_count`、`nested_count`、`term_count`、`terms_count` 统计查询节点，`terms_values` 统计候选值个数，`leaf_count` 统计叶子子句，`max_depth` 从根查询的 1 开始。只遍历 `query` 与 `post_filter` 的已知查询结构，未知扩展按一个叶子统计。一个显式 `terms` 列表算一个叶子。计数不预测分词、外部 lookup 或 Lucene 重写后的成本。
+
+`dsl_bytes` 和 `optimized_bytes` 分别为优化前后整个 `body` 的紧凑 JSON 字节数，包括构建器放入 body 的排序和聚合。外层 SDK 参数、HTTP 头、压缩和 PIT 运行时游标不计入。`warnings` 仅包含超限指标与数字。预览普通搜索时不拦截、不记录告警。实际执行时按各自请求体检查，分页的计数和搜索分别检查。
+
+配置位于 `elasticsearch.query_builder.optimization`。已发布配置的应用请合并新增配置。也可在构造器第三个参数中局部覆盖。下列阈值仅演示配置方式。
+
+```php
+$query = new QueryBuilder($client, 'products', [
+    'optimization' => [
+        'merge_exact_terms' => true,
+        'complexity' => [
+            'mode' => 'throw',
+            'max_depth' => 12,
+            'max_nested' => 20,
+            'max_clauses' => 200,
+            'max_dsl_bytes' => 65536,
+        ],
+    ],
+]);
+```
+
+- `enabled` 默认开启，可用 `ES_DSL_OPTIMIZE=false` 关闭改写。`remove_empty_clauses`、`deduplicate_filters`、`simplify_bool` 可独立关闭。默认不会合并多个 nested。
+- `merge_exact_terms` 默认关闭。显式开启 `ES_DSL_MERGE_EXACT_TERMS=true` 后，仅在无评分上下文将整组同字段、只需命中一次的简单 `should.term` 合并为 `terms`。需要权重、复杂选项、多个命中或评分时保留原条件。启用前请核对索引 `index.max_terms_count`。
+- `complexity.enabled` 独立控制限制。`ES_DSL_MAX_DEPTH`、`ES_DSL_MAX_NESTED`、`ES_DSL_MAX_CLAUSES` 和 `ES_DSL_MAX_BYTES` 默认留空，此时普通执行跳过复杂度统计。阈值可为非负整数，0 表示不允许该项，超过阈值时 `ES_DSL_LIMIT_MODE=warn` 记录告警，`throw` 在查询前抛出 `InvalidArgumentException`。即使关闭优化或设置 `throw_exceptions=false`，已启用的拦截仍生效。
+
 ## 高级查询与版本能力
 
 以下是本包使用的请求形式所要求的最低版本。服务端和官方 PHP 客户端必须同主版本，且两者都达到表中的版本。默认适用于 Elastic 标准发行版，未知版本、OSS 和 Serverless 需要宿主提供适合部署的能力判断。

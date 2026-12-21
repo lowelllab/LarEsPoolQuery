@@ -89,6 +89,16 @@ $qb->where('category_id', 1)
 
 ## 4. 实例配方（摘要）
 
+商品属性多选可以写成下面的形式。颜色允许任选，材质必须同时满足。每组值不能为空。
+
+```php
+$qb->whereAttributes(['颜色' => ['蓝色', '红色'], '材质' => ['实木']]);
+$stats = $qb->queryStats(); // nested_count 为 2
+$rows = $qb->get();
+```
+
+自定义字段请参考 [whereNestedIn 与复杂度配置](../README.md#嵌套属性多选)。
+
 ### 4.1 多条件嵌套 OR — `QueryRecipes::nestedOrQuery`
 
 `name_cn` 蓝色|桌 **OR** nested 橡木 **OR** nested(长度=120)。扁平 `should` + `msm=1`。
@@ -132,6 +142,9 @@ $qb->distinct('parent_uniqid')->paginate(20); // collapse；count 走 cardinalit
 
 ```php
 $dsl = $qb->toSql();
+$compact = $qb->toDslJson();
+$before = $qb->toDslJson(optimized: false);
+$stats = $qb->queryStats();
 ```
 
 开启 `elasticsearch.query_builder.log_queries` 后输出完整请求参数。

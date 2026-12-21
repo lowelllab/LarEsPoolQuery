@@ -69,7 +69,7 @@ class QueryBuilderCompatibilityTest extends TestCase
             $this->assertSame([], $child->getSort());
             $this->assertSame(0, $child->getLimit());
             $bool = json_decode($child->orWhere('uniqid', 'P-1')->toSql(), true)['query']['bool'];
-            $this->assertSame([], $bool['must']);
+            $this->assertArrayNotHasKey('must', $bool);
             $this->assertSame([['term' => ['uniqid' => 'P-1']]], $bool['should']);
             $this->assertArrayNotHasKey('minimum_should_match', $bool);
             $this->assertSame([], $client->calls);

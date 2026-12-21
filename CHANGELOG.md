@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased（DSL 优化与嵌套属性筛选）
+
+### Added
+- 新增 `whereNestedIn`、`whereAttributes`，同属性多选共用一个 `terms`，不同属性保持独立的 nested 查询范围。
+- 新增 `queryStats()`、`toDslJson()` 和 `optimizeDsl()`，支持对比优化前后的 DSL、统计节点与字节、配置复杂度告警及执行前拦截。
+
+### Changed
+- 默认精简空子句、重复的简单过滤条件和冗余单条件包装。仅在显式开启时合并无评分的等价精确 OR。`toSql()` 仍输出格式化 JSON，包含子类最终构建的查询体。依赖原始空数组结构的调用者可使用 `toDslJson(optimized: false)`。
+- 缓存键按优化后的请求计算，受影响的旧缓存按 TTL 过期。多层 nested 路径不再重复拼接，嵌套多字段查询自动补全字段前缀。
+
 ## Unreleased（查询范围、缓存隔离和写入重试）
 
 ### Fixed
