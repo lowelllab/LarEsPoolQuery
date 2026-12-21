@@ -15,8 +15,11 @@ trait CachesQueries
     protected $cacheStrategy = 'default';
     protected $cacheFullResult = false;
 
-    /** 仅在同一次计算分页键和完整结果键时共享版本。 */
+    /** 保留原有的受保护属性，供子类指定索引版本。 */
     protected $indexCacheVersion = null;
+
+    /** 本次调用的请求和版本快照，供原有受保护的缓存键、重试钩子使用。 */
+    private ?array $cacheSnapshot = null;
 
     /**
      * 设置是否使用缓存
@@ -66,25 +69,38 @@ trait CachesQueries
     /** 仅缓存数据，分页 URL 和查询字符串必须取自当前请求。 */
     private function pageData(int $page, int $perPage, callable $fetch): array
     {
+        $requests = $this->pageRequests($page, $perPage);
+        $load = fn () => $fetch($requests['search'], $requests['count']);
         if (!$this->useCache || (!$this->cacheFullResult && $perPage > $this->config['cache_full_result_threshold'])) {
-            return $fetch();
+            return $load();
         }
 
-        $key = $this->getPaginateCacheKey($page, $perPage);
-        return Cache::remember($key, $this->cacheTTL, $fetch);
+        $key = $this->withCacheSnapshot($requests, fn () => $this->getPaginateCacheKey($page, $perPage));
+        return Cache::remember($key, $this->cacheTTL, $load);
     }
 
     private function getCachedResults(): Collection
     {
-        // 同一个 builder 可能在 clearIndexCache() 之后复用。
-        $this->indexCacheVersion = $this->indexCacheVersion();
+        $params = $this->buildParams();
+        return $this->withCacheSnapshot(['search' => $params], fn () => $this->readCachedResults($params));
+    }
+
+    private function withCacheSnapshot(array $requests, callable $callback): mixed
+    {
+        $previous = $this->cacheSnapshot;
+        $this->cacheSnapshot = $this->cacheKeyData($requests);
         try {
-            $cacheKey = $this->generateCacheKey();
-            // 按 offset 进行本地切片无法恢复 search_after 的位置。
-            $fullKey = empty($this->searchAfter) ? $this->generateFullResultCacheKey() : null;
+            return $callback();
         } finally {
-            $this->indexCacheVersion = null;
+            $this->cacheSnapshot = $previous;
         }
+    }
+
+    private function readCachedResults(array $params): Collection
+    {
+        $cacheKey = $this->generateCacheKey();
+        // 游标或子类改写的分页窗口无法用构建器的 offset / limit 在本地切片。
+        $fullKey = $this->canSliceFullResult($params) ? $this->generateFullResultCacheKey() : null;
         $cache = new QueryCacheManager($cacheKey, $fullKey);
         $hit = $cache->read($this->applyPaginationToCachedResult(...));
         if ($hit !== null) {
@@ -94,8 +110,8 @@ trait CachesQueries
             return $hit;
         }
 
-        $result = $cache->withLock($this->determineLockTTL(), function () use ($cache, $cacheKey) {
-            $response = $this->client->search($this->buildParams());
+        $result = $cache->withLock($this->determineLockTTL(), function () use ($cache, $cacheKey, $params) {
+            $response = $this->client->search($params);
             $result = $this->processResults($response);
             $complete = $this->shouldCacheFullResult() && $this->responseIsCompleteResult($response, $result);
             $ttl = $this->determineCacheTTL();
@@ -122,7 +138,8 @@ trait CachesQueries
         }
 
         Log::warning('ES cache retry exhausted, falling back to ES', ['key' => $cacheKey]);
-        $result = $this->processResults($this->client->search($this->buildParams()));
+        $params = $this->cacheSnapshot['search'] ?? $this->buildParams();
+        $result = $this->processResults($this->client->search($params));
         $cache->put($result, min($this->determineCacheTTL(), 60));
         return $result;
     }
@@ -144,49 +161,78 @@ trait CachesQueries
         return $total !== null && $result->count() >= (int) $total;
     }
 
-    private function queryCacheKey(array $pagination, string $prefix = ''): string
+    private function canSliceFullResult(array $params): bool
+    {
+        if (!empty($this->searchAfter) || isset($params['body']['search_after'])
+            || isset($params['body']['from']) || isset($params['body']['size'])) {
+            return false;
+        }
+        if ($this->limit <= 0) {
+            return $this->offset === 0 && !isset($params['size']) && !isset($params['from']);
+        }
+        return ($params['from'] ?? null) === $this->offset && ($params['size'] ?? null) === $this->limit;
+    }
+
+    private function cacheScopeKey(): string
+    {
+        return ClientCacheScope::resolve(
+            $this->client,
+            $this->serverInfo['cluster_uuid'] ?? null,
+            $this->config['cache_scope'] ?? '',
+        );
+    }
+
+    /** 缓存身份取决于子类处理后的请求，含 routing、动态过滤及分页计数请求。 */
+    private function cacheKeyData(array $requests): array
     {
         $data = [
+            'scope' => $this->cacheScopeKey(),
             'index' => $this->index,
             'index_cache_version' => $this->indexCacheVersion(),
             'version' => $this->version,
-            'dsl' => $this->compiledDsl(),
-            'aggregations' => $this->aggregations,
-            'select' => $this->select,
             'aliases' => $this->fieldAliases,
-            'preference' => $this->preference,
-        ] + $pagination;
+        ] + $requests;
         // 切换别名后复用原查询对象，也要根据当前的物理索引计算缓存键。
         if ($this->mappingSources && empty($this->config['skip_bootstrap'])) {
             $this->bootstrapFieldMapping();
         }
-        foreach ($this->mappingSources as $index) {
+        $sources = $this->mappingSources;
+        foreach ($requests as $params) {
+            // 子类也可能根据租户改写实际索引，写后失效必须覆盖该目标。
+            foreach ((array) ($params['index'] ?? []) as $target) {
+                if (is_string($target) && $target !== $this->index) {
+                    $sources[] = $target;
+                }
+            }
+        }
+        foreach (array_unique($sources) as $index) {
             $data['source_versions'][$index] = QueryCacheManager::version(self::indexCacheVersionKey($index));
         }
-        return $this->config['cache_prefix'] . $prefix . md5(json_encode($data));
+        return $data;
+    }
+
+    private function queryCacheKey(array $data, string $prefix = ''): string
+    {
+        $encoded = json_encode($data, JSON_THROW_ON_ERROR | JSON_PRESERVE_ZERO_FRACTION);
+        return $this->config['cache_prefix'] . $prefix . hash('sha256', $encoded);
     }
 
     protected function generateCacheKey()
     {
-        return $this->queryCacheKey([
-            'offset' => $this->offset,
-            'limit' => $this->limit,
-            'search_after' => $this->searchAfter,
-        ]);
+        return $this->queryCacheKey($this->cacheSnapshot ?? $this->cacheKeyData(['search' => $this->buildParams()]));
     }
 
     protected function generateFullResultCacheKey()
     {
-        return $this->queryCacheKey(['full_result' => true], 'full:');
+        $data = $this->cacheSnapshot ?? $this->cacheKeyData(['search' => $this->buildParams()]);
+        unset($data['search']['from'], $data['search']['size']);
+        return $this->queryCacheKey($data + ['full_result' => true], 'full:');
     }
 
     protected function getPaginateCacheKey(int $page, int $perPage): string
     {
-        return $this->queryCacheKey([
-            'page' => $page,
-            'per_page' => $perPage,
-            'search_after' => $this->searchAfter,
-        ]);
+        $data = $this->cacheSnapshot ?? $this->cacheKeyData($this->pageRequests($page, $perPage));
+        return $this->queryCacheKey($data + ['page' => $page, 'per_page' => $perPage]);
     }
 
     protected function indexCacheVersion(): int
@@ -222,7 +268,8 @@ trait CachesQueries
     protected function applyPaginationToCachedResult(Collection $fullResult): Collection
     {
         $offset = $this->offset > 0 ? $this->offset : 0;
-        $limit = $this->limit > 0 ? $this->limit : $fullResult->count();
+        // 未发送 size 时，普通搜索只返回前 10 条，缓存命中也应保持相同窗口。
+        $limit = $this->limit > 0 ? $this->limit : 10;
 
         return $fullResult->slice($offset, $limit)->values();
     }

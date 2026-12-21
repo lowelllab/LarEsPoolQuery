@@ -5,6 +5,7 @@ namespace Lowell\EsQueryBuilder\Client;
 use Elastic\Elasticsearch\Client as ModernClient;
 use Elasticsearch\Client as LegacyClient;
 use InvalidArgumentException;
+use Lowell\EsQueryBuilder\Cache\ClientCacheScope;
 use Lowell\EsQueryBuilder\Contracts\DocumentClientInterface;
 use Lowell\EsQueryBuilder\Contracts\EsClientInterface;
 use Lowell\EsQueryBuilder\Contracts\IndexClientInterface;
@@ -15,7 +16,7 @@ use Lowell\EsQueryBuilder\Contracts\SqlClientInterface;
  * Builds a version-aware EsClientInterface from hosts/auth or an existing vendor client.
  *
  * Cluster resilience (8.x and 9.x):
- * - retries default to host count (failover across nodes)
+ * - read retries default to host count (failover across nodes)
  * - resurrect=true uses HEAD / ping to bring dead nodes back
  * - sniff_interval>0 refreshes node list via GET /_nodes/http
  *
@@ -72,7 +73,9 @@ class EsClientFactory
             $client = self::buildModern($hosts, $username, $password, $sslVerification, $retries, $resurrect, $sniffInterval);
         }
 
-        return new $adapter($client);
+        $wrapped = new $adapter($client);
+        ClientCacheScope::register($wrapped, $hosts, $username, $password);
+        return $wrapped;
     }
 
     /**

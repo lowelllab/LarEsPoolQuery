@@ -60,6 +60,7 @@ class QueryBuilder
             'cache_enabled' => config('elasticsearch.query_builder.cache_enabled', false),
             'cache_ttl' => config('elasticsearch.query_builder.cache_ttl', 300),
             'cache_prefix' => config('elasticsearch.query_builder.cache_prefix', 'es_query_'),
+            'cache_scope' => config('elasticsearch.query_builder.cache_scope', ''),
             'cache_strategy' => config('elasticsearch.query_builder.cache_strategy', 'default'),
             'cache_full_result_threshold' => config('elasticsearch.query_builder.cache_full_result_threshold', 1000), //当结果集预计小于此值时缓存完整结果
             'cache_retry_max' => config('elasticsearch.query_builder.cache_retry_max', 3), //最大重试次数
@@ -214,6 +215,7 @@ class QueryBuilder
         $config = $this->config;
         $config['skip_bootstrap'] = true;
         $sub = $this->createChildQuery($config);
+        $sub->serverInfo = $this->serverInfo;
         $sub->esFieldMapping = $this->esFieldMapping;
         $sub->mappingSources = $this->mappingSources;
         $sub->fieldAnalyzers = $this->fieldAnalyzers;

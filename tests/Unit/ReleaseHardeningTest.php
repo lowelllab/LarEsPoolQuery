@@ -9,6 +9,7 @@ use Lowell\EsQueryBuilder\EsQueryBuilderIntegrated;
 use Lowell\EsQueryBuilder\Tests\Support\FakeEsClient;
 use Lowell\EsQueryBuilder\Tests\TestCase;
 use Lowell\EsQueryBuilder\Util\EsQueryString;
+use PHPUnit\Framework\Attributes\DataProvider;
 
 /**
  * 上线前加固：like/not like 字段一致性、分页缓存键泄漏、非法列表值拦截，
@@ -229,15 +230,49 @@ class ReleaseHardeningTest extends TestCase
         $this->assertSame(['gt' => 5], $dsl['query']['bool']['must'][0]['range']['status']);
     }
 
-    public function test_where_array_skips_malformed_triple_instead_of_building_invalid_dsl(): void
+    public function test_where_array_preserves_keyed_in_lists_of_any_length(): void
     {
-        $builder = $this->builder();
-        $builder->whereArray(['c1' => ['status', 5, 'v']], 'must');
+        foreach ([[], [0], [1, 2], [1, 2, 3], [1, 2, 3, 4]] as $values) {
+            $dsl = json_decode($this->builder()->whereArray(['status' => $values], 'filter', 'in')->toSql(), true);
 
-        $dsl = json_decode($builder->toSql(), true);
+            $this->assertSame([['terms' => ['status' => $values]]], $dsl['query']['bool']['filter']);
+        }
+    }
 
-        $this->assertSame([], $dsl['query']['bool']['must']);
-        $this->assertSame([], $dsl['query']['bool']['should']);
+    public function test_where_array_preserves_operator_like_strings_in_lists_and_accepts_positional_triples(): void
+    {
+        $values = ['status', 'term', 'active'];
+        $dsl = json_decode($this->builder()->whereArray([
+            'name_cn.keyword' => $values,
+            ['status', 'term', 0],
+        ], 'filter', 'NOT IN')->toSql(), true);
+
+        $this->assertSame([
+            ['bool' => ['must_not' => ['terms' => ['name_cn.keyword' => $values]]]],
+            ['term' => ['status' => 0]],
+        ], $dsl['query']['bool']['filter']);
+    }
+
+    public static function invalidArrayConditions(): array
+    {
+        return [
+            'malformed labelled triple' => [['c1' => ['status', 5, 'v']]],
+            'missing field' => [[['', 'term', 1]]],
+            'missing operator' => [[['status', ' ', 1]]],
+            'null value' => [[['status', '=', null]]],
+            'null field value' => [['status' => null]],
+            'in requires a list' => [[['status', 'in', 1]]],
+            'short positional triple' => [[['status', '=']], 'in'],
+            'scalar positional condition' => [[1]],
+            'three values for between' => [['status' => ['status', 'term', 1]], 'between'],
+        ];
+    }
+
+    #[DataProvider('invalidArrayConditions')]
+    public function test_where_array_rejects_invalid_conditions(array $conditions, string $operator = 'match'): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+        $this->builder()->whereArray($conditions, 'filter', $operator);
     }
 
     public function test_where_array_does_not_mistake_three_key_options_array_for_a_triple(): void

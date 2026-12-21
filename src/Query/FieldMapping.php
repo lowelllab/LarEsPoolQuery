@@ -4,6 +4,7 @@ namespace Lowell\EsQueryBuilder\Query;
 
 use Illuminate\Support\Facades\Log;
 use Throwable;
+use WeakMap;
 
 /**
  * Mapping 的进程缓存、字段解析和类型规则。
@@ -20,26 +21,31 @@ trait FieldMapping
     private array $mappingSources = [];
 
     /**
-     * 进程内 mapping 缓存：index => ['mappings'=>..., 'analyzers'=>...]
+     * 客户端释放时一并释放 mapping，避免常驻进程积累临时客户端的映射。
      *
-     * @var array<string, array{mappings: array, analyzers: array, sources: list<string>}>
+     * @var WeakMap<object, array<string, array{index: string, mappings: array, analyzers: array, sources: list<string>}>>|null
      */
-    protected static $mappingCache = [];
+    protected static $mappingCache = null;
 
     /**
      * 加载并缓存 index mapping（进程内）。
      */
     protected function bootstrapFieldMapping(): void
     {
-        if (isset(self::$mappingCache[$this->index])) {
-            $this->esFieldMapping = self::$mappingCache[$this->index]['mappings'];
-            $this->fieldAnalyzers = self::$mappingCache[$this->index]['analyzers'];
-            $this->mappingSources = self::$mappingCache[$this->index]['sources'];
+        self::$mappingCache ??= new WeakMap();
+        $key = $this->cacheScopeKey() . ':' . $this->index;
+        $entry = self::$mappingCache[$this->client][$key] ?? null;
+        if ($entry !== null) {
+            $this->esFieldMapping = $entry['mappings'];
+            $this->fieldAnalyzers = $entry['analyzers'];
+            $this->mappingSources = $entry['sources'];
             return;
         }
 
         $this->loadFieldMapping($this->client->getMapping(['index' => $this->index]));
-        self::$mappingCache[$this->index] = [
+        self::$mappingCache[$this->client] ??= [];
+        self::$mappingCache[$this->client][$key] = [
+            'index' => $this->index,
             'mappings' => $this->esFieldMapping,
             'analyzers' => $this->fieldAnalyzers,
             'sources' => $this->mappingSources,
@@ -52,14 +58,14 @@ trait FieldMapping
     public static function clearMappingCache(?string $index = null): void
     {
         if ($index === null) {
-            self::$mappingCache = [];
+            self::$mappingCache = null;
             return;
         }
-        unset(self::$mappingCache[$index]);
-        foreach (self::$mappingCache as $name => $entry) {
-            if (in_array($index, $entry['sources'], true)) {
-                unset(self::$mappingCache[$name]);
-            }
+        // 原有静态 API 只有索引名。跨作用域清理同名索引及其别名，不能遗漏写后失效。
+        foreach (self::$mappingCache ?? [] as $client => $entries) {
+            self::$mappingCache[$client] = array_filter($entries, static fn ($entry) =>
+                $entry['index'] !== $index && !in_array($index, $entry['sources'], true)
+            );
         }
     }
 

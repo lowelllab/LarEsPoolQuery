@@ -46,6 +46,29 @@ $products = (new QueryBuilder($client, 'products'))
 需要 OR 语义时不要写成 `->where(...)->orWhere(...)`——那样 `orWhere` 不参与过滤，
 构建期会直接抛异常。正确写法见[下方章节](#or-查询的正确写法)。
 
+## 条件、按 ID 查找和缓存隔离
+
+```php
+use Lowell\EsQueryBuilder\Contracts\EsClientInterface;
+use Lowell\EsQueryBuilder\Query\QueryBuilder;
+
+// $tenantId 取自已认证的当前租户。常驻进程中为每个请求新建构建器。
+$query = new QueryBuilder(app(EsClientInterface::class), 'products', [
+    'cache_scope' => 'tenant-' . $tenantId,
+]);
+$query->where('tenant_id', 'term', $tenantId, 'filter')
+      ->whereArray(['category_id' => [10, 20, 30]], 'filter', 'in')
+      ->select('name_cn as title');
+
+$product = $query->find('123');
+$page = $query->withCache()->orderBy('id')->paginate(20);
+```
+
+- `whereArray` 的字段键配合 `in`、`not in`、`between`、`not between` 时始终按字段值解析。显式条件可写成 `[['status', 'term', 1]]`。非法三元组和 `null` 会抛出 `InvalidArgumentException`，查缺失字段请用 `whereNull`。
+- `find` 保留当前过滤、路由、字段选择和别名，忽略分页且不改写原查询。已确认物理索引的简单无条件查询保留实时 GET。带条件、过滤别名或未解析目标时使用带 ID 过滤的搜索，写后需等 refresh 才能搜到。确认未命中返回 `null`，索引缺失、权限错误、网络异常和不完整响应会抛出。
+- `cache_scope` 只划分缓存，数据访问范围仍由授权和查询过滤决定。固定作用域可配置 `ES_CACHE_SCOPE`，动态租户、角色或权限版本请逐个构建器传入字符串或整数。启用缓存后，最终搜索请求和分页计数请求会参与计算缓存键，包括子类 `buildParams()` 注入的条件。
+- 工厂创建的客户端按连接与凭据指纹、可用的集群 UUID 和作用域隔离结果。自行包装的 SDK 和自定义客户端仅在同一实例内复用。进程内 mapping 缓存也区分客户端与作用域。`clearIndexCache($index)` 和 `clearMappingCache($index)` 会跨作用域使同名目标失效。升级后原有结果缓存按 TTL 自然过期。
+
 ## 重要行为
 
 | 配置 / 行为 | 说明 |
@@ -245,6 +268,12 @@ $docs->delete($alias, 2);
 
 `create` 只新增，重复 ID 抛出 409。`index($index, $id, $document)` 会完整替换同 ID 的文档，传入 `null` 由 ES 生成 ID。`update` 合并字段，`upsert` 在文档缺失时创建。`exists` 返回布尔值。SDK 的 404、409 等异常会向调用方传递，写入不会使用查询端的降级策略。
 
+### 写入重试与幂等性
+
+内置适配器对文档写入、每个 Bulk 分块、按条件写入、索引和别名变更禁用 SDK 自动重放。读取仍使用 `ES_RETRIES`。这也适用于用 `EsClientFactory::wrap()` 包装的官方客户端。直接使用 `raw()`、自定义客户端、HTTP 代理和队列自己的重试策略由宿主控制。
+
+**响应丢失时，写入可能已生效。** 客户端会抛出异常，调用方应先核对服务端状态。需要业务去重时用稳定的业务 ID 和 `create`，遇到 409 时核对已有记录。需要防止覆盖并发更新时携带 `if_seq_no` 和 `if_primary_term`。自动生成 ID 的写入、已部分提交的 Bulk 和按条件写入都不宜直接重发。`retry_on_conflict` 只控制 ES 端的更新冲突处理。
+
 ### 批量与按条件操作
 
 ```php
@@ -307,7 +336,7 @@ $deleted = $docs->deleteByQuery($alias, $query, $options);
 
 ```env
 ES_HOSTS=http://es1:9200,http://es2:9200,http://es3:9200
-# 留空则 retries = 节点数（跨节点重试）
+# 留空时查询跨节点重试次数默认为节点数
 # ES_RETRIES=3
 ES_NODE_RESURRECT=true
 # ES 8.x / 9.x 每隔 N 秒通过 /_nodes/http 刷新节点列表，0 表示关闭（默认）
@@ -317,7 +346,7 @@ ES_SNIFF_ON_START=false
 ```
 
 行为说明：
-- 请求失败时官方 Transport 将节点标 dead，并在 `retries` 内切换下一节点
+- 读取遇到可重试的连接故障时，官方 Transport 可在 `retries` 范围内切换节点。写入见[写入重试与幂等性](#写入重试与幂等性)
 - 8.x / 9.x 在 `ES_NODE_RESURRECT=true` 时对故障节点发起 `HEAD /` 探活（支持 Basic Auth），恢复后重新加入轮询
 - `ES_SNIFF_INTERVAL>0`（8.x / 9.x）会探测集群 HTTP 发布地址并合并进节点池。探活和嗅探请求使用 Guzzle，连接与总请求超时均为 2 秒，沿用主客户端的 TLS 校验配置
 

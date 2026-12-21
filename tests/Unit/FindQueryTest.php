@@ -1,0 +1,161 @@
+<?php
+
+namespace Lowell\EsQueryBuilder\Tests\Unit;
+
+use Elastic\Elasticsearch\Exception\ClientResponseException;
+use Elasticsearch\Common\Exceptions\Missing404Exception;
+use GuzzleHttp\Psr7\Response;
+use InvalidArgumentException;
+use Lowell\EsQueryBuilder\Query\QueryBuilder;
+use Lowell\EsQueryBuilder\Tests\Support\FakeEsClient;
+use Lowell\EsQueryBuilder\Tests\TestCase;
+use RuntimeException;
+use UnexpectedValueException;
+
+class FindQueryTest extends TestCase
+{
+    public function test_find_includes_scope_and_aliases_without_mutating_the_builder(): void
+    {
+        $client = new FakeEsClient([], ['hits' => ['hits' => [
+            ['_id' => '7', '_source' => ['name' => 'desk']],
+        ]]]);
+        $query = (new QueryBuilder($client, 'test_index'))
+            ->where('status', 'term', 1, 'filter')
+            ->select('name as title')->orderBy('id')->skip(4)->take(2);
+        $original = json_decode($query->toSql(), true);
+        $client->calls = [];
+
+        $this->assertSame(['title' => 'desk', '_id' => '7'], $query->find(7)->all());
+        $this->assertSame(['search'], array_column($client->calls, 'method'));
+        $params = $client->calls[0]['params'];
+        $this->assertSame(['name'], $params['_source']);
+        $this->assertSame(1, $params['size']);
+        $this->assertSame([$original['query']], $params['body']['query']['bool']['must']);
+        $this->assertSame([['ids' => ['values' => ['7']]]], $params['body']['query']['bool']['filter']);
+
+        $query->find(7, 'name', 'status');
+        $this->assertSame(['name', 'status'], $client->calls[1]['params']['_source']);
+        $query->get();
+        $this->assertSame($original, $client->calls[2]['params']['body']);
+        $this->assertSame(4, $client->calls[2]['params']['from']);
+        $this->assertSame(2, $client->calls[2]['params']['size']);
+        $this->assertSame(['name'], $client->calls[2]['params']['_source']);
+    }
+
+    public function test_find_preserves_subclass_scope_even_without_explicit_where(): void
+    {
+        $client = new FakeEsClient();
+        $query = new class($client, 'test_index') extends QueryBuilder {
+            protected function buildParams(bool $count = false): array
+            {
+                $params = parent::buildParams($count);
+                $params['body']['query']['bool']['filter'][] = ['term' => ['tenant' => 'a']];
+                return $params + ['routing' => 'a'];
+            }
+        };
+        $client->calls = [];
+
+        $this->assertNull($query->find('7'));
+        $this->assertSame(['search'], array_column($client->calls, 'method'));
+        $params = $client->calls[0]['params'];
+        $this->assertSame('a', $params['routing']);
+        $this->assertSame([['term' => ['tenant' => 'a']]], $params['body']['query']['bool']['must'][0]['bool']['filter']);
+    }
+
+    public function test_find_uses_search_for_aliases_and_unresolved_targets(): void
+    {
+        $client = new FakeEsClient();
+        $alias = new QueryBuilder($client, 'tenant_alias');
+        $unknown = new QueryBuilder($client, 'test_index', ['skip_bootstrap' => true]);
+        $client->calls = [];
+
+        $this->assertNull($alias->find(7));
+        $this->assertNull($unknown->find(7));
+        $this->assertSame(['search', 'search'], array_column($client->calls, 'method'));
+        $this->assertSame('tenant_alias', $client->calls[0]['params']['index']);
+    }
+
+    public function test_find_keeps_should_only_groups_independent_of_the_id_filter(): void
+    {
+        $client = new FakeEsClient();
+        $query = new QueryBuilder($client, 'test_index', ['force_minimum_should_match' => false]);
+        $client->calls = [];
+        $query->orWhere('status', 'term', 1)->find(7);
+        $inner = $client->calls[0]['params']['body']['query']['bool']['must'][0]['bool'];
+        $this->assertSame([['term' => ['status' => 1]]], $inner['should']);
+        $this->assertSame([], $inner['filter']);
+    }
+
+    public function test_find_direct_get_preserves_projection_and_field_aliases(): void
+    {
+        $client = new class extends FakeEsClient {
+            public function get(array $params): array
+            {
+                parent::get($params);
+                return ['_id' => '0', 'found' => true, '_source' => ['name' => 'desk']];
+            }
+        };
+        $query = new QueryBuilder($client, 'test_index');
+        $client->calls = [];
+        $this->assertSame(['title' => 'desk', '_id' => '0'], $query->select('name as title')->find(0)->all());
+        $this->assertSame('get', $client->calls[0]['method']);
+        $this->assertSame(['name'], $client->calls[0]['params']['_source']);
+    }
+
+    public function test_find_distinguishes_missing_document_from_missing_index_on_each_sdk(): void
+    {
+        $client = new class extends FakeEsClient {
+            public function get(array $params): array
+            {
+                $body = match ($params['id']) {
+                    'missing' => '{"_id":"missing","found":false}',
+                    'index' => '{"error":{"type":"index_not_found_exception"},"status":404}',
+                    default => null,
+                };
+                if ($body === null) {
+                    return ['_id' => $params['id'], 'found' => false];
+                }
+                if (class_exists(Missing404Exception::class)) {
+                    throw new Missing404Exception($body, 404);
+                }
+                throw (new ClientResponseException('Not Found', 404))->setResponse(new Response(404, [], $body));
+            }
+        };
+        $query = new QueryBuilder($client, 'test_index');
+        $this->assertNull($query->find('unavailable'));
+        $this->assertNull($query->find('missing'));
+        $this->expectException(class_exists(Missing404Exception::class) ? Missing404Exception::class : ClientResponseException::class);
+        $query->find('index');
+    }
+
+    public function test_find_does_not_convert_network_failures_to_null(): void
+    {
+        $client = new class extends FakeEsClient {
+            public function get(array $params): array
+            {
+                throw new RuntimeException('connection lost');
+            }
+        };
+        $this->expectException(RuntimeException::class);
+        (new QueryBuilder($client, 'test_index'))->find('7');
+    }
+
+    public function test_find_rejects_incomplete_search_results(): void
+    {
+        $client = new FakeEsClient([], ['timed_out' => true, 'hits' => ['hits' => []]]);
+        $this->expectException(UnexpectedValueException::class);
+        (new QueryBuilder($client, 'test_index'))->where('status', 1)->find('7');
+    }
+
+    public function test_find_does_not_allow_q_to_override_scoped_dsl(): void
+    {
+        $query = new class(new FakeEsClient(), 'test_index') extends QueryBuilder {
+            protected function buildParams(bool $count = false): array
+            {
+                return parent::buildParams($count) + ['q' => 'status:1'];
+            }
+        };
+        $this->expectException(InvalidArgumentException::class);
+        $query->where('status', 0)->find('7');
+    }
+}

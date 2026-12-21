@@ -152,12 +152,8 @@ trait PaginatesQueries
             );
             $this->take($perPage);
 
-            [$items, $total] = $this->pageData($page, $perPage, function () use ($page, $perPage) {
-                $total = $this->queryTotal();
-                $params = $this->buildParams();
-                if (empty($this->searchAfter)) {
-                    $params['from'] = ($page - 1) * $perPage;
-                }
+            [$items, $total] = $this->pageData($page, $perPage, function (array $params, array $countParams) {
+                $total = $this->queryTotal($countParams);
                 $this->logQuery($params);
                 return [$this->processResults($this->client->search($params)), $total];
             });
@@ -180,6 +176,17 @@ trait PaginatesQueries
 
             return new LengthAwarePaginator([], 0, $perPage);
         }
+    }
+
+    /** @return array{search: array, count: array} */
+    private function pageRequests(int $page, int $perPage): array
+    {
+        $count = $this->buildParams(true);
+        $params = $this->buildParams();
+        if (empty($this->searchAfter)) {
+            $params['from'] = ($page - 1) * $perPage;
+        }
+        return ['search' => $params, 'count' => $count];
     }
 
     /** 默认通过 session 维护 scroll_id，只允许顺序翻页。 */

@@ -2,6 +2,8 @@
 
 namespace Lowell\EsQueryBuilder\Client;
 
+use Elastic\Elasticsearch\Client as ModernClient;
+use Elasticsearch\Client as LegacyClient;
 use Throwable;
 use UnexpectedValueException;
 
@@ -11,14 +13,38 @@ use UnexpectedValueException;
  */
 trait SupportsWriteOperations
 {
+    /**
+     * 响应丢失时服务端可能已提交写入。只禁止 SDK 自动重放，保留读取的故障切换能力。
+     * 8/9 的重试次数属于 Transport，不能临时修改共享实例（常驻进程中可能并发读取）。
+     */
+    private function writeOnce(string $method, array $params, bool $indices = false): array
+    {
+        $client = $this->client;
+        if ($client instanceof LegacyClient) {
+            $params['client']['never_retry'] = true;
+        } elseif ($client instanceof ModernClient) {
+            $transport = clone $client->getTransport();
+            $transport->setRetries(0);
+            $client = new ModernClient($transport, $client->getLogger());
+            $client->setResponseException($this->client->getResponseException());
+            $client->setElasticMetaHeader($this->client->getElasticMetaHeader());
+            if (method_exists($client, 'setServerless')) {
+                $client->setServerless($this->client->getServerless());
+            }
+        }
+
+        $endpoint = $indices ? $client->indices() : $client;
+        return $this->requireResponse($endpoint->$method($params));
+    }
+
     public function index(array $params): array
     {
-        return $this->requireResponse($this->client->index($params));
+        return $this->writeOnce('index', $params);
     }
 
     public function create(array $params): array
     {
-        return $this->requireResponse($this->client->create($params));
+        return $this->writeOnce('create', $params);
     }
 
     public function exists(array $params): bool
@@ -28,27 +54,27 @@ trait SupportsWriteOperations
 
     public function update(array $params): array
     {
-        return $this->requireResponse($this->client->update($params));
+        return $this->writeOnce('update', $params);
     }
 
     public function delete(array $params): array
     {
-        return $this->requireResponse($this->client->delete($params));
+        return $this->writeOnce('delete', $params);
     }
 
     public function updateByQuery(array $params): array
     {
-        return $this->requireResponse($this->client->updateByQuery($params));
+        return $this->writeOnce('updateByQuery', $params);
     }
 
     public function deleteByQuery(array $params): array
     {
-        return $this->requireResponse($this->client->deleteByQuery($params));
+        return $this->writeOnce('deleteByQuery', $params);
     }
 
     public function bulk(array $params): array
     {
-        return $this->requireResponse($this->client->bulk($params));
+        return $this->writeOnce('bulk', $params);
     }
 
     public function indexExists(array $params): bool
@@ -58,7 +84,7 @@ trait SupportsWriteOperations
 
     public function createIndex(array $params): array
     {
-        return $this->requireResponse($this->client->indices()->create($params));
+        return $this->writeOnce('create', $params, true);
     }
 
     public function getIndex(array $params): array
@@ -68,17 +94,17 @@ trait SupportsWriteOperations
 
     public function deleteIndex(array $params): array
     {
-        return $this->requireResponse($this->client->indices()->delete($params));
+        return $this->writeOnce('delete', $params, true);
     }
 
     public function refreshIndex(array $params): array
     {
-        return $this->requireResponse($this->client->indices()->refresh($params));
+        return $this->writeOnce('refresh', $params, true);
     }
 
     public function putMapping(array $params): array
     {
-        return $this->requireResponse($this->client->indices()->putMapping($params));
+        return $this->writeOnce('putMapping', $params, true);
     }
 
     public function getSettings(array $params): array
@@ -88,7 +114,7 @@ trait SupportsWriteOperations
 
     public function putSettings(array $params): array
     {
-        return $this->requireResponse($this->client->indices()->putSettings($params));
+        return $this->writeOnce('putSettings', $params, true);
     }
 
     public function aliasExists(array $params): bool
@@ -103,7 +129,7 @@ trait SupportsWriteOperations
 
     public function updateAliases(array $params): array
     {
-        return $this->requireResponse($this->client->indices()->updateAliases($params));
+        return $this->writeOnce('updateAliases', $params, true);
     }
 
     private function checkExistence(callable $request): bool

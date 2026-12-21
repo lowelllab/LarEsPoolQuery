@@ -80,6 +80,12 @@ class FakeEsClient implements EsClientInterface
         return ['succeeded' => true];
     }
 
+    /** 作为适配器的 SDK 替身时，mapping 通过 indices() 命名空间读取。 */
+    public function indices(): self
+    {
+        return $this;
+    }
+
     public function getMapping(array $params): array
     {
         $this->calls[] = ['method' => 'getMapping', 'params' => $params];

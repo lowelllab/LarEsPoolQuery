@@ -27,6 +27,7 @@ class ServerVersionTest extends TestCase
         $query = new EsQueryBuilderIntegrated(new Elasticsearch8Adapter($raw), 'test_index');
         $this->assertTrue($query->getHealth());
         $this->assertSame(1, array_count_values(array_column($raw->calls, 'method'))['info']);
+        $this->assertSame(1, array_count_values(array_column($raw->calls, 'method'))['getMapping']);
     }
 
     public function test_custom_client_does_not_inherit_the_installed_sdk_version(): void

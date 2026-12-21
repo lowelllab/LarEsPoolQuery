@@ -293,9 +293,11 @@ trait BuildsConditions
     /**
      * 通过数组批量构建查询条件，默认添加到should子句
      *
-     * @param array $conditions 条件数组，格式: ['field1' => 'value1', 'field2' => 'value2']
+     * @param array $conditions 支持字段键值对及 [field, operator, value] 三元组。
+     *     列表操作符下，字段键的列表始终是值；需要单独指定操作符时请使用数字键三元组。
      * @param string $boolean 条件类型(must/should/filter/must_not)
-     * @param string $operator 查询操作符(默认match)
+     * @param string $defaultOperator 查询操作符(默认match)
+     * @throws InvalidArgumentException
      * @return $this
      * @example
      * $builder->whereArray(["id" => "84638","isPi" => "1","tabIndex" => 0]);
@@ -303,32 +305,30 @@ trait BuildsConditions
      */
     public function whereArray(array $conditions, string $boolean = 'should', string $defaultOperator = 'match')
     {
-        if (empty($conditions)) {
-            Log::warning('条件不能为空！');
-            return $this;
-        }
+        $this->assertBooleanClause($boolean);
+        $listOperator = in_array(strtolower($defaultOperator), ['in', 'not in', 'between', 'not between'], true);
 
         foreach ($conditions as $key => $value) {
-            // 跳过空值条件
-            if ($value === null) {
-                continue;
+            $triple = is_array($value) && array_is_list($value) && count($value) === 3;
+            if (is_int($key) && !$triple) {
+                throw new InvalidArgumentException('whereArray expects [field, operator, value] at numeric keys.');
             }
-            // 三元组必须是列表；否则 ['query'=>..,'operator'=>..,'boost'=>..] 这类三键选项数组会被误判
-            if (is_array($value) && array_is_list($value) && count($value) === 3) {
-                [$field, $operator, $conditionValue] = $value;
-                if (is_string($field) && is_string($operator) && $conditionValue !== null) {
-                    $this->where($field, $operator, $conditionValue, $boolean);
-                    continue;
-                }
-                // 跳过而不是回落到键值对：把整个数组当成值会拼出非法 DSL
-                Log::warning('whereArray 三元组格式无效 (expect [field, operator, value])', [
-                    'key' => $key,
-                    'value' => $value
-                ]);
-                continue;
+            // 保留 ['c1' => ['status', '>', 5]]，但不能把 in 的三个候选值当作查询指令。
+            if ($triple && (is_int($key) || !$listOperator)) {
+                [$field, $operator, $value] = $value;
+            } else {
+                $field = $key;
+                $operator = $defaultOperator;
             }
-            // 处理普通键值对条件
-            $this->where($key, $defaultOperator, $value, $boolean);
+
+            if (!is_string($field) || trim($field) === ''
+                || !is_string($operator) || trim($operator) === '' || $value === null) {
+                throw new InvalidArgumentException('whereArray requires a field, an operator and a non-null value.');
+            }
+            if (in_array(strtolower($operator), ['in', 'not in'], true) && !is_iterable($value)) {
+                throw new InvalidArgumentException('whereArray requires an iterable value for in and not in.');
+            }
+            $this->where($field, $operator, $value, $boolean);
         }
         return $this;
     }

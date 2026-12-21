@@ -5,8 +5,12 @@ namespace Lowell\EsQueryBuilder\Query;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\Log;
 use InvalidArgumentException;
+use Lowell\EsQueryBuilder\Advanced\ResponseGuard;
 use Lowell\EsQueryBuilder\Pagination\SearchAfterPaginator;
+use Lowell\EsQueryBuilder\Support\WriteGuard;
+use Psr\Http\Message\ResponseInterface;
 use Throwable;
+use UnexpectedValueException;
 
 /** @internal 生成请求参数、执行查询，并统一处理命中记录和聚合结果。 */
 trait ExecutesQueries
@@ -46,30 +50,28 @@ trait ExecutesQueries
     protected function processResults(array $response)
     {
         return collect($response['hits']['hits'] ?? [])->map(function ($hit) {
-            // 关闭 _source 或只取 script_fields 时 hit 可能没有 _source
-            $source = $hit['_source'] ?? [];
-
-            // 应用字段别名
-            if (!empty($this->fieldAliases)) {
-                $aliasedSource = [];
-
-                foreach ($source as $field => $value) {
-                    if (isset($this->fieldAliases[$field])) {
-                        $aliasedSource[$this->fieldAliases[$field]] = $value;
-                    } else {
-                        $aliasedSource[$field] = $value;
-                    }
-                }
-                $source = $aliasedSource;
-            }
-            // 显式赋值：_source 中的同名字段不得遮蔽 ES 元数据（尤其 sort，会破坏 search_after）
-            $source['_id'] = $hit['_id'];
+            $source = $this->documentSource($hit);
             $source['_sort'] = $hit['sort'] ?? null;
             if (!array_key_exists('sort', $source)) {
                 $source['sort'] = $hit['sort'] ?? null;
             }
             return $source;
         });
+    }
+
+    /** GET 与搜索命中共用字段别名。响应中的 ID 优先于文档内同名字段。 */
+    private function documentSource(array $hit): array
+    {
+        $source = $hit['_source'] ?? [];
+        if ($this->fieldAliases) {
+            $aliased = [];
+            foreach ($source as $field => $value) {
+                $aliased[$this->fieldAliases[$field] ?? $field] = $value;
+            }
+            $source = $aliased;
+        }
+        $source['_id'] = $hit['_id'];
+        return $source;
     }
 
     public function get($columns = ['*'])
@@ -94,35 +96,87 @@ trait ExecutesQueries
     }
 
     /**
-     * 根据ID查找记录
+     * 在当前查询范围内按 ID 查找，忽略分页。仅在确认未命中时返回 null。
      */
     public function find($id, $columns = ['*'])
     {
-        try {
-            $params = [
-                'index' => $this->index,
-                'id' => $id
-            ];
+        $id = WriteGuard::id($id);
+        $query = clone $this;
+        $query->skip(0)->take(0)->clearSearchAfter();
+        if ($columns !== ['*']) {
+            $query->select(is_array($columns) ? $columns : array_slice(func_get_args(), 1));
+        }
 
-            if ($columns !== ['*']) {
-                // find($id, ['a','b']) 与 find($id, 'a', 'b') 都只取字段名，不能把 $id 混进 _source
-                $params['_source'] = is_array($columns)
-                    ? $columns
-                    : array_slice(func_get_args(), 1);
-            }
-
-            $response = $this->client->get($params);
-            return collect($response['_source'])->merge(['_id' => $response['_id']]);
-        } catch (Throwable $e) {
-            Log::error('ES Find failed', ['exception' => $e, 'id' => $id]);
+        // 必须在 buildParams() 之后判断，子类可能在此注入租户过滤、路由或投影。
+        $params = $query->buildParams();
+        $hit = $query->canGetById($params)
+            ? $query->getById($id, $params)
+            : $query->searchById($id, $params);
+        if ($hit === null) {
             return null;
         }
+        if ((string) ($hit['_id'] ?? '') !== $id) {
+            throw new UnexpectedValueException('Elasticsearch returned a missing or unexpected document ID.');
+        }
+        return collect($query->documentSource($hit));
+    }
+
+    private function canGetById(array $params): bool
+    {
+        // GET 不会应用别名过滤器。只有已解析的物理索引、空查询才走实时读取。
+        return !$this->config['skip_bootstrap'] && $this->esFieldMapping && !$this->mappingSources
+            && $params['index'] === $this->index
+            && !array_diff(array_keys($params), ['index', 'body', '_source', 'preference', 'routing'])
+            && $params['body'] === ['query' => ['bool' => ['must' => [], 'should' => [], 'filter' => [], 'must_not' => []]]];
+    }
+
+    private function getById(string $id, array $params): ?array
+    {
+        unset($params['body']);
+        try {
+            $response = $this->client->get($params + ['id' => $id]);
+        } catch (Throwable $e) {
+            if ($e->getCode() !== 404) {
+                throw $e;
+            }
+            // 7.x 在异常消息中携带 JSON，8/9 提供 PSR 响应。索引不存在也会返回 404。
+            $http = is_callable([$e, 'getResponse']) ? $e->getResponse() : null;
+            $body = $http instanceof ResponseInterface ? (string) $http->getBody() : $e->getMessage();
+            $response = json_decode($body, true);
+            if (isset($response['error']) || ($response['found'] ?? null) !== false) {
+                throw $e;
+            }
+        }
+        ResponseGuard::assertComplete($response);
+        return ($response['found'] ?? null) === false ? null : $response;
+    }
+
+    private function searchById(string $id, array $params): ?array
+    {
+        if (isset($params['q']) || isset($params['body']['knn']) || isset($params['body']['retriever'])) {
+            throw new InvalidArgumentException('find() requires a query that can be constrained by document ID.');
+        }
+        // 外层限制 ID，保留原始 should 分组的 minimum_should_match 默认值。
+        $bool = ['filter' => [['ids' => ['values' => [$id]]]]];
+        if (isset($params['body']['query'])) {
+            $bool['must'] = [$params['body']['query']];
+        }
+        $params['body']['query'] = ['bool' => $bool];
+        unset($params['body']['size']);
+        $params['size'] = 1;
+        $response = $this->client->search($params);
+        ResponseGuard::assertComplete($response);
+        $hits = $response['hits']['hits'] ?? null;
+        if (!is_array($hits) || ($hits && !is_array($hits[0] ?? null))) {
+            throw new UnexpectedValueException('Elasticsearch returned invalid search hits.');
+        }
+        return $hits[0] ?? null;
     }
 
     /** count 和分页走同一个计数入口，由外层按各自的返回类型处理异常。 */
-    private function queryTotal(): int
+    private function queryTotal(?array $params = null): int
     {
-        $params = $this->buildParams(true);
+        $params ??= $this->buildParams(true);
         unset($params['_source'], $params['body']['sort']);
 
         // _count 不支持聚合，collapse 的去重计数通过 cardinality 返回。

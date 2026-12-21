@@ -74,9 +74,10 @@ class CacheAndPaginationTest extends TestCase
 
     public function test_full_result_cache_is_readable(): void
     {
-        $this->cachedBuilder($this->singleHit())->cacheFullResult()->take(10)->get();
+        $client = $this->singleHit();
+        $this->cachedBuilder($client)->cacheFullResult()->take(10)->get();
+        $client->calls = [];
 
-        $client = new FakeEsClient();
         $slice = $this->cachedBuilder($client)->take(1)->get();
         $this->assertSame(['9'], $slice->pluck('_id')->all());
         $this->assertSame([], $client->calls);
@@ -117,8 +118,17 @@ class CacheAndPaginationTest extends TestCase
     #[TestWith([true])]
     public function test_search_after_never_replays_the_first_page_from_full_cache(bool $locked): void
     {
-        $first = $this->cachedBuilder($this->singleHit())->orderBy('status')->take(1)->cacheFullResult()->get();
-        $client = new FakeEsClient();
+        $client = new class extends FakeEsClient {
+            public function search(array $params): array
+            {
+                $empty = parent::search($params);
+                return isset($params['body']['search_after']) ? $empty : ['hits' => [
+                    'total' => ['value' => 1], 'hits' => [['_id' => '9', 'sort' => [9]]],
+                ]];
+            }
+        };
+        $first = $this->cachedBuilder($client)->orderBy('status')->take(1)->cacheFullResult()->get();
+        $client->calls = [];
         $cursor = $this->cachedBuilder($client)->orderBy('status')->take(1)
             ->cacheFullResult()->searchAfter($first->last()['_sort']);
         if ($locked) {

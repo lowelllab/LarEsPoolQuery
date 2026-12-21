@@ -70,7 +70,7 @@ class RegressionFixesTest extends TestCase
     public function test_find_with_string_columns_does_not_leak_id_into_source(): void
     {
         $client = new FakeEsClient();
-        $this->builder([], $client)->find(7, 'name_cn');
+        $this->builder(['skip_bootstrap' => false], $client)->find(7, 'name_cn');
 
         $getCall = null;
         foreach ($client->calls as $call) {

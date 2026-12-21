@@ -12,7 +12,7 @@ return [
         'password' => env('ES_PASSWORD'),
         // 交由工厂统一校验，避免拼写错误的字符串被提前转换为 false。
         'ssl_verification' => env('ES_SSL_VERIFICATION', true),
-        // null/empty => auto = max(count(hosts), 1) for cross-node failover retries
+        // 查询默认按节点数重试。适配器的文档、批量、索引和别名写操作只发送一次。
         'retries' => env('ES_RETRIES') !== null && env('ES_RETRIES') !== '' ? (int) env('ES_RETRIES') : null,
 
         'node_pool' => [
@@ -37,6 +37,8 @@ return [
         // 基准 TTL：default 策略下复杂查询用该值、简单查询用 6 倍；custom 策略直接使用该值
         'cache_ttl' => (int) env('ES_CACHE_TTL', 300),
         'cache_prefix' => env('ES_CACHE_PREFIX', 'es_query_'),
+        // 动态租户或角色应在创建每个 QueryBuilder 时传入对应的作用域。
+        'cache_scope' => env('ES_CACHE_SCOPE', ''),
         'cache_strategy' => env('ES_CACHE_STRATEGY', 'default'),
         'cache_full_result_threshold' => (int) env('ES_CACHE_FULL_RESULT_THRESHOLD', 1000),
         'cache_retry_max' => (int) env('ES_CACHE_RETRY_MAX', 3),
