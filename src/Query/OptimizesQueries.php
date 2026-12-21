@@ -11,9 +11,8 @@ use Lowell\EsQueryBuilder\Query\Optimization\QueryComplexityAnalyzer;
 /** @internal 保留 buildParams 扩展点，最后统一优化、校验及记录实际发送的查询。 */
 trait OptimizesQueries
 {
-    private function optimizationOptions(mixed $options): array
+    private function optimizationOptions(mixed $options, mixed $defaults): array
     {
-        $defaults = config('elasticsearch.query_builder.optimization', []);
         if (!is_array($defaults) || !is_array($options)) {
             throw new InvalidArgumentException('optimization must be an array.');
         }

@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Lowell\EsQueryBuilder\Pagination;
 
+use Illuminate\Support\Facades\Facade;
 use InvalidArgumentException;
 use Lowell\EsQueryBuilder\Advanced\ResponseGuard;
 use Lowell\EsQueryBuilder\Contracts\EsClientInterface;
@@ -28,12 +29,14 @@ final class ScrollPaginator
         array $aliases,
         ?callable $store,
         callable $processResults,
+        ?PaginationContext $pagination = null,
     ): ResultPaginator {
         $ttl = self::duration($params['scroll']);
         $id = null;
         $token = null;
         $context = [];
         if ($store === null) {
+            self::requireSession();
             $key = hash('sha256', json_encode([$params, $aliases], JSON_THROW_ON_ERROR | JSON_PRESERVE_ZERO_FRACTION));
             [$token, $context] = $this->resume($page, $key);
             $id = $context['id'] ?? null;
@@ -62,10 +65,8 @@ final class ScrollPaginator
                 throw new UnexpectedValueException('Elasticsearch scroll snapshot total changed.');
             }
 
-            $result = new ResultPaginator($processResults($response), $total, $size, $page, [
-                'path' => request()->url(),
-                'query' => request()->query(),
-            ]);
+            $pagination ??= PaginationContext::resolve(null);
+            $result = new ResultPaginator($processResults($response), $total, $size, $page, $pagination->options());
             if ($store !== null) {
                 $store($id);
             }
@@ -118,6 +119,14 @@ final class ScrollPaginator
             'd' => 86400000, 'h' => 3600000, 'm' => 60000, 's' => 1000,
             'ms' => 1, 'micros' => 0.001, 'nanos' => 0.000001,
         ][$parts[2]];
+    }
+
+    private static function requireSession(): void
+    {
+        $app = Facade::getFacadeApplication();
+        if (!$app?->bound('request') || !$app->bound('session') || !function_exists('request') || !function_exists('session')) {
+            throw new InvalidArgumentException('Scroll tokens require Laravel request and session services. Use custom Scroll ID storage or pitIterator().');
+        }
     }
 
     private function owner(): string
@@ -182,6 +191,7 @@ final class ScrollPaginator
 
     public function clearToken(string $token): bool
     {
+        self::requireSession();
         $context = self::active()[$token] ?? null;
         if (!$context || $context['owner'] !== $this->owner()) {
             return false;

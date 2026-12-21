@@ -45,7 +45,7 @@ trait ExecutesQueries
      */
     protected function processResults(array $response)
     {
-        return collect($response['hits']['hits'] ?? [])->map(function ($hit) {
+        return (new Collection($response['hits']['hits'] ?? []))->map(function ($hit) {
             $source = $this->documentSource($hit);
             $source['_sort'] = $hit['sort'] ?? null;
             if (!array_key_exists('sort', $source)) {
@@ -132,7 +132,7 @@ trait ExecutesQueries
         if ((string) ($hit['_id'] ?? '') !== $id) {
             throw new UnexpectedValueException('Elasticsearch returned a missing or unexpected document ID.');
         }
-        return collect($query->documentSource($hit));
+        return new Collection($query->documentSource($hit));
     }
 
     private function canGetById(array $params): bool

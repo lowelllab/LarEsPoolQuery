@@ -125,7 +125,7 @@ final class DocumentManager
     {
         $response = WriteCacheInvalidator::submit($this->client, $index, $write);
         if (is_string($response['_index'] ?? null) && $response['_index'] !== '') {
-            WriteCacheInvalidator::invalidate($index, $response['_index']);
+            WriteCacheInvalidator::invalidateFor($this->client, $index, $response['_index']);
         } else {
             WriteCacheInvalidator::invalidateResolved($this->client, $index);
         }

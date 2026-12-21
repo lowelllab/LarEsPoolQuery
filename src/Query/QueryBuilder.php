@@ -3,7 +3,9 @@
 namespace Lowell\EsQueryBuilder\Query;
 
 use Illuminate\Support\Arr;
+use Illuminate\Support\Facades\Facade;
 use Illuminate\Support\Facades\Log;
+use InvalidArgumentException;
 use Lowell\EsQueryBuilder\Advanced\Capabilities;
 use Lowell\EsQueryBuilder\Cache\CachesQueries;
 use Lowell\EsQueryBuilder\Client\EsClientFactory;
@@ -28,6 +30,25 @@ class QueryBuilder
     use FieldMapping;
     use OptimizesQueries;
     use PaginatesQueries;
+
+    private const QUERY_DEFAULTS = [
+        'log_queries' => false,
+        'throw_exceptions' => true,
+        'cache_enabled' => false,
+        'cache_ttl' => 300,
+        'cache_prefix' => 'es_query_',
+        'cache_scope' => '',
+        'cache_strategy' => 'default',
+        'cache_full_result_threshold' => 1000,
+        'cache_retry_max' => 3,
+        'cache_retry_delay' => 200000,
+        'lock_ttl_factor' => 1.5,
+        'max_result_window' => 10000,
+        'skip_bootstrap' => false,
+        'like_prefers_keyword_subfield' => true,
+        'force_minimum_should_match' => true,
+        'expected_version' => null,
+    ];
 
     /** @var EsClientInterface */
     protected $client;
@@ -57,25 +78,13 @@ class QueryBuilder
     {
         $this->client = $client;
         $this->index = $index;
-        $this->config = array_merge([
-            'log_queries' => config('elasticsearch.query_builder.log_queries', false),
-            'throw_exceptions' => config('elasticsearch.query_builder.throw_exceptions', true),
-            'cache_enabled' => config('elasticsearch.query_builder.cache_enabled', false),
-            'cache_ttl' => config('elasticsearch.query_builder.cache_ttl', 300),
-            'cache_prefix' => config('elasticsearch.query_builder.cache_prefix', 'es_query_'),
-            'cache_scope' => config('elasticsearch.query_builder.cache_scope', ''),
-            'cache_strategy' => config('elasticsearch.query_builder.cache_strategy', 'default'),
-            'cache_full_result_threshold' => config('elasticsearch.query_builder.cache_full_result_threshold', 1000), //当结果集预计小于此值时缓存完整结果
-            'cache_retry_max' => config('elasticsearch.query_builder.cache_retry_max', 3), //最大重试次数
-            'cache_retry_delay' => config('elasticsearch.query_builder.cache_retry_delay', 200000), //初始重试延迟（微秒）
-            'lock_ttl_factor' => config('elasticsearch.query_builder.lock_ttl_factor', 1.5), //锁TTL相对于缓存TTL的倍数
-            'max_result_window' => config('elasticsearch.query_builder.max_result_window', 10000), //Elasticsearch默认最大结果窗口大小
-            'skip_bootstrap' => config('elasticsearch.query_builder.skip_bootstrap', false), //测试/子查询时可跳过 info+mapping 往返
-            'like_prefers_keyword_subfield' => config('elasticsearch.query_builder.like_prefers_keyword_subfield', true),
-            'force_minimum_should_match' => config('elasticsearch.query_builder.force_minimum_should_match', true),
-            'expected_version' => config('elasticsearch.query_builder.expected_version', null),
-        ], $config);
-        $this->config['optimization'] = $this->optimizationOptions($config['optimization'] ?? []);
+        $host = self::hostConfig('elasticsearch.query_builder', []);
+        $host = is_array($host) ? $host : [];
+        $this->config = array_replace(self::QUERY_DEFAULTS, array_intersect_key($host, self::QUERY_DEFAULTS), $config);
+        $this->config['optimization'] = $this->optimizationOptions(
+            $config['optimization'] ?? [],
+            $host['optimization'] ?? [],
+        );
 
         // 宿主可能直接传入 .env 字符串（"false" 是 truthy），统一归一为布尔
         $boolKeys = [
@@ -101,9 +110,14 @@ class QueryBuilder
         }
     }
 
-    /**
-     * 检查ES版本兼容性
-     */
+    /** 仅使用已启动的宿主配置，避免仅安装 Illuminate 组件时依赖 Laravel 全局函数。 */
+    private static function hostConfig(string $key, mixed $default = null): mixed
+    {
+        $app = Facade::getFacadeApplication();
+        return $app?->bound('config') ? $app['config']->get($key, $default) : $default;
+    }
+
+    /** 检查 ES 版本兼容性 */
     protected function checkESVersion()
     {
         try {
@@ -143,9 +157,19 @@ class QueryBuilder
     {
         return $this->capabilities ??= $this->config['capabilities'] ?? new Capabilities(
             $this->client,
-            config('elasticsearch.features', []),
+            $this->featureSettings(),
             $this->serverInfo,
         );
+    }
+
+    private function featureSettings(): array
+    {
+        $host = self::hostConfig('elasticsearch.features', []);
+        $features = $this->config['features'] ?? [];
+        if (!is_array($host) || !is_array($features)) {
+            throw new InvalidArgumentException('features must be an array.');
+        }
+        return array_replace($host, $features);
     }
 
     public function checkESHealth()
@@ -358,10 +382,13 @@ class QueryBuilder
     protected function dslLogger(): LoggerInterface
     {
         try {
-            if (config('logging.channels.esdsl')) {
+            if (!Log::getFacadeApplication()?->bound('log')) {
+                return new NullLogger();
+            }
+            if (self::hostConfig('logging.channels.esdsl')) {
                 return Log::channel('esdsl');
             }
-            return Log::getFacadeRoot();
+            return Log::getFacadeRoot() ?? new NullLogger();
         } catch (Throwable $e) {
             return new NullLogger();
         }

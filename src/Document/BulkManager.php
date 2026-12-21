@@ -14,7 +14,9 @@ use UnexpectedValueException;
 /** 将同一索引或别名的文档操作按条数分批提交。 */
 final class BulkManager
 {
-    private const OPTIONS = ['refresh', 'routing', 'timeout', 'wait_for_active_shards', 'pipeline', 'require_alias'];
+    private const OPTIONS = [
+        'refresh', 'routing', 'timeout', 'wait_for_active_shards', 'pipeline', 'require_alias', 'require_physical_index',
+    ];
     private const ACTIONS = ['index', 'create', 'update', 'upsert', 'delete'];
 
     public function __construct(
@@ -49,6 +51,7 @@ final class BulkManager
     /**
      * 大批量导入按需消费。开始迭代时才校验并写入，停止迭代不会提交下一批。
      * 每次产出的 items、took 和成功失败数仅针对当前批次。
+     * require_physical_index=true 时每批发送前检查物理索引名与 UUID，检查和写入之间仍需避免并发重建。
      *
      * @param iterable<array{action:string,id?:int|string,document?:array,routing?:string|int}> $operations
      * @return Generator<int,array{errors:bool,items:list<array>,took:int,succeeded:int,failed:int}>
@@ -60,29 +63,38 @@ final class BulkManager
             throw new InvalidArgumentException('Bulk chunkSize must be positive.');
         }
         $options = WriteGuard::options($options, self::OPTIONS, $this->defaultRefresh);
+        $target = PhysicalBulkTarget::fromOptions($this->client, $index, $options);
+        unset($options['require_physical_index']);
         $body = $actions = [];
 
         foreach ($operations as $operation) {
             $actions[] = $this->append($body, $operation);
             // delete 只占一行，其余操作占两行。按操作数切分，保证元数据与文档同批。
             if (count($actions) === $chunkSize) {
-                yield $this->submit($index, $options, $body, $actions);
+                yield $this->submit($index, $options, $body, $actions, $target);
                 $body = $actions = [];
             }
         }
         if ($actions !== []) {
-            yield $this->submit($index, $options, $body, $actions);
+            yield $this->submit($index, $options, $body, $actions, $target);
         }
     }
 
-    private function submit(string $index, array $options, array $body, array $actions): array
-    {
+    private function submit(
+        string $index,
+        array $options,
+        array $body,
+        array $actions,
+        ?PhysicalBulkTarget $target,
+    ): array {
+        $aliases = $target?->verify();
         $response = WriteCacheInvalidator::submit(
             $this->client,
             $index,
             fn () => $this->client->bulk(['index' => $index, 'body' => $body] + $options),
+            ...($aliases ?? []),
         );
-        $failed = $this->checkBatch($index, $actions, $response);
+        $failed = $this->checkBatch($index, $actions, $response, $aliases);
         return self::summary($response['items'], $response['took'], $failed);
     }
 
@@ -188,8 +200,11 @@ final class BulkManager
         return $verb;
     }
 
-    /** 每批立即失效缓存，即使后续批次中断也不会遗漏已写入的数据。 */
-    private function checkBatch(string $index, array $actions, array $response): int
+    /**
+     * 每批立即失效缓存，即使后续批次中断也不会遗漏已写入的数据。
+     * @param list<string>|null $aliases 已核验物理索引的别名。null 表示允许通过别名写入。
+     */
+    private function checkBatch(string $index, array $actions, array $response, ?array $aliases): int
     {
         $written = [];
         $failed = 0;
@@ -218,13 +233,17 @@ final class BulkManager
             if ($response['errors'] && !$failed) {
                 throw new UnexpectedValueException('Elasticsearch reported bulk errors without a failed item.');
             }
+            // 处理完整批次后再报错，保证所有成功项实际写入的索引都能失效。
+            if ($aliases !== null && array_diff($written, [$index])) {
+                throw new UnexpectedValueException('Bulk wrote to a different physical index. Check the results before retrying.');
+            }
         } catch (UnexpectedValueException $e) {
             // 不完整的响应可能缺少已写入的物理索引，尽量通过别名补全。
-            WriteCacheInvalidator::invalidateResolved($this->client, $index, ...$written);
+            WriteCacheInvalidator::invalidateResolved($this->client, $index, ...$written, ...($aliases ?? []));
             throw $e;
         }
         if ($written !== []) {
-            WriteCacheInvalidator::invalidate(...array_unique([$index, ...$written]));
+            WriteCacheInvalidator::invalidateFor($this->client, $index, ...$written, ...($aliases ?? []));
         }
         return $failed;
     }

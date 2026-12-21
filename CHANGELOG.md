@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased（批量写入安全与独立运行）
+
+### Added
+- Bulk 新增可选的 `require_physical_index`。每批发出前确认物理索引名和 UUID，批次间目标被替换时停止继续写入。严格模式增加元数据读取，已提交的批次不会回滚。
+- 两个查询入口都支持未启动 Laravel 的 PHP 程序。新增 `PaginationContext`，可显式传入路径、链接参数和分页输入。默认 Scroll 令牌仍依赖 Laravel 请求和会话。
+- 可通过工厂的 `cache_repository` 或 `ClientCache::register()` 按客户端注入 Illuminate 缓存。缓存失效使用同一个仓库，无缓存服务时从 ES 读取。
+- 在 CI 增加 Composer 严格校验，以及不安装完整 Laravel 和 Testbench 的最低依赖真实读写检查。`scripts/check-runtime.php` 默认离线，`--live` 在独立测试集群执行。
+
+### Changed
+- 排除 `ezimuel/ringphp` 低于 1.2.2 的版本，避免 PHP 8.2 弃用提示。使用 ES 7.17 且锁定旧版 RingPHP 的应用更新本包时需要一并更新该依赖。
+
 ## Unreleased（可观测性、超时控制与故障处理）
 
 ### Added

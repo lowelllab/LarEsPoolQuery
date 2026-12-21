@@ -4,7 +4,6 @@ declare(strict_types=1);
 
 namespace Lowell\EsQueryBuilder\Cache;
 
-use Illuminate\Support\Facades\Cache;
 use Lowell\EsQueryBuilder\Contracts\DocumentClientInterface;
 use Lowell\EsQueryBuilder\Contracts\IndexClientInterface;
 use Lowell\EsQueryBuilder\Query\QueryBuilder;
@@ -20,7 +19,7 @@ final class WriteCacheInvalidator
         string ...$knownTargets,
     ): void {
         $targets = [$target, ...$knownTargets];
-        if ($client instanceof IndexClientInterface && Cache::getFacadeApplication()?->bound('cache')) {
+        if ($client instanceof IndexClientInterface && ClientCache::resolve($client) !== null) {
             try {
                 $metadata = $client->getAlias(['index' => $target]);
                 foreach ($metadata as $index => $info) {
@@ -34,19 +33,30 @@ final class WriteCacheInvalidator
                 // 仅有写入权限时仍要清理请求名，元数据读取失败不能掩盖原始写入结果。
             }
         }
-        self::invalidate(...$targets);
+        self::invalidateFor($client, ...$targets);
     }
 
     /** 响应丢失时服务端可能已经写入。明确的版本冲突未写入，不增加额外请求。 */
-    public static function submit(DocumentClientInterface $client, string $index, callable $write): array
+    public static function submit(DocumentClientInterface $client, string $index, callable $write, string ...$knownTargets): array
     {
         try {
             return $write();
         } catch (Throwable $e) {
             if ($e->getCode() !== 409) {
-                self::invalidateResolved($client, $index);
+                self::invalidateResolved($client, $index, ...$knownTargets);
             }
             throw $e;
+        }
+    }
+
+    public static function invalidateFor(DocumentClientInterface|IndexClientInterface $client, string ...$targets): void
+    {
+        $cache = ClientCache::resolve($client);
+        foreach (array_unique($targets) as $target) {
+            QueryBuilder::clearMappingCache($target);
+            if ($cache !== null) {
+                QueryBuilder::clearIndexCacheIn($target, $cache);
+            }
         }
     }
 
@@ -54,10 +64,7 @@ final class WriteCacheInvalidator
     {
         foreach (array_unique($targets) as $target) {
             QueryBuilder::clearMappingCache($target);
-            // 独立使用官方客户端时可能没有启动 Laravel。
-            if (Cache::getFacadeApplication()?->bound('cache')) {
-                QueryBuilder::clearIndexCache($target);
-            }
+            QueryBuilder::clearIndexCache($target);
         }
     }
 }

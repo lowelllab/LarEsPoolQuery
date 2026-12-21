@@ -26,6 +26,27 @@ $qb->useAlias('products');
 
 使用 `app(\Lowell\EsQueryBuilder\Index\AliasManager::class)->switchTo('products', $newIndex)` 时，管理器会更新查询缓存版本并清理当前进程的 mapping。使用下文原生客户端骨架时，宿主需要调用 `EsQueryBuilderIntegrated::clearIndexCache('products')` 和 `EsQueryBuilderIntegrated::clearMappingCache('products')`。其他常驻进程也需要重新加载 mapping。
 
+### 分批写入当天的新索引
+
+由协调进程创建新索引，并将带有本次任务唯一标识的物理名传给每个工作进程。整个任务期间保持这个名称和索引不变。应用日常访问仍使用 `products` 别名。
+
+```php
+// $operations 逐条产生 ['action' => 'index', 'id' => $id, 'document' => $document]。
+$bulk = app(\Lowell\EsQueryBuilder\Document\BulkManager::class);
+foreach ($bulk->executeBatches($newIndex, $operations, [
+    'require_physical_index' => true,
+    'refresh' => false,
+], 500) as $offset => $result) {
+    if ($result['errors']) {
+        throw new RuntimeException("第 {$offset} 批存在失败项，暂停切换并核对失败记录。");
+    }
+}
+```
+
+每批发送前都要读取索引元数据。`require_alias=true` 允许别名在两次请求之间指向新的写索引，不能和上面的物理目标校验一起开启。每次 `executeBatches()` 调用独立记录第一次看见的 UUID。跨任务或进程间需要由宿主保存目标身份，控制并发重建。元数据预检和写入存在时间间隔，期间禁止删除、重建或将写入重定向到其他索引。
+
+汇总所有工作进程的结果后统一刷新，校验总量、关键字段和抽样查询。如果重建期间仍有在线写入，需在切换前追平增量并协调切换窗口。若超时、部分失败或目标异常，保留当前别名并核对已落库的业务 ID。
+
 ## 2. 架构总览
 
 ```text

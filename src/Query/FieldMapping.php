@@ -92,7 +92,7 @@ trait FieldMapping
      */
     protected function loadFieldsConfig()
     {
-        $this->fieldsConfig = config('es-fields.products', []);
+        $this->fieldsConfig = self::hostConfig('es-fields.products', []);
     }
 
     /**

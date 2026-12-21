@@ -45,6 +45,9 @@ jobs:
           extensions: curl, json, mbstring
           coverage: none
 
+      - name: Validate the package manifest
+        run: composer validate --strict --no-check-lock
+
       - name: Install production dependencies without Testbench
         run: |
           # --no-dev alone still resolves Testbench and can pull in the full framework via replace.
@@ -65,18 +68,28 @@ jobs:
           - php: '8.2'
             es: '7.17.29'
             es-client: '7.17.*'
+            lowest-sdk: '7.17.*'
+            illuminate: '11'
           - php: '8.2'
             es: '8.15.3'
             es-client: '8.15.*'
+            lowest-sdk: '8.15.*'
+            illuminate: '12'
           - php: '8.2'
             es: '8.19.0'
             es-client: '8.19.*'
+            lowest-sdk: '8.0.*'
+            illuminate: '11'
           - php: '8.2'
             es: '9.0.0'
             es-client: '9.0.*'
+            lowest-sdk: '9.0.*'
+            illuminate: '11'
           - php: '8.2'
             es: '9.6.0'
             es-client: '9.6.*'
+            lowest-sdk: '9.0.*'
+            illuminate: '12'
 
     services:
       redis:
@@ -175,3 +188,18 @@ jobs:
           composer test:e2e 2>&1 | tee "$RUNNER_TEMP/es-e2e.log"
           # 本地环境缺失时示例脚本会成功跳过。CI 必须实际完成校验。
           grep -Eq '^[1-9][0-9]* checks, 0 failed$' "$RUNNER_TEMP/es-e2e.log"
+
+      # 主套件始终使用匹配的 SDK。另建目录测试每代最低 SDK 和 Illuminate 生产依赖。
+      - name: Live standalone smoke / lowest SDK and Illuminate
+        env:
+          LOWEST_SDK: ${{ matrix.lowest-sdk }}
+          ILLUMINATE: ${{ matrix.illuminate }}
+        run: |
+          runtime="$(mktemp -d)"
+          cp -R composer.json src config scripts "$runtime/"
+          cd "$runtime"
+          composer remove --dev --no-update --no-interaction mockery/mockery orchestra/testbench phpunit/phpunit
+          composer require --no-update --no-interaction "elasticsearch/elasticsearch:$LOWEST_SDK" \
+            "illuminate/cache:^$ILLUMINATE.0" "illuminate/pagination:^$ILLUMINATE.0" "illuminate/support:^$ILLUMINATE.0"
+          composer update --no-dev --prefer-lowest --prefer-stable --prefer-dist --no-interaction --no-progress
+          php scripts/check-runtime.php --live

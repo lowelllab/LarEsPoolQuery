@@ -121,11 +121,10 @@ final class SearchAfterPaginator
         int $page,
         ?array $lastSort,
         ?bool $canAdvance = null,
+        ?PaginationContext $context = null,
     ): LengthAwarePaginator {
-        $paginator = new ResultPaginator($items, $total, $perPage, $page, [
-            'path' => request()->url(),
-            'query' => request()->query(),
-        ]);
+        $context ??= PaginationContext::resolve(null);
+        $paginator = new ResultPaginator($items, $total, $perPage, $page, $context->options());
         $paginator->last_sort = $lastSort;
         if ($canAdvance !== null) {
             $paginator->forwardOnly($canAdvance ? [

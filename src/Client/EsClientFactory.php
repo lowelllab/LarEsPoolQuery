@@ -5,6 +5,8 @@ namespace Lowell\EsQueryBuilder\Client;
 use Elastic\Elasticsearch\Client as ModernClient;
 use Elasticsearch\Client as LegacyClient;
 use InvalidArgumentException;
+use Illuminate\Contracts\Cache\Repository;
+use Lowell\EsQueryBuilder\Cache\ClientCache;
 use Lowell\EsQueryBuilder\Cache\ClientCacheScope;
 use Lowell\EsQueryBuilder\Contracts\DocumentClientInterface;
 use Lowell\EsQueryBuilder\Contracts\EsClientInterface;
@@ -44,6 +46,7 @@ class EsClientFactory
      *     total_timeout?: int|float|string,
      *     probe_timeout?: int|float|string,
      *     observability?: array,
+     *     cache_repository?: Repository,
      *     node_pool?: array{
      *         resurrect?: bool|string,
      *         sniff_on_start?: bool|string,
@@ -54,6 +57,10 @@ class EsClientFactory
      */
     public static function fromConfig(array $config): EsClientInterface
     {
+        $cache = $config['cache_repository'] ?? null;
+        if ($cache !== null && !$cache instanceof Repository) {
+            throw new InvalidArgumentException('cache_repository must implement Illuminate\Contracts\Cache\Repository.');
+        }
         $hosts = array_values(array_filter($config['hosts'] ?? ['http://127.0.0.1:9200']));
         if ($hosts === []) {
             $hosts = ['http://127.0.0.1:9200'];
@@ -93,6 +100,9 @@ class EsClientFactory
 
         $wrapped = new $adapter($client, $monitor);
         ClientCacheScope::register($wrapped, $hosts, $username, $password);
+        if ($cache !== null) {
+            ClientCache::register($wrapped, $cache);
+        }
         return $wrapped;
     }
 

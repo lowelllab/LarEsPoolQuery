@@ -40,6 +40,30 @@ echo $qb->toSql(); // 调试 DSL
 
 ---
 
+### 无 Laravel 请求时使用游标分页
+
+```php
+use Lowell\EsQueryBuilder\Pagination\PaginationContext;
+use Lowell\EsQueryBuilder\Query\QueryBuilder;
+
+// 两次调用使用相同的筛选和唯一排序键。按业务需要只保留可公开的链接参数。
+$readPage = static function (array $params) use ($client) {
+    $context = new PaginationContext('/products', array_intersect_key($params, [
+        'page' => true, 'last_sort' => true,
+    ]));
+    return (new QueryBuilder($client, 'products', ['pagination_context' => $context]))
+        ->where('status', 1)->orderBy('id', 'asc')->cursorPaginate(20);
+};
+
+$first = $readPage([]);
+if (($url = $first->nextPageUrl()) !== null) {
+    parse_str(parse_url($url, PHP_URL_QUERY), $next);
+    $second = $readPage($next);
+}
+```
+
+`$client` 的独立创建方式和缓存注入见[仅安装 Illuminate 组件](../README.md#仅安装-illuminate-组件)。
+
 ## 2. Bool 语义
 
 | 子句 | 含义 |

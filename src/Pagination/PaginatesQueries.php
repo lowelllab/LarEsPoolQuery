@@ -128,9 +128,10 @@ trait PaginatesQueries
     /** @return LengthAwarePaginator */
     public function autoPaginate(int $perPage = 15)
     {
-        $size = SearchAfterPaginator::positiveInt(request()->input('pageSize', $perPage), 'pageSize');
-        if (request()->has('scroll_token')) {
-            if ($this->searchAfter !== null || request()->has('last_sort')) {
+        $context = PaginationContext::resolve($this->config['pagination_context'] ?? null);
+        $size = SearchAfterPaginator::positiveInt($context->input('pageSize', $perPage), 'pageSize');
+        if ($context->has('scroll_token')) {
+            if ($this->searchAfter !== null || $context->has('last_sort')) {
                 throw new InvalidArgumentException('scroll_token and search_after cannot be combined.');
             }
             return $this->scrollPaginate($size);
@@ -156,7 +157,8 @@ trait PaginatesQueries
         bool $automatic,
         bool $cursor = false,
     ): LengthAwarePaginator {
-        $page = SearchAfterPaginator::positiveInt($page ?? request()->input('page', 1), 'page');
+        $context = PaginationContext::resolve($this->config['pagination_context'] ?? null);
+        $page = SearchAfterPaginator::positiveInt($page ?? $context->input('page', 1), 'page');
         SearchAfterPaginator::positiveInt($perPage, 'perPage');
         $previous = [$this->select, $this->fieldAliases, $this->searchAfter, $this->limit, $this->cursorPage];
         $scroll = false;
@@ -164,8 +166,8 @@ trait PaginatesQueries
             if ($columns !== ['*']) {
                 $this->select($columns);
             }
-            if (request()->has('last_sort')) {
-                $requested = SearchAfterPaginator::cursor(request()->input('last_sort'));
+            if ($context->has('last_sort')) {
+                $requested = SearchAfterPaginator::cursor($context->input('last_sort'));
                 if ($this->searchAfter !== null && $this->searchAfter !== $requested) {
                     throw new InvalidArgumentException('Conflicting last_sort and search_after values.');
                 }
@@ -221,7 +223,9 @@ trait PaginatesQueries
             if ($canAdvance) {
                 $items = $items->take($perPage);
             }
-            return SearchAfterPaginator::make($items, $total, $perPage, $page, $this->getLastSortValue($items), $canAdvance);
+            return SearchAfterPaginator::make(
+                $items, $total, $perPage, $page, $this->getLastSortValue($items), $canAdvance, $context,
+            );
         } catch (InvalidArgumentException $e) {
             // 调用方写错了查询，不属于「ES 不可达」的降级范围；吞掉等于又回到静默出错
             throw $e;
@@ -230,7 +234,7 @@ trait PaginatesQueries
                 throw new RuntimeException("ES Paginate failed: {$e->getMessage()}", 500, $e);
             }
             $this->queryFailure('query.paginate', $e);
-            return new LengthAwarePaginator([], 0, $perPage, $page);
+            return new LengthAwarePaginator([], 0, $perPage, $page, $context->options());
         } finally {
             [$this->select, $this->fieldAliases, $this->searchAfter, $this->limit, $this->cursorPage] = $previous;
         }
@@ -278,12 +282,16 @@ trait PaginatesQueries
     /** 默认使用 session 中独立的滚动快照，后续请求请沿用 nextPageUrl()。 */
     public function scrollPaginate(int $perPage = 15, string $scroll = '1m', $storeScrollIdCallback = null)
     {
-        $page = SearchAfterPaginator::positiveInt(request()->input('page', 1), 'page');
+        $context = PaginationContext::resolve($this->config['pagination_context'] ?? null);
+        $page = SearchAfterPaginator::positiveInt($context->input('page', 1), 'page');
         if ($perPage < 1 || $perPage > $this->maxResultWindow()) {
             throw new InvalidArgumentException('Scroll requires a positive perPage within max_result_window.');
         }
         if ($storeScrollIdCallback !== null && !is_callable($storeScrollIdCallback)) {
             throw new InvalidArgumentException('Scroll ID storage must be callable.');
+        }
+        if ($storeScrollIdCallback === null && isset($this->config['pagination_context'])) {
+            throw new InvalidArgumentException('An explicit pagination_context requires custom Scroll ID storage or pitIterator().');
         }
 
         try {
@@ -301,7 +309,7 @@ trait PaginatesQueries
                 $this->logQuery($params);
             }
             return (new ScrollPaginator($this->client, $this->cacheScopeKey()))->fetch(
-                $page, $params, $this->fieldAliases, $storeScrollIdCallback, $this->processResults(...),
+                $page, $params, $this->fieldAliases, $storeScrollIdCallback, $this->processResults(...), $context,
             );
         } catch (InvalidArgumentException $e) {
             throw $e;
@@ -311,7 +319,7 @@ trait PaginatesQueries
                 throw new RuntimeException('ES Scroll Paginate failed: ' . $e->getMessage(), 500, $e);
             }
             $this->queryFailure('query.scroll', $e);
-            return new LengthAwarePaginator([], 0, $perPage);
+            return new LengthAwarePaginator([], 0, $perPage, $page, $context->options());
         }
     }
 

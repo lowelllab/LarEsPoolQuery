@@ -46,6 +46,36 @@ $products = (new QueryBuilder($client, 'products'))
 需要 OR 语义时不要写成 `->where(...)->orWhere(...)`——那样 `orWhere` 不参与过滤，
 构建期会直接抛异常。正确写法见[下方章节](#or-查询的正确写法)。
 
+## 仅安装 Illuminate 组件
+
+在 CLI、队列进程或其他 PHP 应用中，安装本包的生产依赖即可使用 `QueryBuilder` 和 `EsQueryBuilderIntegrated`。无需安装完整的 Laravel Framework、Testbench 或定义全局辅助函数。下面的示例从环境变量读取连接配置，用进程内缓存查询第一页。
+
+```php
+use Illuminate\Cache\ArrayStore;
+use Illuminate\Cache\Repository;
+use Lowell\EsQueryBuilder\Client\EsClientFactory;
+use Lowell\EsQueryBuilder\Pagination\PaginationContext;
+use Lowell\EsQueryBuilder\Query\QueryBuilder;
+
+$client = EsClientFactory::fromConfig([
+    'hosts' => array_map('trim', explode(',', getenv('ES_HOSTS') ?: 'http://127.0.0.1:9200')),
+    'username' => getenv('ES_USERNAME') ?: null,
+    'password' => getenv('ES_PASSWORD') ?: null,
+    'cache_repository' => new Repository(new ArrayStore()),
+]);
+$query = new QueryBuilder($client, 'products', [
+    'cache_enabled' => true,
+    'pagination_context' => new PaginationContext('/products', ['page' => 1]),
+]);
+$page = $query->where('status', 1)->orderBy('id', 'asc')->paginate(20);
+$rows = $page->items();
+```
+
+- 构造器第三个参数优先于 Laravel 的 `elasticsearch.query_builder` 配置，未提供的选项使用包默认值。可通过 `features` 设置高级能力开关。默认仍会请求集群信息和映射，仅预览 DSL 时可设置 `skip_bootstrap=true`。
+- `PaginationContext` 的前两个参数为可信路径和允许出现在链接中的查询参数。第三个可选参数独立提供分页输入，例如 `['page' => 2, 'last_sort' => '[101]']`。未提供上下文时使用当前 Laravel 请求，没有请求则默认为 `/` 和第 1 页。显式页码优先。普通分页和游标分页可读取数据并生成链接，渲染 Laravel 模板仍需宿主视图服务。
+- 默认 Scroll 令牌依赖 Laravel 请求和会话。独立环境或显式提供分页上下文时，`scrollPaginate()` 需要自定义存储回调，宿主负责按用户和查询隔离 ID 并顺序翻页。独立环境遍历大量数据可直接使用 `pitIterator()`。`autoPaginate()` 达到自动切换 Scroll 的阈值时也需要会话。
+- 缓存默认关闭。`cache_repository` 接受 `Illuminate\Contracts\Cache\Repository`，也可对已有客户端调用 `Lowell\EsQueryBuilder\Cache\ClientCache::register($client, $repository)`。读写应使用同一个客户端或连接同一缓存仓库，应用外写入后可调用 `QueryBuilder::clearIndexCache($index)` 使已注册仓库和 Laravel 默认仓库中的该索引失效。没有缓存服务或无法加锁时回源 ES。`ArrayStore` 仅适用于单进程，跨进程应配置共享缓存和锁。
+
 ## 条件、按 ID 查找和缓存隔离
 
 ```php
@@ -396,6 +426,23 @@ if ($result['errors']) {
 - 单一操作可用 `indexMany/createMany/updateMany/upsertMany`，每行省略 `action`。`deleteMany` 直接接收 ID 列表。
 - 默认每 500 条提交一次。大批量导入可将生成器传给 `executeBatches`，用 `foreach` 逐批消费结果，开始迭代才会发送请求。逐项失败会继续下一批，参数或传输异常中断执行，已成功的写入不会回滚。
 
+**分批导入时固定物理索引。** `require_alias=true` 要求每个请求都写入别名。若两个请求之间切换别名，它们仍可能写入不同索引。全量重建时建议先创建唯一命名的物理索引，将同一个物理名传给所有工作进程。
+
+```php
+// $operations 可以是生成器，每项含 action、id 和相应的 document。
+foreach ($bulk->executeBatches($newIndex, $operations, ['require_physical_index' => true], 500) as $batch) {
+    if ($batch['errors']) {
+        throw new RuntimeException('导入中断，请核对失败项，保留当前线上别名。');
+    }
+}
+$indices->refresh($newIndex);
+// 核对总量和关键数据，追平导入期间的增量写入，再由协调进程执行 switchTo()。
+```
+
+`require_physical_index` 默认为 `false`，适用于 `execute`、`executeBatches` 和所有 `*Many` 方法，与 `require_alias=true` 互斥。启用后，每个非空分块发出前增加一次索引元数据读取，需要读取索引元数据的权限，自定义写入客户端还需实现 `IndexClientInterface`。别名、缺失目标、无法确认 UUID 或同一次批量调用中 UUID 变化都会阻止发出该批。成功项的 `_index` 也会被核对，发现重定向会清理相关缓存并抛错。
+
+预检与写入是两个请求，无法锁住期间的索引变更，也无法回滚已执行的写入。不要在导入期间复用物理索引名或允许处理管道重定向目标。不同进程或独立的 `execute()` 调用各自记录首次 UUID。详见[重建与别名切换示例](examples/daily-reindex-alias-switch.md)。
+
 按条件操作接受单个 ES 查询子句。请先核对命中范围，必要时用 `max_docs` 限制数量。
 
 ```php
@@ -535,7 +582,9 @@ k8s 或 NAT 之后时，该地址（如 `172.20.0.2:9200`）对应用侧通常�
 
 ## 测试
 
-CI 对 7.17.29、8.15.3、8.19.0、9.0.0、9.6.0 分别安装相同主次版本的 PHP 客户端，运行单测、真实集群集成测试、Redis 多进程竞争及 MySQL 端到端测试。另有最小生产依赖检查，验证 SDK 9 在没有完整 Laravel 框架和 Testbench 的环境下能创建客户端及探活组件。
+CI 对 7.17.29、8.15.3、8.19.0、9.0.0、9.6.0 分别安装相同主次版本的 PHP 客户端，运行单测、真实集群集成测试、Redis 多进程竞争及 MySQL 端到端测试。每个集群还会在单独目录使用 Composer `--prefer-lowest --prefer-stable` 安装生产组件，覆盖 SDK 7.17、8.0、8.15、9.0 和 Illuminate 11、12。SDK 7.17 所用的 `ezimuel/ringphp` 最低为 1.2.2，以避免在 PHP 8.2 上触发旧版动态属性等弃用提示。
+
+在无 `laravel/framework` 和 `orchestra/testbench` 的独立安装中，`php scripts/check-runtime.php` 默认离线检查客户端创建、闭包和 DSL。`php scripts/check-runtime.php --live` 还会创建临时索引，验证分批写入、过滤读取、分页、缓存命中和写后失效，并在结束时删除索引。此脚本使用进程环境变量，需要显式设置 `ES_INTEGRATION=1`、`ES_HOSTS`、`ES_PASSWORD`，可选 `ES_USERNAME`、`ES_SSL_VERIFICATION` 和 `ES_TEST_SERVER_VERSION`。
 
 **请使用独立的测试数据库和集群。** 集成测试会重建测试表及索引，包括 `ES_DEFAULT_INDEX` 指定的索引。开启联调需设置 `ES_INTEGRATION=1`、`ES_PASSWORD` 和 `DB_*`，并安装 `pdo_mysql`。可设置 `ES_TEST_SERVER_VERSION`（如 `9.6.0`）校验实际服务端版本及 SDK 主次版本。
 

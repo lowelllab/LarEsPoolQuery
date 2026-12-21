@@ -133,7 +133,7 @@ final class IndexManager
             $response = $request();
         } finally {
             // 集群状态更新超时仍可能已生效，不能继续复用旧缓存。
-            WriteCacheInvalidator::invalidate(...$targets);
+            WriteCacheInvalidator::invalidateFor($this->client, ...$targets);
         }
         if (($response['acknowledged'] ?? null) !== true) {
             throw new RuntimeException("Index change not acknowledged for {$targets[0]}. Check the cluster before retrying.");

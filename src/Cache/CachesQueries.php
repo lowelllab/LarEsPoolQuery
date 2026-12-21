@@ -2,6 +2,7 @@
 
 namespace Lowell\EsQueryBuilder\Cache;
 
+use Illuminate\Contracts\Cache\Repository;
 use Illuminate\Support\Collection;
 use Lowell\EsQueryBuilder\Observability\Telemetry;
 
@@ -19,6 +20,7 @@ trait CachesQueries
 
     /** 本次调用的请求和版本快照，供原有受保护的缓存键、重试钩子使用。 */
     private ?array $cacheSnapshot = null;
+    private ?Repository $activeCache = null;
 
     /**
      * 设置是否使用缓存
@@ -75,7 +77,9 @@ trait CachesQueries
         }
 
         return $this->withCacheSnapshot($requests, function () use ($page, $perPage, $load) {
-            $cache = new QueryCacheManager($this->getPaginateCacheKey($page, $perPage), signal: $this->cacheSignal(...));
+            $cache = new QueryCacheManager(
+                $this->getPaginateCacheKey($page, $perPage), signal: $this->cacheSignal(...), cache: $this->activeCache,
+            );
             return $cache->remember(
                 $this->cacheTTL,
                 $this->determineLockTTL(),
@@ -99,7 +103,9 @@ trait CachesQueries
     private function withCacheSnapshot(array $requests, callable $callback, callable $fallback): mixed
     {
         $previous = $this->cacheSnapshot;
+        $previousCache = $this->activeCache;
         try {
+            $this->activeCache = ClientCache::resolve($this->client) ?? throw new CacheUnavailable('No cache repository.');
             $this->cacheSnapshot = $this->cacheKeyData($requests);
             return $callback();
         } catch (CacheUnavailable) {
@@ -108,6 +114,7 @@ trait CachesQueries
             return $fallback();
         } finally {
             $this->cacheSnapshot = $previous;
+            $this->activeCache = $previousCache;
         }
     }
 
@@ -127,7 +134,7 @@ trait CachesQueries
         $cacheKey = $this->generateCacheKey();
         // 游标或子类改写的分页窗口无法用构建器的 offset / limit 在本地切片。
         $fullKey = $this->canSliceFullResult($params) ? $this->generateFullResultCacheKey() : null;
-        $cache = new QueryCacheManager($cacheKey, $fullKey, $this->cacheSignal(...));
+        $cache = new QueryCacheManager($cacheKey, $fullKey, $this->cacheSignal(...), $this->activeCache);
         return $cache->remember(
             $this->determineCacheTTL(),
             $this->determineLockTTL(),
@@ -143,7 +150,7 @@ trait CachesQueries
 
     protected function retryGetCache(string $cacheKey, ?string $fullKey = null)
     {
-        $hit = (new QueryCacheManager($cacheKey, $fullKey, $this->cacheSignal(...)))->retry(
+        $hit = (new QueryCacheManager($cacheKey, $fullKey, $this->cacheSignal(...), $this->activeCache))->retry(
             $this->applyPaginationToCachedResult(...),
             $this->config['cache_retry_max'],
             $this->config['cache_retry_delay'],
@@ -224,7 +231,7 @@ trait CachesQueries
             }
         }
         foreach (array_unique($sources) as $index) {
-            $data['source_versions'][$index] = QueryCacheManager::version(self::indexCacheVersionKey($index));
+            $data['source_versions'][$index] = $this->versionForIndex($index);
         }
         return $data;
     }
@@ -255,7 +262,14 @@ trait CachesQueries
 
     protected function indexCacheVersion(): int
     {
-        return $this->indexCacheVersion ?? QueryCacheManager::version(self::indexCacheVersionKey($this->index));
+        return $this->indexCacheVersion ?? $this->versionForIndex($this->index);
+    }
+
+    private function versionForIndex(string $index): int
+    {
+        return QueryCacheManager::version(
+            self::indexCacheVersionKey($index), $this->activeCache ?? ClientCache::resolve($this->client),
+        );
     }
 
     protected static function indexCacheVersionKey(string $index): string
@@ -265,7 +279,15 @@ trait CachesQueries
 
     public static function clearIndexCache(string $index)
     {
-        QueryCacheManager::invalidate($index, self::indexCacheVersionKey($index));
+        foreach (ClientCache::all() as $cache) {
+            self::clearIndexCacheIn($index, $cache);
+        }
+    }
+
+    /** @internal 管理器写入只失效对应客户端使用的缓存。 */
+    public static function clearIndexCacheIn(string $index, Repository $cache): void
+    {
+        QueryCacheManager::invalidate($index, self::indexCacheVersionKey($index), $cache);
     }
 
     /**
