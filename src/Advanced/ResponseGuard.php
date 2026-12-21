@@ -11,13 +11,18 @@ final class ResponseGuard
 {
     public static function assertComplete(array $response): void
     {
+        if (self::isIncomplete($response)) {
+            throw new UnexpectedValueException('Elasticsearch returned incomplete query results.');
+        }
+    }
+
+    public static function isIncomplete(array $response): bool
+    {
         $clusters = $response['_clusters'] ?? [];
-        if (isset($response['error']) || !empty($response['is_partial']) || !empty($response['is_running'])
+        return isset($response['error']) || !empty($response['is_partial']) || !empty($response['is_running'])
             || !empty($response['timed_out']) || !empty($response['terminated_early'])
             || ($response['_shards']['failed'] ?? 0) !== 0 || !empty($response['_shards']['failures'])
             || !empty($clusters['failed']) || !empty($clusters['partial'])
-            || !empty($clusters['skipped']) || !empty($clusters['running'])) {
-            throw new UnexpectedValueException('Elasticsearch returned incomplete query results.');
-        }
+            || !empty($clusters['skipped']) || !empty($clusters['running']);
     }
 }

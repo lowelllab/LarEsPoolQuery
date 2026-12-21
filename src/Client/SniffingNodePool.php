@@ -8,6 +8,8 @@ use Elastic\Transport\NodePool\Resurrect\ResurrectInterface;
 use Elastic\Transport\NodePool\Selector\RoundRobin;
 use Elastic\Transport\NodePool\SimpleNodePool;
 use Http\Discovery\Psr17FactoryDiscovery;
+use Lowell\EsQueryBuilder\Observability\RequestMonitor;
+use Lowell\EsQueryBuilder\Observability\RequestTimeoutException;
 use Psr\Http\Client\ClientInterface;
 use Psr\Http\Message\RequestFactoryInterface;
 use Psr\Http\Message\RequestInterface;
@@ -34,7 +36,8 @@ class SniffingNodePool implements NodePoolInterface
         private readonly ?string $username = null,
         private readonly ?string $password = null,
         private readonly bool $sslVerification = true,
-        private ?ClientInterface $httpClient = null
+        private ?ClientInterface $httpClient = null,
+        private readonly ?RequestMonitor $monitor = null,
     ) {
         $this->pool = new SimpleNodePool(new RoundRobin(), $this->resurrect);
     }
@@ -66,6 +69,8 @@ class SniffingNodePool implements NodePoolInterface
         foreach ($candidates as $seed) {
             try {
                 $hosts = $this->fetchHttpHosts($seed);
+            } catch (RequestTimeoutException $expired) {
+                throw $expired;
             } catch (Throwable) {
                 continue;
             }
@@ -132,7 +137,9 @@ class SniffingNodePool implements NodePoolInterface
             $request = $this->getRequestFactory()->createRequest('HEAD', $this->normalizeHost($host));
             $request = $this->withBasicAuth($request);
             return $this->getHttpClient()->sendRequest($request)->getStatusCode() < 500;
-        } catch (Throwable $e) {
+        } catch (RequestTimeoutException $expired) {
+            throw $expired;
+        } catch (Throwable) {
             return false;
         }
     }
@@ -198,7 +205,7 @@ class SniffingNodePool implements NodePoolInterface
     {
         if ($this->httpClient === null) {
             // 嗅探必须与主客户端使用同一 TLS 策略，并且必须设超时
-            $this->httpClient = PsrHttpClientFactory::make($this->sslVerification);
+            $this->httpClient = PsrHttpClientFactory::make($this->sslVerification, monitor: $this->monitor);
         }
         return $this->httpClient;
     }

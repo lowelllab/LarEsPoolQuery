@@ -2,7 +2,6 @@
 
 namespace Lowell\EsQueryBuilder\Query;
 
-use Illuminate\Support\Facades\Log;
 use InvalidArgumentException;
 use Lowell\EsQueryBuilder\Util\EsQueryString;
 
@@ -42,11 +41,7 @@ trait BuildsConditions
         if ($condition) {
             $this->dsl['query']['bool'][$boolean][] = $condition;
         } else {
-            Log::warning('Invalid where condition', [
-                'field' => $field,
-                'operator' => $operator,
-                'value' => $value
-            ]);
+            $this->queryLog('warning', 'Invalid where condition');
         }
 
         return $this;
@@ -153,7 +148,7 @@ trait BuildsConditions
 
         $bool = $sub->dsl['query']['bool'] ?? [];
         if (!array_filter($bool)) {
-            Log::warning("Closure in {$method}() contains no valid conditions");
+            $this->queryLog('warning', 'Query closure contains no valid conditions');
             return $this;
         }
         $context = $path === null ? "{$method}() closure" : sprintf('whereNested("%s") closure', $path);

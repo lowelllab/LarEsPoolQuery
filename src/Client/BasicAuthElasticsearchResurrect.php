@@ -5,6 +5,8 @@ namespace Lowell\EsQueryBuilder\Client;
 use Elastic\Transport\NodePool\Node;
 use Elastic\Transport\NodePool\Resurrect\ResurrectInterface;
 use Http\Discovery\Psr17FactoryDiscovery;
+use Lowell\EsQueryBuilder\Observability\RequestMonitor;
+use Lowell\EsQueryBuilder\Observability\RequestTimeoutException;
 use Psr\Http\Client\ClientInterface;
 use Psr\Http\Message\RequestFactoryInterface;
 use Throwable;
@@ -20,7 +22,8 @@ class BasicAuthElasticsearchResurrect implements ResurrectInterface
     public function __construct(
         private readonly ?string $username = null,
         private readonly ?string $password = null,
-        private readonly bool $sslVerification = true
+        private readonly bool $sslVerification = true,
+        private readonly ?RequestMonitor $monitor = null,
     ) {
     }
 
@@ -37,6 +40,8 @@ class BasicAuthElasticsearchResurrect implements ResurrectInterface
 
             $response = $this->getClient()->sendRequest($request);
             return $response->getStatusCode() === 200;
+        } catch (RequestTimeoutException $expired) {
+            throw $expired;
         } catch (Throwable) {
             return false;
         }
@@ -46,7 +51,7 @@ class BasicAuthElasticsearchResurrect implements ResurrectInterface
     {
         if ($this->client === null) {
             // 探活必须与主客户端使用同一 TLS 策略，否则自签证书集群下 dead 节点永远无法复活
-            $this->client = PsrHttpClientFactory::make($this->sslVerification);
+            $this->client = PsrHttpClientFactory::make($this->sslVerification, monitor: $this->monitor);
         }
         return $this->client;
     }

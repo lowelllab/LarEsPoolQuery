@@ -11,6 +11,7 @@ use Lowell\EsQueryBuilder\Contracts\EsClientInterface;
 use Lowell\EsQueryBuilder\Contracts\IndexClientInterface;
 use Lowell\EsQueryBuilder\Contracts\PointInTimeClientInterface;
 use Lowell\EsQueryBuilder\Contracts\SqlClientInterface;
+use Lowell\EsQueryBuilder\Observability\RequestMonitor;
 
 /**
  * Builds a version-aware EsClientInterface from hosts/auth or an existing vendor client.
@@ -38,6 +39,11 @@ class EsClientFactory
      *     password?: string|null,
      *     ssl_verification?: bool|string,
      *     retries?: int|string|null,
+     *     connect_timeout?: int|float|string,
+     *     request_timeout?: int|float|string,
+     *     total_timeout?: int|float|string,
+     *     probe_timeout?: int|float|string,
+     *     observability?: array,
      *     node_pool?: array{
      *         resurrect?: bool|string,
      *         sniff_on_start?: bool|string,
@@ -61,19 +67,31 @@ class EsClientFactory
         }
         $nodePoolCfg = $config['node_pool'] ?? [];
         $retries = $config['retries'] ?? null;
-        $retries = self::resolveRetries($retries === null || $retries === '' ? null : (int) $retries, $hosts);
+        if ($retries === '') {
+            $retries = null;
+        }
+        if ($retries !== null && !is_int($retries)) {
+            if (!is_string($retries) || filter_var($retries, FILTER_VALIDATE_INT) === false) {
+                throw new InvalidArgumentException('retries must be an integer.');
+            }
+            $retries = (int) $retries;
+        }
+        $retries = self::resolveRetries($retries, $hosts);
 
+        $monitor = new RequestMonitor($config);
         $adapter = self::adapterClass();
         if ($adapter === Elasticsearch7Adapter::class) {
             $sniffOnStart = filter_var($nodePoolCfg['sniff_on_start'] ?? false, FILTER_VALIDATE_BOOLEAN);
-            $client = self::buildV7($hosts, $username, $password, $sslVerification, $retries, $sniffOnStart);
+            $client = self::buildV7($hosts, $username, $password, $sslVerification, $retries, $sniffOnStart, $monitor);
         } else {
             $resurrect = filter_var($nodePoolCfg['resurrect'] ?? true, FILTER_VALIDATE_BOOLEAN);
             $sniffInterval = (int) ($nodePoolCfg['sniff_interval'] ?? 0);
-            $client = self::buildModern($hosts, $username, $password, $sslVerification, $retries, $resurrect, $sniffInterval);
+            $client = self::buildModern(
+                $hosts, $username, $password, $sslVerification, $retries, $resurrect, $sniffInterval, $monitor,
+            );
         }
 
-        $wrapped = new $adapter($client);
+        $wrapped = new $adapter($client, $monitor);
         ClientCacheScope::register($wrapped, $hosts, $username, $password);
         return $wrapped;
     }
@@ -172,14 +190,17 @@ class EsClientFactory
         bool $sslVerification,
         int $retries,
         bool $resurrect,
-        int $sniffInterval
+        int $sniffInterval,
+        RequestMonitor $monitor,
     ): ModernClient {
         $resurrectImpl = $resurrect
-            ? new BasicAuthElasticsearchResurrect($username, $password, $sslVerification)
+            ? new BasicAuthElasticsearchResurrect($username, $password, $sslVerification, $monitor)
             : new \Elastic\Transport\NodePool\Resurrect\NoResurrect();
 
         if ($sniffInterval > 0) {
-            $nodePool = new SniffingNodePool($resurrectImpl, $sniffInterval, $username, $password, $sslVerification);
+            $nodePool = new SniffingNodePool(
+                $resurrectImpl, $sniffInterval, $username, $password, $sslVerification, monitor: $monitor,
+            );
         } else {
             $nodePool = new \Elastic\Transport\NodePool\SimpleNodePool(
                 new \Elastic\Transport\NodePool\Selector\RoundRobin(),
@@ -189,7 +210,8 @@ class EsClientFactory
 
         $builder = \Elastic\Elasticsearch\ClientBuilder::create()
             ->setHosts($hosts)
-            ->setSSLVerification($sslVerification)
+            // 由注入的 HTTP 客户端执行 TLS 校验，避免 SDK 按具体 HTTP 类重建客户端。
+            ->setHttpClient(PsrHttpClientFactory::forRequests($sslVerification, $monitor))
             ->setNodePool($nodePool);
 
         if ($username !== null && $password !== null) {
@@ -208,11 +230,13 @@ class EsClientFactory
         ?string $password,
         bool $sslVerification,
         int $retries,
-        bool $sniffOnStart
+        bool $sniffOnStart,
+        RequestMonitor $monitor,
     ): LegacyClient {
         $builder = \Elasticsearch\ClientBuilder::create()
             ->setHosts($hosts)
             ->setRetries($retries)
+            ->setHandler(new MonitoredRingHandler(\Elasticsearch\ClientBuilder::defaultHandler(), $monitor))
             ->setSSLVerification($sslVerification);
 
         if ($username !== null && $password !== null) {

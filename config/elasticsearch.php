@@ -13,7 +13,17 @@ return [
         // 交由工厂统一校验，避免拼写错误的字符串被提前转换为 false。
         'ssl_verification' => env('ES_SSL_VERIFICATION', true),
         // 查询默认按节点数重试。适配器的文档、批量、索引和别名写操作只发送一次。
-        'retries' => env('ES_RETRIES') !== null && env('ES_RETRIES') !== '' ? (int) env('ES_RETRIES') : null,
+        'retries' => env('ES_RETRIES'),
+        // 秒，最小 0.001。一次适配器调用的所有主请求和节点探测共享总预算。
+        'connect_timeout' => env('ES_CONNECT_TIMEOUT', 2),
+        'request_timeout' => env('ES_REQUEST_TIMEOUT', 30),
+        'total_timeout' => env('ES_TOTAL_TIMEOUT', 60),
+        'probe_timeout' => env('ES_PROBE_TIMEOUT', 2),
+        'observability' => [
+            // 默认关闭。绑定 TelemetryObserver 后自动开启，显式 false 可统一停用。
+            'enabled' => env('ES_OBSERVABILITY_ENABLED'),
+            'slow_ms' => env('ES_SLOW_REQUEST_MS', 1000),
+        ],
 
         'node_pool' => [
             // Ping dead nodes (HEAD /) and bring them back into rotation when online

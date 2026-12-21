@@ -7,7 +7,6 @@ namespace Lowell\EsQueryBuilder\Query;
 use InvalidArgumentException;
 use Lowell\EsQueryBuilder\Query\Optimization\DslOptimizer;
 use Lowell\EsQueryBuilder\Query\Optimization\QueryComplexityAnalyzer;
-use Throwable;
 
 /** @internal 保留 buildParams 扩展点，最后统一优化、校验及记录实际发送的查询。 */
 trait OptimizesQueries
@@ -89,17 +88,11 @@ trait OptimizesQueries
                 if (($limits['mode'] ?? 'warn') === 'throw') {
                     throw new InvalidArgumentException('ES query complexity limit exceeded: ' . implode(', ', $warnings));
                 }
-                try {
-                    $this->dslLogger()->warning('ES query complexity limit exceeded', ['warnings' => $warnings]);
-                } catch (Throwable) {
-                    // 告警通道不可用不应影响查询。
-                }
+                $this->queryLog('warning', 'ES query complexity limit exceeded', ['warnings' => $warnings]);
             }
         }
         $params['body'] = $body;
-        if (!empty($this->config['log_queries'])) {
-            $this->debugDsl('Built ES params', ['params' => json_encode($params, JSON_UNESCAPED_UNICODE)]);
-        }
+        $this->debugRequest('Built ES params', $params);
         return $params;
     }
 }

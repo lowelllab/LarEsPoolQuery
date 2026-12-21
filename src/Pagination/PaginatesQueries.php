@@ -7,6 +7,7 @@ use Illuminate\Pagination\LengthAwarePaginator;
 use Illuminate\Support\Collection;
 use InvalidArgumentException;
 use Lowell\EsQueryBuilder\Advanced\PointInTime;
+use Lowell\EsQueryBuilder\Observability\Telemetry;
 use RuntimeException;
 use Throwable;
 
@@ -187,14 +188,18 @@ trait PaginatesQueries
                     $knownTotal = ['params' => $count, 'total' => $total];
                 }
             }
-            [$page, $perPage] = SearchAfterPaginator::window(
+            $window = SearchAfterPaginator::window(
                 $page,
                 $perPage,
                 $this->cursorPage,
                 $this->maxResultWindow(),
                 $this->config['throw_exceptions'],
-                $this->index,
             );
+            if ($window !== [$page, $perPage]) {
+                $this->queryLog('warning', 'ES pagination limited by max_result_window');
+                Telemetry::forClient($this->client)->signal('query.paginate', 'clamped');
+                [$page, $perPage] = $window;
+            }
             $this->take($perPage);
 
             [$items, $total] = $this->pageData(
@@ -221,11 +226,10 @@ trait PaginatesQueries
             // 调用方写错了查询，不属于「ES 不可达」的降级范围；吞掉等于又回到静默出错
             throw $e;
         } catch (Throwable $e) {
-            $errorMsg = "ES Paginate failed: {$e->getMessage()}";
             if ($scroll || $this->config['throw_exceptions'] || $this->cursorPage || $e instanceof \UnexpectedValueException) {
-                throw new RuntimeException($errorMsg, 500, $e);
+                throw new RuntimeException("ES Paginate failed: {$e->getMessage()}", 500, $e);
             }
-
+            $this->queryFailure('query.paginate', $e);
             return new LengthAwarePaginator([], 0, $perPage, $page);
         } finally {
             [$this->select, $this->fieldAliases, $this->searchAfter, $this->limit, $this->cursorPage] = $previous;
@@ -306,6 +310,7 @@ trait PaginatesQueries
             if ($page > 1 || $e instanceof \UnexpectedValueException || $this->config['throw_exceptions']) {
                 throw new RuntimeException('ES Scroll Paginate failed: ' . $e->getMessage(), 500, $e);
             }
+            $this->queryFailure('query.scroll', $e);
             return new LengthAwarePaginator([], 0, $perPage);
         }
     }

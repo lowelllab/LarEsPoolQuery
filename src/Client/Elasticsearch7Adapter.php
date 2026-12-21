@@ -14,48 +14,36 @@ use Lowell\EsQueryBuilder\Contracts\SqlClientInterface;
 class Elasticsearch7Adapter implements EsClientInterface, DocumentClientInterface, IndexClientInterface,
     PointInTimeClientInterface, SqlClientInterface
 {
+    use MonitorsRequests;
     use ValidatesResponses;
     use SupportsAdvancedOperations;
     use SupportsWriteOperations;
 
-    /** @var object */
-    private $client;
-
-    public function __construct(object $client)
-    {
-        $this->client = $client;
-    }
-
     public function info(): array
     {
-        return $this->client->info();
+        return $this->execute(__FUNCTION__, fn () => $this->client->info());
     }
 
     public function search(array $params): array
     {
         if (isset($params['scroll'])) {
-            return $this->writeOnce('search', $params);
+            return $this->execute(__FUNCTION__, fn () => $this->sendOnce('search', $params));
         }
-        return $this->client->search($params);
+        return $this->execute(__FUNCTION__, fn () => $this->client->search($params));
     }
 
     public function count(array $params): array
     {
-        return $this->client->count($params);
+        return $this->execute(__FUNCTION__, fn () => $this->client->count($params));
     }
 
     public function get(array $params): array
     {
-        return $this->client->get($params);
+        return $this->execute(__FUNCTION__, fn () => $this->client->get($params));
     }
 
     public function getMapping(array $params): array
     {
-        return $this->client->indices()->getMapping($params);
-    }
-
-    public function raw(): object
-    {
-        return $this->client;
+        return $this->execute(__FUNCTION__, fn () => $this->client->indices()->getMapping($params));
     }
 }

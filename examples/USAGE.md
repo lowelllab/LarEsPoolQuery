@@ -154,4 +154,22 @@ $before = $qb->toDslJson(optimized: false);
 $stats = $qb->queryStats();
 ```
 
-开启 `elasticsearch.query_builder.log_queries` 后输出完整请求参数。
+`toDslJson()` 含实际查询值，只在受控环境中查看。`ES_LOG_QUERIES=true` 输出排序、聚合、游标等结构标记和缓存状态，不记录完整请求。
+
+## 7. 观察超时与重试
+
+以下示例将单次请求限制为 3 秒，包含重试的总预算为 5 秒，耗时达到 500 毫秒时记为慢请求。
+
+```env
+ES_CONNECT_TIMEOUT=0.5
+ES_REQUEST_TIMEOUT=3
+ES_TOTAL_TIMEOUT=5
+ES_PROBE_TIMEOUT=0.3
+ES_RETRIES=1
+ES_OBSERVABILITY_ENABLED=true
+ES_SLOW_REQUEST_MS=500
+```
+
+Laravel 默认日志中，`type=request`、`operation=search`、`outcome=success`、`retries=1`、`retry_reason=timeout` 表示首次搜索超时，重试后成功。`duration_ms` 统计整个调用，`took_ms` 来自最后一次 ES 响应。若 `type=cache` 且 `outcome=wait`，查看 `wait_ms` 了解等待其他进程填充缓存的时间。
+
+写入超时后应先核对 ES 中的实际状态。参见[请求超时与可观测性](../README.md#请求超时与可观测性)。

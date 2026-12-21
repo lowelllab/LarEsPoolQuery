@@ -42,7 +42,10 @@ final class WriteRetryTest extends TestCase
     #[TestWith(['updateAliases', ['body' => ['actions' => [['add' => ['index' => 'products', 'alias' => 'v1']]]]]])]
     #[TestWith(['search', ['index' => 'products', 'scroll' => '1m', 'size' => 10]])]
     #[TestWith(['scroll', ['scroll_id' => 'id', 'scroll' => '1m']])]
-    public function test_mutation_is_never_automatically_replayed(string $method, array $params): void
+    #[TestWith(['openPointInTime', ['index' => 'products', 'keep_alive' => '1m']])]
+    #[TestWith(['sqlQuery', ['body' => ['query' => 'SELECT 1']]])]
+    #[TestWith(['sqlQuery', ['body' => ['cursor' => 'page-2']]])]
+    public function test_mutation_or_cursor_is_never_automatically_replayed(string $method, array $params): void
     {
         $loss = new LostResponse();
         $client = $loss->client();
@@ -52,6 +55,9 @@ final class WriteRetryTest extends TestCase
             $this->assertTrue($loss->dropped, $failure->getMessage());
             $this->assertSame(1, $loss->attempts);
             $raw = $client->raw();
+            if ($raw instanceof \Elasticsearch\Client) {
+                $this->assertSame(0, $raw->transport->retryAttempts, 'One failure cannot consume the next read budget.');
+            }
             $this->assertSame(2, method_exists($raw, 'getTransport')
                 ? $raw->getTransport()->getRetries()
                 : $raw->transport->retries);

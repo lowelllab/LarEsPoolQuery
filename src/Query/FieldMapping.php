@@ -2,7 +2,6 @@
 
 namespace Lowell\EsQueryBuilder\Query;
 
-use Illuminate\Support\Facades\Log;
 use InvalidArgumentException;
 use Throwable;
 use WeakMap;
@@ -84,10 +83,7 @@ trait FieldMapping
         try {
             $this->bootstrapFieldMapping();
         } catch (Throwable $e) {
-            Log::error('Failed to reload mapping after index switch', [
-                'index' => $this->index,
-                'exception' => $e,
-            ]);
+            $this->queryFailure('query.mapping', $e);
         }
     }
 
@@ -174,7 +170,7 @@ trait FieldMapping
                 // multi-fields 子字段，如 uniqid.keyword
                 $currentMapping = $currentMapping['fields'][$part];
             } else {
-                Log::warning('Field not found in ES mapping', ['field' => $field]);
+                $this->queryLog('warning', 'Field not found in ES mapping');
                 return [];
             }
         }
@@ -343,10 +339,7 @@ trait FieldMapping
                 $rule['supports'] = ['term', 'match', 'range', 'exists'];
                 $rule['unknown_type'] = true;
                 $rule['default_operator'] = 'match';
-                Log::warning('Unknown field type in mapping', [
-                    'field' => $field,
-                    'type' => $fieldType
-                ]);
+                $this->queryLog('warning', 'Unknown field type in mapping');
         }
         return $rule;
     }

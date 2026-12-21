@@ -14,10 +14,10 @@ use UnexpectedValueException;
 trait SupportsWriteOperations
 {
     /**
-     * 响应丢失时服务端可能已提交写入或创建、推进 Scroll。禁止自动重放，保留普通读取的故障切换能力。
+     * 响应丢失时服务端可能已提交写入或创建、推进 Scroll / PIT / SQL 游标。禁止自动重放，保留普通读取的故障切换能力。
      * 8/9 的重试次数属于 Transport，不能临时修改共享实例（常驻进程中可能并发读取）。
      */
-    private function writeOnce(string $method, array $params, bool $indices = false): array
+    private function sendOnce(string $method, array $params, ?string $namespace = null): array
     {
         $client = $this->client;
         if ($client instanceof LegacyClient) {
@@ -33,103 +33,103 @@ trait SupportsWriteOperations
             }
         }
 
-        $endpoint = $indices ? $client->indices() : $client;
+        $endpoint = $namespace === null ? $client : $client->{$namespace}();
         return $this->requireResponse($endpoint->$method($params));
     }
 
     public function index(array $params): array
     {
-        return $this->writeOnce('index', $params);
+        return $this->execute(__FUNCTION__, fn () => $this->sendOnce('index', $params));
     }
 
     public function create(array $params): array
     {
-        return $this->writeOnce('create', $params);
+        return $this->execute(__FUNCTION__, fn () => $this->sendOnce('create', $params));
     }
 
     public function exists(array $params): bool
     {
-        return $this->checkExistence(fn () => $this->client->exists($params));
+        return $this->execute(__FUNCTION__, fn () => $this->checkExistence(fn () => $this->client->exists($params)));
     }
 
     public function update(array $params): array
     {
-        return $this->writeOnce('update', $params);
+        return $this->execute(__FUNCTION__, fn () => $this->sendOnce('update', $params));
     }
 
     public function delete(array $params): array
     {
-        return $this->writeOnce('delete', $params);
+        return $this->execute(__FUNCTION__, fn () => $this->sendOnce('delete', $params));
     }
 
     public function updateByQuery(array $params): array
     {
-        return $this->writeOnce('updateByQuery', $params);
+        return $this->execute(__FUNCTION__, fn () => $this->sendOnce('updateByQuery', $params));
     }
 
     public function deleteByQuery(array $params): array
     {
-        return $this->writeOnce('deleteByQuery', $params);
+        return $this->execute(__FUNCTION__, fn () => $this->sendOnce('deleteByQuery', $params));
     }
 
     public function bulk(array $params): array
     {
-        return $this->writeOnce('bulk', $params);
+        return $this->execute(__FUNCTION__, fn () => $this->sendOnce('bulk', $params));
     }
 
     public function indexExists(array $params): bool
     {
-        return $this->checkExistence(fn () => $this->client->indices()->exists($params));
+        return $this->execute(__FUNCTION__, fn () => $this->checkExistence(fn () => $this->client->indices()->exists($params)));
     }
 
     public function createIndex(array $params): array
     {
-        return $this->writeOnce('create', $params, true);
+        return $this->execute(__FUNCTION__, fn () => $this->sendOnce('create', $params, 'indices'));
     }
 
     public function getIndex(array $params): array
     {
-        return $this->requireResponse($this->client->indices()->get($params));
+        return $this->execute(__FUNCTION__, fn () => $this->requireResponse($this->client->indices()->get($params)));
     }
 
     public function deleteIndex(array $params): array
     {
-        return $this->writeOnce('delete', $params, true);
+        return $this->execute(__FUNCTION__, fn () => $this->sendOnce('delete', $params, 'indices'));
     }
 
     public function refreshIndex(array $params): array
     {
-        return $this->writeOnce('refresh', $params, true);
+        return $this->execute(__FUNCTION__, fn () => $this->sendOnce('refresh', $params, 'indices'));
     }
 
     public function putMapping(array $params): array
     {
-        return $this->writeOnce('putMapping', $params, true);
+        return $this->execute(__FUNCTION__, fn () => $this->sendOnce('putMapping', $params, 'indices'));
     }
 
     public function getSettings(array $params): array
     {
-        return $this->requireResponse($this->client->indices()->getSettings($params));
+        return $this->execute(__FUNCTION__, fn () => $this->requireResponse($this->client->indices()->getSettings($params)));
     }
 
     public function putSettings(array $params): array
     {
-        return $this->writeOnce('putSettings', $params, true);
+        return $this->execute(__FUNCTION__, fn () => $this->sendOnce('putSettings', $params, 'indices'));
     }
 
     public function aliasExists(array $params): bool
     {
-        return $this->checkExistence(fn () => $this->client->indices()->existsAlias($params));
+        return $this->execute(__FUNCTION__, fn () => $this->checkExistence(fn () => $this->client->indices()->existsAlias($params)));
     }
 
     public function getAlias(array $params): array
     {
-        return $this->requireResponse($this->client->indices()->getAlias($params));
+        return $this->execute(__FUNCTION__, fn () => $this->requireResponse($this->client->indices()->getAlias($params)));
     }
 
     public function updateAliases(array $params): array
     {
-        return $this->writeOnce('updateAliases', $params, true);
+        return $this->execute(__FUNCTION__, fn () => $this->sendOnce('updateAliases', $params, 'indices'));
     }
 
     private function checkExistence(callable $request): bool

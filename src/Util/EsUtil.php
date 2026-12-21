@@ -136,8 +136,12 @@ class EsUtil
             if($field == 'name_en'){
                 $analyzer='standard';
             }
-        }catch (\Exception $exception){
-            Log::error('获取类型失败',[$exception->getMessage()]);
+        } catch (\Exception) {
+            try {
+                Log::error('ES field selection failed');
+            } catch (\Throwable) {
+                // 无日志服务时仍可使用默认字段。
+            }
         }
         return [$field,$analyzer];
     }

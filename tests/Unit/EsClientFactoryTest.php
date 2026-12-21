@@ -17,6 +17,33 @@ use ReflectionProperty;
 
 class EsClientFactoryTest extends TestCase
 {
+    public static function invalidRetries(): array
+    {
+        return [['3s'], ['1.5'], ['1e2'], [false], [true], [1.0], [[]], [PHP_INT_MAX . '0']];
+    }
+
+    #[DataProvider('invalidRetries')]
+    public function test_invalid_retries_fail_instead_of_silently_changing_the_retry_policy(mixed $retries): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+        $this->expectExceptionMessage('retries');
+        EsClientFactory::fromConfig(['retries' => $retries]);
+    }
+
+    public function test_each_installed_transport_preserves_explicit_zero_and_the_host_count_default(): void
+    {
+        foreach ([null, '', -1, '-1', 0, '0', 1, '3'] as $retries) {
+            $client = EsClientFactory::fromConfig([
+                'hosts' => ['http://first.invalid:9200', 'http://second.invalid:9200'],
+                'retries' => $retries,
+            ])->raw();
+            $expected = in_array($retries, [null, '', -1, '-1'], true) ? 2 : (int) $retries;
+            $this->assertSame($expected, method_exists($client, 'getTransport')
+                ? $client->getTransport()->getRetries()
+                : $client->transport->retries);
+        }
+    }
+
     public function test_resolve_retries_defaults_to_host_count(): void
     {
         $this->assertSame(3, EsClientFactory::resolveRetries(null, ['a', 'b', 'c']));

@@ -3,6 +3,7 @@
 namespace Lowell\EsQueryBuilder\Cache;
 
 use Illuminate\Support\Collection;
+use Lowell\EsQueryBuilder\Observability\Telemetry;
 
 /** @internal 将当前构建器的查询状态转换为缓存键和缓存策略。 */
 trait CachesQueries
@@ -74,7 +75,7 @@ trait CachesQueries
         }
 
         return $this->withCacheSnapshot($requests, function () use ($page, $perPage, $load) {
-            $cache = new QueryCacheManager($this->getPaginateCacheKey($page, $perPage));
+            $cache = new QueryCacheManager($this->getPaginateCacheKey($page, $perPage), signal: $this->cacheSignal(...));
             return $cache->remember(
                 $this->cacheTTL,
                 $this->determineLockTTL(),
@@ -101,11 +102,23 @@ trait CachesQueries
         try {
             $this->cacheSnapshot = $this->cacheKeyData($requests);
             return $callback();
-        } catch (CacheUnavailable $error) {
-            QueryCacheManager::warn('Query cache unavailable, falling back to ES', ['reason' => $error->getMessage()]);
+        } catch (CacheUnavailable) {
+            $this->cacheSignal(isset($requests['count']), 'error');
+            $this->cacheSignal(isset($requests['count']), 'fallback');
             return $fallback();
         } finally {
             $this->cacheSnapshot = $previous;
+        }
+    }
+
+    /** 缓存键可能包含业务前缀。对外只提供操作类型、缓存结果与等待指标。 */
+    private function cacheSignal(bool $page, string $outcome, array $metrics = []): void
+    {
+        $operation = $page ? 'cache.paginate' : 'cache.get';
+        Telemetry::forClient($this->client)->signal($operation, $outcome, $metrics);
+        $warning = $outcome === 'fallback' || $outcome === 'error';
+        if ($warning || $this->config['log_queries']) {
+            $this->queryLog($warning ? 'warning' : 'debug', 'ES query cache', compact('operation', 'outcome') + $metrics);
         }
     }
 
@@ -114,32 +127,23 @@ trait CachesQueries
         $cacheKey = $this->generateCacheKey();
         // 游标或子类改写的分页窗口无法用构建器的 offset / limit 在本地切片。
         $fullKey = $this->canSliceFullResult($params) ? $this->generateFullResultCacheKey() : null;
-        $cache = new QueryCacheManager($cacheKey, $fullKey);
-        $fetched = false;
-        $result = $cache->remember(
+        $cache = new QueryCacheManager($cacheKey, $fullKey, $this->cacheSignal(...));
+        return $cache->remember(
             $this->determineCacheTTL(),
             $this->determineLockTTL(),
-            function () use ($params, &$fetched) {
-                $fetched = true;
+            function () use ($params) {
                 $response = $this->searchResponse($params);
                 $result = $this->processResults($response);
                 return [$result, $this->shouldCacheFullResult() && $this->responseIsCompleteResult($response, $result)];
             },
-            function () use ($cacheKey, $fullKey, &$fetched) {
-                $fetched = true;
-                return $this->retryGetCache($cacheKey, $fullKey);
-            },
+            fn () => $this->retryGetCache($cacheKey, $fullKey),
             $this->applyPaginationToCachedResult(...),
         );
-        if ($this->config['log_queries']) {
-            $this->debugDsl($fetched ? 'ES cache miss' : 'ES cache hit', ['key' => $cacheKey, 'index' => $this->index]);
-        }
-        return $result;
     }
 
     protected function retryGetCache(string $cacheKey, ?string $fullKey = null)
     {
-        $hit = (new QueryCacheManager($cacheKey, $fullKey))->retry(
+        $hit = (new QueryCacheManager($cacheKey, $fullKey, $this->cacheSignal(...)))->retry(
             $this->applyPaginationToCachedResult(...),
             $this->config['cache_retry_max'],
             $this->config['cache_retry_delay'],
@@ -149,7 +153,6 @@ trait CachesQueries
         }
 
         // 等待超时仍应返回真实数据。未取得锁的请求不回填，避免覆盖当前持有者。
-        QueryCacheManager::warn('ES cache retry exhausted, falling back to ES', ['key' => $cacheKey]);
         $params = $this->cacheSnapshot['search'] ?? $this->preparedParams();
         return $this->processResults($this->searchResponse($params));
     }

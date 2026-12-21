@@ -4,10 +4,8 @@ namespace Lowell\EsQueryBuilder\Pagination;
 
 use Illuminate\Pagination\LengthAwarePaginator;
 use Illuminate\Support\Collection;
-use Illuminate\Support\Facades\Log;
 use InvalidArgumentException;
 use RuntimeException;
-use Throwable;
 
 /** @internal 普通分页与游标分页共用的窗口、游标和链接处理。 */
 final class SearchAfterPaginator
@@ -92,7 +90,6 @@ final class SearchAfterPaginator
         bool $hasCursor,
         int $maxWindow,
         bool $throw,
-        string $index,
     ): array {
         if ($perPage < 1 || $maxWindow < 1 || $page < 1) {
             throw new InvalidArgumentException('page, perPage and max_result_window must be positive.');
@@ -107,11 +104,6 @@ final class SearchAfterPaginator
             );
             if ($throw) {
                 throw new RuntimeException($message, 500);
-            }
-            try {
-                Log::warning($message, ['index' => $index, 'per_page' => $perPage]);
-            } catch (Throwable) {
-                // 日志不可用时仍要按配置限制窗口。
             }
             $perPage = min($perPage, $maxWindow);
             if (!$hasCursor) {

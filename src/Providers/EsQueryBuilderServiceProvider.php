@@ -9,6 +9,7 @@ use Lowell\EsQueryBuilder\Contracts\CapabilitiesInterface;
 use Lowell\EsQueryBuilder\Contracts\DocumentClientInterface;
 use Lowell\EsQueryBuilder\Contracts\EsClientInterface;
 use Lowell\EsQueryBuilder\Contracts\IndexClientInterface;
+use Lowell\EsQueryBuilder\Contracts\TelemetryObserver;
 use Lowell\EsQueryBuilder\Document\BulkManager;
 use Lowell\EsQueryBuilder\Document\DocumentManager;
 use Lowell\EsQueryBuilder\EsQueryBuilderIntegrated;
@@ -24,6 +25,10 @@ class EsQueryBuilderServiceProvider extends ServiceProvider
 
         $this->app->singleton(EsClientInterface::class, function ($app) {
             $config = $app['config']->get('elasticsearch.client', []);
+            if ($app->bound(TelemetryObserver::class) && !isset($config['observability']['observer'])
+                && filter_var($config['observability']['enabled'] ?? true, FILTER_VALIDATE_BOOLEAN)) {
+                $config['observability']['observer'] = $app->make(TelemetryObserver::class);
+            }
             return EsClientFactory::fromConfig($config);
         });
 

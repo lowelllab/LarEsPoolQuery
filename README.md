@@ -83,7 +83,7 @@ $page = $query->withCache()->orderBy('id')->paginate(20);
 | 非法值拦截 | 除 `in`/`not in`/`between`/`not between`（及 date 的 `=` 两元组）外，操作符收到列表值（`['a','b']`）直接抛 `InvalidArgumentException`；选项数组请用关联形态 `['query'=>..., 'operator'=>...]` |
 | 非法条件拦截 | 不支持的操作符、`between` 参数个数不对、`dis_max` 传标量、bool 子句名拼错，一律抛 `InvalidArgumentException`，不再静默丢弃条件（丢条件会让过滤失效） |
 | `query_string` 转义 | 除保留字符外，还会把大写 `AND`/`OR`/`NOT`/`TO` 降为小写。Lucene 只认大写形态，否则用户输入 `NOT 任意词` 可命中全库 |
-| DSL 调试日志 | 宿主未配置 `esdsl` 通道时回退默认通道，日志失败不影响查询 |
+| DSL 调试日志 | `ES_LOG_QUERIES=true` 只记录请求结构和缓存状态。未配置 `esdsl` 通道时回退默认通道，日志失败不影响查询 |
 | 子查询 | 闭包自动 `newSubBuilder()`，不重复打 ES |
 | 缓存击穿 | 重试耗尽后回源查询，不返回空集合 |
 | `search_after` | 必须 `take()/size > 0`；游标读 `_sort`（`_source` 同名字段不会遮蔽） |
@@ -367,7 +367,7 @@ $docs->delete($alias, 2);
 
 ### 写入重试与幂等性
 
-内置适配器对文档写入、每个 Bulk 分块、按条件写入、索引和别名变更禁用 SDK 自动重放。创建和推进 Scroll 也只请求一次，响应丢失后应重新开始遍历。普通搜索仍使用 `ES_RETRIES`。这也适用于用 `EsClientFactory::wrap()` 包装的官方客户端。直接使用 `raw()`、自定义客户端、HTTP 代理和队列自己的重试策略由宿主控制。
+内置适配器对文档写入、每个 Bulk 分块、按条件写入、索引和别名变更禁用 SDK 自动重放。创建和推进 Scroll、打开 PIT、提交 SQL 和读取 SQL 下一页也只请求一次，响应丢失后应重新开始遍历。普通搜索仍使用客户端的读重试配置。上述防重放策略也适用于用 `EsClientFactory::wrap()` 包装的官方客户端。直接使用 `raw()`、自定义客户端、HTTP 代理和队列自己的重试策略由宿主控制。
 
 **响应丢失时，写入可能已生效。** 客户端会抛出异常，调用方应先核对服务端状态。需要业务去重时用稳定的业务 ID 和 `create`，遇到 409 时核对已有记录。需要防止覆盖并发更新时携带 `if_seq_no` 和 `if_primary_term`。自动生成 ID 的写入、已部分提交的 Bulk 和按条件写入都不宜直接重发。`retry_on_conflict` 只控制 ES 端的更新冲突处理。
 
@@ -440,6 +440,75 @@ $deleted = $docs->deleteByQuery($alias, $query, $options);
 - nested 参数名+值须同一 `whereNested`；已是 keyword 的字段不要再拼 `.keyword`。
 - 完整边界说明见 [`examples/README.md#使用边界说明`](examples/README.md#使用边界说明)，硬约束见 [`spec/global/constraints.md`](spec/global/constraints.md)。
 
+## 请求超时与可观测性
+
+Laravel 服务提供者和 `EsClientFactory::fromConfig()` 共用下列配置。已发布过 `config/elasticsearch.php` 的应用需要把新配置合并到 `client`，并在部署时更新配置缓存。
+
+| 环境变量 | `client` 下的键 | 默认值 | 作用 |
+|---|---|---|---|
+| `ES_CONNECT_TIMEOUT` | `connect_timeout` | 2 秒 | 单次连接上限 |
+| `ES_REQUEST_TIMEOUT` | `request_timeout` | 30 秒 | 单次 HTTP 请求上限，包含连接和接收响应 |
+| `ES_TOTAL_TIMEOUT` | `total_timeout` | 60 秒 | 一次适配器调用内的主请求、重试和节点探测共享的时间预算 |
+| `ES_PROBE_TIMEOUT` | `probe_timeout` | 2 秒 | 每次节点探活或嗅探的上限 |
+| `ES_RETRIES` | `retries` | 节点数 | 允许重试的读取操作最多重试几次，设为 `0` 关闭 |
+| `ES_OBSERVABILITY_ENABLED` | `observability.enabled` | 未设置 | 默认关闭。提供观察器或日志器后自动开启，显式 `false` 禁用事件 |
+| `ES_SLOW_REQUEST_MS` | `observability.slow_ms` | 1000 毫秒 | 耗时达到阈值即标记 `slow=true`，设为 `0` 标记全部请求 |
+
+四个超时值都接受小数秒，范围为 `0.001` 至 `2147483`。客户端使用单调时钟，每次发送前按剩余预算缩短时限。例如单次上限 1 秒、总预算 1.35 秒，第一次读取耗满 1 秒后，第二次最多还有约 350 毫秒。预算用尽后不会再发起下一次请求。建议启用 PHP `ext-curl`，以便 Guzzle 单独控制连接超时。
+
+预算按适配器方法分别计算。一次 `paginate()` 内的计数与搜索、遍历的每页以及各个 Bulk 分块各有自己的预算。缓存等锁、启动时嗅探和宿主回调等另计。网络超时无法取消已提交给 ES 的任务，也不会覆盖 ES 查询体的 `timeout`。需要长时间运行的导出、刷新或按条件写入应同时调整单次和总上限。`wrap()` 保留外部客户端的传输配置，直接调用 `raw()` 也没有适配器级的总预算和事件。
+
+### 接入日志或指标
+
+在 Laravel 中可直接设置 `ES_OBSERVABILITY_ENABLED=true`，事件将写入默认日志通道。也可以在应用服务提供者的 `register()` 中绑定实现 `__invoke(array $event): void` 的观察器，避免将闭包放进需要缓存的配置文件。
+
+```php
+$this->app->singleton(
+    \Lowell\EsQueryBuilder\Contracts\TelemetryObserver::class,
+    \App\Monitoring\ElasticsearchObserver::class,
+);
+```
+
+独立使用工厂时，可传入 callable 或 PSR-3 日志器。只提供观察器时，事件只发送给观察器。两者同时提供时会分别调用。回调同步执行，建议只做轻量计数或投递，回调或日志写入抛错不会改变原请求的结果。
+
+```php
+use Lowell\EsQueryBuilder\Client\EsClientFactory;
+
+$counts = [];
+$client = EsClientFactory::fromConfig([
+    'hosts' => ['http://127.0.0.1:9200'],
+    'connect_timeout' => 0.5,
+    'request_timeout' => 3,
+    'total_timeout' => 5,
+    'observability' => [
+        'slow_ms' => 500,
+        'observer' => static function (array $event) use (&$counts): void {
+            if ($event['type'] === 'request') {
+                $key = $event['operation'] . '.' . $event['outcome'];
+                $counts[$key] = ($counts[$key] ?? 0) + 1;
+            }
+        },
+        // 'logger' => $psrLogger,
+    ],
+]);
+$client->info();
+```
+
+| `type` | 如何解读 |
+|---|---|
+| `request` | 每次适配器调用汇总一条。`operation` 是方法名，`outcome` 为 `success`、`partial` 或 `failure`。`duration_ms` 含节点选择与重试，`took_ms` 和 `failed_shards` 来自 ES 响应，缺失时为 `null`。慢请求、部分结果和失败以 `warning` 记录，其余为 `info` |
+| `cache` | `cache.get` 和 `cache.paginate` 分别记录命中 `hit`、未命中 `miss`、等待 `wait`、回源 `fallback` 或错误 `error`。等待事件包含 `wait_ms` 和 `wait_attempts`。一次等待后可能另有命中或回源事件 |
+| `query` | 查询层使用兼容性降级时记录 `fallback` 及 `error_type`。分页超出窗口且允许缩小时记录 `query.paginate` 的 `clamped` |
+
+请求事件还包括最后一次 HTTP 状态 `status`、发送次数 `attempts`、实际重试次数 `retries`、最近一次重试原因 `retry_reason`、探测次数 `probes`、探测失败数 `failed_probes` 和 `budget_exhausted`。例如 `outcome=success` 且 `retry_reason=timeout` 表示超时后恢复。统计 ES 调用量时只计 `request`，缓存命中无需再发搜索请求。
+
+### 故障处理
+
+- `error_type` 区分 `connection`、`timeout`、`tls`、`authentication`、`authorization`、`rate_limited`、`conflict` 等。401 和 403 应检查凭据与权限。429 应降低并发，按业务幂等性决定是否退避后重试。
+- HTTP 200 也可能包含超时、失败分片或部分失败的 Bulk 项。查询构建器拒绝不完整的搜索结果并阻止缓存。批量写入仍需逐项检查结果。`ES_THROW_EXCEPTIONS=false` 只影响支持降级的接口，不能保证所有错误都返回空值。
+- 写入超时时，先按文档 ID 或业务唯一键核对结果，尤其要避免重复提交自动生成 ID 的写入。详见[写入重试与幂等性](#写入重试与幂等性)。
+- 包内事件和调试日志不输出查询值、索引名、文档、凭据、游标、缓存键或原始异常文本。`toDslJson()` 仍可在受控环境中查看完整 DSL。调用方收到的 SDK 异常可能含敏感信息，记录时需自行脱敏。
+
 ## 集群节点故障切换
 
 ```env
@@ -456,7 +525,7 @@ ES_SNIFF_ON_START=false
 行为说明：
 - 读取遇到可重试的连接故障时，官方 Transport 可在 `retries` 范围内切换节点。写入见[写入重试与幂等性](#写入重试与幂等性)
 - 8.x / 9.x 在 `ES_NODE_RESURRECT=true` 时对故障节点发起 `HEAD /` 探活（支持 Basic Auth），恢复后重新加入轮询
-- `ES_SNIFF_INTERVAL>0`（8.x / 9.x）会探测集群 HTTP 发布地址并合并进节点池。探活和嗅探请求使用 Guzzle，连接与总请求超时均为 2 秒，沿用主客户端的 TLS 校验配置
+- `ES_SNIFF_INTERVAL>0`（8.x / 9.x）会探测集群 HTTP 发布地址并合并进节点池。探活和嗅探请求使用 Guzzle，受 `ES_PROBE_TIMEOUT` 限制，沿用主客户端的 TLS 校验配置
 
 **软嗅探的适用条件**：`/_nodes/http` 返回的是集群自己看到的 `publish_address`。ES 跑在 Docker、
 k8s 或 NAT 之后时，该地址（如 `172.20.0.2:9200`）对应用侧通常不可路由。本包会在合并前对每个嗅探
@@ -481,6 +550,8 @@ composer test:e2e                      # MySQL(13306) 灌数 → ES → 查询�
 php scripts/probe-pagination.php       # 使用上一步的测试数据核对页码和游标遍历
 ```
 
+`RequestResilienceTest` 需要 PHP CLI、`ext-curl`、允许启动子进程和监听本机临时端口，`ES_HOSTS` 请指定单个测试节点。测试代理先收到真实 ES 响应，再延迟向客户端返回，用于验证超时、故障切换和写入次数。401 与 429 由代理模拟，失败分片由真实集群上两个字段类型不同的测试索引触发。
+
 高级查询测试按真实服务端版本验证支持路径和拒绝路径。若测试集群已配置专用文本嵌入端点，可以在 `.env.testing` 设置 `ES_TEST_INFERENCE_ID`，在 ES 8.15+ 执行真实语义索引和检索。该测试向指定端点发送固定示例文本，可能产生推理费用。未设置时只验证语义能力开关及版本判断。
 
 密钥只放 `.env.testing`（已 gitignore）。
@@ -497,6 +568,7 @@ E2E 会在 `estest` 库创建 `esqb_product*` 表并写入 12 条商品，同步
 | `src/Pagination/`、`src/Iterators/` | 普通分页、游标分页、Scroll 和顺序迭代 |
 | `src/Cache/` | 查询缓存键、索引版本、锁和重试 |
 | `src/Client/`、`src/Contracts/` | 官方客户端适配和节点管理 |
+| `src/Observability/` | 请求预算、事件分发和故障分类 |
 | `config/` | Laravel 配置 |
 | `examples/` | 完整实例：SQL→索引→同步→查询，见 [`examples/README.md`](examples/README.md) |
 | `tests/` | Unit + Integration |

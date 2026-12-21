@@ -1,0 +1,252 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Lowell\EsQueryBuilder\Tests\Integration;
+
+use Lowell\EsQueryBuilder\Client\EsClientFactory;
+use Lowell\EsQueryBuilder\Contracts\EsClientInterface;
+use Lowell\EsQueryBuilder\Index\IndexManager;
+use Lowell\EsQueryBuilder\Observability\Telemetry;
+use Lowell\EsQueryBuilder\Query\QueryBuilder;
+use Lowell\EsQueryBuilder\Tests\TestCase;
+use PHPUnit\Framework\Attributes\TestWith;
+use Symfony\Component\Process\Process;
+use Throwable;
+use UnexpectedValueException;
+
+final class RequestResilienceTest extends TestCase
+{
+    private array $servers = [];
+    private array $events = [];
+    private string $log;
+
+    protected function setUp(): void
+    {
+        parent::setUp();
+        if (!$this->integrationEnabled()) {
+            $this->markTestSkipped('Set ES_INTEGRATION=1 and ES_PASSWORD to run integration tests.');
+        }
+        $this->log = tempnam(sys_get_temp_dir(), 'esqb_http_');
+    }
+
+    protected function tearDown(): void
+    {
+        try {
+            foreach ($this->servers as $server) {
+                $server->stop(0.2);
+            }
+            if (isset($this->log) && is_file($this->log)) {
+                unlink($this->log);
+            }
+        } finally {
+            parent::tearDown();
+        }
+    }
+
+    /** 独立的本地端口指向同一真实节点。按实际请求顺序延迟，不依赖 SDK 的随机节点顺序。 */
+    private function client(int $nodes, int $delays, array $overrides = [], int $status = 0): EsClientInterface
+    {
+        $hosts = [];
+        for ($i = 0; $i < $nodes; $i++) {
+            $server = new Process([
+                PHP_BINARY, '-S', '127.0.0.1:0', __DIR__ . '/../Support/response-delay-router.php',
+            ], null, [
+                'ESQB_PROXY_LOG' => $this->log,
+                'ESQB_PROXY_DELAY_COUNT' => (string) $delays,
+                'ESQB_PROXY_ERROR' => (string) $status,
+                'PHP_CLI_SERVER_WORKERS' => false,
+            ]);
+            $this->servers[] = $server;
+            $server->setTimeout(10)->start();
+            $output = '';
+            $server->waitUntil(static function ($type, $chunk) use (&$output) {
+                $output .= $chunk;
+                return str_contains($output, 'started');
+            });
+            $this->assertSame(1, preg_match('#http://127\.0\.0\.1:[1-9][0-9]*#', $output, $match));
+            $hosts[] = $match[0];
+        }
+
+        return EsClientFactory::fromConfig($overrides + [
+            'hosts' => $hosts,
+            'username' => getenv('ES_USERNAME') ?: 'elastic',
+            'password' => getenv('ES_PASSWORD'),
+            'connect_timeout' => 0.3,
+            'request_timeout' => 0.6,
+            'total_timeout' => 3.0,
+            'node_pool' => ['resurrect' => false],
+            'observability' => [
+                'slow_ms' => 350,
+                'observer' => function (array $event) {
+                    $this->events[] = $event;
+                },
+            ],
+        ]);
+    }
+
+    private function statuses(): array
+    {
+        return array_map('intval', file($this->log, FILE_IGNORE_NEW_LINES));
+    }
+
+    private function event(string $operation, int $attempts, ?string $error = null): array
+    {
+        $events = array_filter($this->events, static fn ($event) =>
+            $event['type'] === 'request' && $event['operation'] === $operation);
+        $this->assertCount(1, $events);
+        $event = reset($events);
+        $this->assertSame($error === null ? 'success' : 'failure', $event['outcome']);
+        $this->assertSame($error, $event['error_type']);
+        $this->assertSame($attempts, $event['attempts']);
+        $this->assertSame($attempts - 1, $event['retries']);
+        $this->assertGreaterThan(0, $event['duration_ms']);
+        return $event;
+    }
+
+    private function mustFail(callable $execute): void
+    {
+        try {
+            $execute();
+        } catch (Throwable $failure) {
+            $this->assertNotInstanceOf(\Error::class, $failure);
+            return;
+        }
+        $this->fail('Expected a failed HTTP request.');
+    }
+
+    public function test_single_attempt_deadline_with_retries_disabled(): void
+    {
+        $client = $this->client(2, 1, ['retries' => 0]);
+        $this->mustFail(fn () => $client->info());
+        $this->assertSame([200], $this->statuses());
+        $event = $this->event('info', 1, 'timeout');
+        $this->assertFalse($event['budget_exhausted']);
+        $this->assertGreaterThan(400, $event['duration_ms']);
+        $this->assertLessThan(2000, $event['duration_ms']);
+    }
+
+    public function test_timed_out_read_switches_nodes_with_one_logical_event(): void
+    {
+        $client = $this->client(2, 1, ['retries' => 1]);
+        $this->assertNotEmpty($client->info()['version']['number']);
+        $this->assertSame([200, 200], $this->statuses());
+        $event = $this->event('info', 2);
+        $this->assertSame(200, $event['status']);
+        $this->assertSame('timeout', $event['retry_reason']);
+        $this->assertTrue($event['slow']);
+        $this->assertGreaterThan(400, $event['duration_ms']);
+    }
+
+    public function test_connection_refused_is_distinct_from_a_response_timeout(): void
+    {
+        $client = $this->client(1, 0, ['retries' => 0]);
+        $this->servers[0]->stop(0.2);
+        $this->mustFail(fn () => $client->info());
+        $this->assertSame([], $this->statuses());
+        $this->assertNull($this->event('info', 1, 'connection')['status']);
+    }
+
+    public function test_total_budget_shortens_second_attempt_and_prevents_a_third(): void
+    {
+        $client = $this->client(3, 3, ['request_timeout' => 1.0, 'total_timeout' => 1.35, 'retries' => 2]);
+        $start = hrtime(true);
+        $this->mustFail(fn () => $client->info());
+        $elapsed = (hrtime(true) - $start) / 1000000;
+        $this->assertSame([200, 200], $this->statuses(), json_encode($this->events, JSON_THROW_ON_ERROR));
+        $this->assertTrue($this->event('info', 2, 'timeout')['budget_exhausted']);
+        $this->assertGreaterThan(1100, $elapsed);
+        $this->assertLessThan(1900, $elapsed);
+    }
+
+    public function test_timed_out_auto_id_write_is_committed_once_and_search_metrics_omit_data(): void
+    {
+        $index = 'lowell_esqb_test_fault_' . bin2hex(random_bytes(6));
+        $indices = $this->app->make(IndexManager::class);
+        $indices->create($index, ['settings' => ['number_of_shards' => 1, 'number_of_replicas' => 0]]);
+        try {
+            $client = $this->client(2, 1, ['request_timeout' => 1.0, 'retries' => 1]);
+            $secret = bin2hex(random_bytes(8));
+            $this->mustFail(fn () => $client->index([
+                'index' => $index, 'refresh' => true, 'body' => ['sku' => $secret],
+            ]));
+            $this->assertSame([201], $this->statuses());
+            $this->event('index', 1, 'timeout');
+
+            $response = $client->search(['index' => $index, 'body' => ['query' => [
+                'term' => ['sku.keyword' => $secret],
+            ]]]);
+            $this->assertSame(1, $response['hits']['total']['value']);
+            $this->assertSame([201, 200], $this->statuses());
+            $event = $this->event('search', 1);
+            $this->assertEquals($response['took'], $event['took_ms']);
+            $this->assertSame(0, $event['failed_shards']);
+            $telemetry = json_encode($this->events, JSON_THROW_ON_ERROR);
+            foreach ([$index, $secret, 'sku.keyword', 'Authorization'] as $sensitive) {
+                $this->assertStringNotContainsString($sensitive, $telemetry);
+            }
+        } finally {
+            $indices->delete($index);
+        }
+    }
+
+    public function test_real_shard_failure_is_recorded_and_not_cached_even_when_http_succeeds(): void
+    {
+        $client = $this->app->make(EsClientInterface::class);
+        $indices = $this->app->make(IndexManager::class);
+        $prefix = 'lowell_esqb_test_fault_' . bin2hex(random_bytes(6));
+        $created = [];
+        try {
+            // 同一精确查询在 keyword 分片命中，在 integer 分片触发数字解析错误。
+            foreach (['keyword' => 'not-a-number', 'integer' => 42] as $type => $value) {
+                $index = $prefix . '_' . $type;
+                $indices->create($index, [
+                    'settings' => ['number_of_shards' => 1, 'number_of_replicas' => 0],
+                    'mappings' => ['properties' => ['sku' => ['type' => $type]]],
+                ]);
+                $created[] = $index;
+                $client->index(['index' => $index, 'refresh' => true, 'body' => ['sku' => $value]]);
+            }
+            Telemetry::register($client, ['observer' => function (array $event) {
+                if ($event['type'] === 'request' && $event['operation'] === 'search') {
+                    $this->events[] = $event;
+                }
+            }]);
+            $query = new class($client, implode(',', $created), ['skip_bootstrap' => true]) extends QueryBuilder {
+                protected function buildParams(bool $count = false): array
+                {
+                    return ['allow_partial_search_results' => true] + parent::buildParams($count);
+                }
+            };
+            $query->withCache()->where('sku', 'term', 'not-a-number');
+            for ($i = 0; $i < 2; $i++) {
+                try {
+                    $query->get();
+                    $this->fail('Partial results must not be returned or served from cache.');
+                } catch (UnexpectedValueException $expected) {
+                    $this->assertCount($i + 1, $this->events);
+                    $this->assertSame(200, $this->events[$i]['status']);
+                    $this->assertSame('partial', $this->events[$i]['outcome']);
+                    $this->assertSame('partial_response', $this->events[$i]['error_type']);
+                    $this->assertSame(1, $this->events[$i]['failed_shards']);
+                }
+            }
+            $this->assertStringNotContainsString('not-a-number', json_encode($this->events));
+        } finally {
+            foreach ($created as $index) {
+                $indices->delete($index);
+            }
+        }
+    }
+
+    #[TestWith([401, 'authentication'])]
+    #[TestWith([429, 'rate_limited'])]
+    public function test_gateway_errors_are_classified_without_leaking_error_payloads(int $status, string $error): void
+    {
+        $client = $this->client(2, 0, ['retries' => 1], $status);
+        $this->mustFail(fn () => $client->info());
+        $this->assertSame([$status], $this->statuses());
+        $this->assertSame($status, $this->event('info', 1, $error)['status']);
+        $this->assertStringNotContainsString('private-gateway-details', json_encode($this->events));
+    }
+}

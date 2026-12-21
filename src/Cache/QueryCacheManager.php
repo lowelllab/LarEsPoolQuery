@@ -2,6 +2,7 @@
 
 namespace Lowell\EsQueryBuilder\Cache;
 
+use Closure;
 use Illuminate\Cache\ArrayStore;
 use Illuminate\Cache\RedisStore;
 use Illuminate\Contracts\Cache\LockProvider;
@@ -13,9 +14,11 @@ use Throwable;
 /** @internal 按请求快照读写同一版本的键，失效时在途查询只能回填旧版本。 */
 final class QueryCacheManager
 {
+    /** @param null|Closure(bool, string, array=): void $signal */
     public function __construct(
         private readonly string $pageKey,
         private readonly ?string $fullKey = null,
+        private readonly ?Closure $signal = null,
     ) {
     }
 
@@ -69,9 +72,13 @@ final class QueryCacheManager
                     }
                 });
             }
-        } catch (Throwable $error) {
+        } catch (Throwable) {
             // ES 写入可能已成功，缓存或日志故障不能诱发写入重放。
-            self::warn('Failed to bump index cache version', ['index' => $index, 'error' => $error::class]);
+            try {
+                Log::warning('Failed to bump index cache version');
+            } catch (Throwable) {
+                // 独立的静态失效入口可能没有可用的日志服务。
+            }
         }
     }
 
@@ -97,15 +104,24 @@ final class QueryCacheManager
     public function retry(?callable $slice, int $attempts, int $delay): Collection|array|null
     {
         $delay = max(0, min(1000000, $delay));
-        for ($attempt = 0; $attempt < $attempts; ++$attempt) {
-            usleep($delay);
-            $hit = $this->read($slice);
-            if ($hit !== null) {
-                return $hit;
+        $started = hrtime(true);
+        $waits = 0;
+        $hit = null;
+        try {
+            while ($waits < $attempts && $hit === null) {
+                ++$waits;
+                usleep($delay);
+                $hit = $this->read($slice);
+                $delay = min(1000000, $delay * 2);
             }
-            $delay = min(1000000, $delay * 2);
+        } finally {
+            $this->signal?->__invoke($slice === null, 'wait', [
+                'wait_ms' => (hrtime(true) - $started) / 1e6,
+                'wait_attempts' => $waits,
+            ]);
         }
-        return null;
+        $this->signal?->__invoke($slice === null, $hit === null ? 'fallback' : 'hit');
+        return $hit;
     }
 
     /** $load 返回 [结果, 是否为完整集合]。仅缓存 I/O 故障可降级，禁止重放失败的搜索。 */
@@ -113,6 +129,7 @@ final class QueryCacheManager
     {
         $hit = $this->read($slice);
         if ($hit !== null) {
+            $this->signal?->__invoke($slice === null, 'hit');
             return $hit;
         }
 
@@ -126,12 +143,16 @@ final class QueryCacheManager
         if (!$acquired) {
             return $wait();
         }
+        $outcome = null;
+        $cacheError = false;
         try {
             // 首次未命中到获得锁之间，前一持有者可能已写完并释放锁。
             $hit = $this->read($slice);
             if ($hit !== null) {
+                $outcome = 'hit';
                 return $hit;
             }
+            $outcome = 'miss';
             [$result, $complete] = $load();
             $key = $complete && $this->fullKey !== null ? $this->fullKey : $this->pageKey;
             $items = $result instanceof Collection ? $result : $result[0];
@@ -143,25 +164,23 @@ final class QueryCacheManager
                     $payload = $result instanceof Collection ? clone $result : [clone $items, $result[1]];
                     Cache::add($key, $payload, $items->isEmpty() ? min(60, $ttl) : $ttl);
                 }
-            } catch (Throwable $error) {
-                self::warn('Failed to write query cache', ['error' => $error::class]);
+            } catch (Throwable) {
+                $cacheError = true;
             }
             return $result;
         } finally {
             try {
                 $lock->release();
-            } catch (Throwable $error) {
-                self::warn('Failed to release query lock', ['error' => $error::class]);
+            } catch (Throwable) {
+                $cacheError = true;
             }
-        }
-    }
-
-    public static function warn(string $message, array $context = []): void
-    {
-        try {
-            Log::warning($message, $context);
-        } catch (Throwable) {
-            // 日志不可用不改变回源结果。
+            // 先释放锁再通知观察器，避免日志和指标回调延长临界区。
+            if ($outcome !== null) {
+                $this->signal?->__invoke($slice === null, $outcome);
+            }
+            if ($cacheError) {
+                $this->signal?->__invoke($slice === null, 'error');
+            }
         }
     }
 }

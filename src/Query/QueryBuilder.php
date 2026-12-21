@@ -9,6 +9,8 @@ use Lowell\EsQueryBuilder\Cache\CachesQueries;
 use Lowell\EsQueryBuilder\Client\EsClientFactory;
 use Lowell\EsQueryBuilder\Contracts\CapabilitiesInterface;
 use Lowell\EsQueryBuilder\Contracts\EsClientInterface;
+use Lowell\EsQueryBuilder\Observability\FailureClassifier;
+use Lowell\EsQueryBuilder\Observability\Telemetry;
 use Lowell\EsQueryBuilder\Pagination\PaginatesQueries;
 use Psr\Log\LoggerInterface;
 use Psr\Log\NullLogger;
@@ -117,22 +119,22 @@ class QueryBuilder
                 $sdkMajor = EsClientFactory::sdkMajor($this->client);
                 if ($sdkMajor !== null && preg_match('/^(\d+)\./', $esVersion, $matches)
                     && (int) $matches[1] !== $sdkMajor) {
-                    Log::warning('Elasticsearch PHP client and server major versions differ', [
+                    $this->queryLog('warning', 'Elasticsearch PHP client and server major versions differ', [
                         'client_major' => $sdkMajor,
-                        'server_version' => $esVersion,
+                        'server_version' => self::versionForLog($esVersion),
                     ]);
                 }
             }
             $expected = $this->config['expected_version'] ?? null;
             if (!empty($expected) && !empty($esVersion) && version_compare($esVersion, (string) $expected, '!=')) {
-                Log::warning('ES version mismatch', [
-                    'expected' => $expected,
-                    'actual' => $esVersion
+                $this->queryLog('warning', 'ES version mismatch', [
+                    'expected' => self::versionForLog($expected),
+                    'actual' => self::versionForLog($esVersion),
                 ]);
             }
         } catch (Throwable $e) {
             $this->health = false;
-            Log::error('Failed to check ES version', ['exception' => $e]);
+            $this->queryFailure('query.health', $e);
         }
     }
 
@@ -152,7 +154,7 @@ class QueryBuilder
             $versionResponse = $this->client->info();
             return !empty($versionResponse['version']['number']);
         } catch (Throwable $e) {
-            Log::error('Failed to check ES Health', ['exception' => $e]);
+            $this->queryFailure('query.health', $e);
             return false;
         }
     }
@@ -365,25 +367,54 @@ class QueryBuilder
         }
     }
 
-    private function debugDsl(string $message, array $context): void
+    /** 只输出数值版本号。部署标签和非法响应可能包含敏感文本。 */
+    private static function versionForLog(mixed $version): ?string
+    {
+        return is_string($version) && preg_match('/^\d{1,5}(?:\.\d{1,5}){0,2}$/D', $version) ? $version : null;
+    }
+
+    /** @param 'debug'|'warning'|'error' $level */
+    private function queryLog(string $level, string $message, array $context = []): void
     {
         try {
-            $this->dslLogger()->debug($message, $context);
+            $this->dslLogger()->{$level}($message, $context);
         } catch (Throwable) {
             // 日志通道的写入故障不应阻止查询或缓存返回。
         }
     }
 
-    /** 记录查询日志 */
+    /** 只记录稳定的操作名与故障分类，原始异常留给调用方。 */
+    private function queryFailure(string $operation, Throwable $error, bool $fallback = true): void
+    {
+        $metrics = ['error_type' => FailureClassifier::classify($error)];
+        $this->queryLog('error', $fallback ? 'ES query fallback used' : 'ES query failed', [
+            'operation' => $operation,
+        ] + $metrics);
+        if ($fallback) {
+            Telemetry::forClient($this->client)->signal($operation, 'fallback', $metrics);
+        }
+    }
+
+    /** 不序列化请求。即使子类加入自定义参数，也只能记录结构信息。 */
+    private function debugRequest(string $message, array $params): void
+    {
+        if (!$this->config['log_queries']) {
+            return;
+        }
+        $body = $params['body'] ?? [];
+        $this->queryLog('debug', $message, [
+            'cache_enabled' => $this->useCache,
+            'has_sort' => isset($body['sort']),
+            'has_aggregations' => isset($body['aggs']) || isset($body['aggregations']),
+            'has_search_after' => isset($body['search_after']),
+            'has_scroll' => isset($params['scroll']),
+            'has_projection' => isset($params['_source']) || isset($body['_source']),
+        ]);
+    }
+
     protected function logQuery(array $params)
     {
-        if ($this->config['log_queries']) {
-            $this->debugDsl('ES Query executed', [
-                'index' => $this->index,
-                'params' => $params,
-                'cache_used' => $this->useCache,
-            ]);
-        }
+        $this->debugRequest('ES query dispatch', $params);
     }
 
     public function getBindings()

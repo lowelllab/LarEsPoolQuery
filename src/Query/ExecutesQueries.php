@@ -3,7 +3,6 @@
 namespace Lowell\EsQueryBuilder\Query;
 
 use Illuminate\Support\Collection;
-use Illuminate\Support\Facades\Log;
 use InvalidArgumentException;
 use Lowell\EsQueryBuilder\Advanced\ResponseGuard;
 use Lowell\EsQueryBuilder\Pagination\SearchAfterPaginator;
@@ -238,11 +237,9 @@ trait ExecutesQueries
             // 无效查询或部分响应不能降级成看似有效的零值。
             throw $e;
         } catch (Throwable $e) {
-            $errorMsg = "ES Count failed: {$e->getMessage()}";
-            Log::error($errorMsg, ['exception' => $e]);
-
+            $this->queryFailure('query.count', $e, !$this->config['throw_exceptions']);
             if ($this->config['throw_exceptions']) {
-                throw new \RuntimeException($errorMsg, 500, $e);
+                throw new \RuntimeException("ES Count failed: {$e->getMessage()}", 500, $e);
             }
 
             return 0;
@@ -276,11 +273,9 @@ trait ExecutesQueries
             // 不将部分聚合降级为空集合。
             throw $e;
         } catch (Throwable $e) {
-            $errorMsg = "ES Aggregate failed: {$e->getMessage()}";
-            Log::error($errorMsg, ['exception' => $e]);
-
+            $this->queryFailure('query.aggregate', $e, !$this->config['throw_exceptions']);
             if ($this->config['throw_exceptions']) {
-                throw new \RuntimeException($errorMsg, 500, $e);
+                throw new \RuntimeException("ES Aggregate failed: {$e->getMessage()}", 500, $e);
             }
 
             return new Collection();
