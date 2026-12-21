@@ -40,8 +40,10 @@ return [
         'semantic_search' => env('ES_SEMANTIC_SEARCH_ENABLED', false),
     ],
 
-    // 未设置时沿用 Elasticsearch 的默认刷新策略。按条件写入只支持 true / false。
     'write' => [
+        // eventual 沿用原有刷新选项。searchable 默认单条及每批 wait_for、按条件 true，禁止关闭刷新。
+        'visibility' => env('ES_WRITE_VISIBILITY', 'eventual'),
+        // 禁用自动刷新时使用 true，避免 wait_for 持续等待。按条件写入只支持 true / false。
         'refresh' => env('ES_WRITE_REFRESH'),
         'by_query_refresh' => env('ES_BY_QUERY_REFRESH'),
     ],

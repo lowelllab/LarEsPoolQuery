@@ -52,6 +52,8 @@ class EsQueryBuilderServiceProvider extends ServiceProvider
 
         $this->app->when([DocumentManager::class, BulkManager::class])
             ->needs('$defaultRefresh')->giveConfig('elasticsearch.write.refresh');
+        $this->app->when([DocumentManager::class, BulkManager::class])
+            ->needs('$visibility')->giveConfig('elasticsearch.write.visibility', 'eventual');
         $this->app->when(DocumentManager::class)
             ->needs('$defaultByQueryRefresh')->giveConfig('elasticsearch.write.by_query_refresh');
 

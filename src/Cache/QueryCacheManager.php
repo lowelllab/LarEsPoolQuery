@@ -3,6 +3,7 @@
 namespace Lowell\EsQueryBuilder\Cache;
 
 use Closure;
+use Illuminate\Cache\ArrayStore;
 use Illuminate\Cache\RedisStore;
 use Illuminate\Cache\Repository as CacheRepository;
 use Illuminate\Cache\TaggedCache;
@@ -10,12 +11,45 @@ use Illuminate\Contracts\Cache\LockProvider;
 use Illuminate\Contracts\Cache\Repository;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\Log;
+use Lowell\EsQueryBuilder\Contracts\EsClientInterface;
+use Lowell\EsQueryBuilder\Observability\Telemetry;
+use stdClass;
 use Throwable;
+use WeakMap;
 
 /** @internal 按请求快照读写同一版本的键，失效时在途查询只能回填旧版本。 */
 final class QueryCacheManager
 {
     private readonly Repository $cache;
+    /** @var WeakMap<Repository, array<string, stdClass>>|null 未补偿的版本不能用于读写结果。 */
+    private static ?WeakMap $pending = null;
+
+    public static function mappingKey(string $index): string
+    {
+        return 'es_mapping_cache_version:' . $index;
+    }
+
+    /** 未开启结果缓存时仅观察已经存在的映射代次，不初始化缓存键。 */
+    public static function mappingVersion(string $index, Repository $cache, bool $initialize): ?int
+    {
+        $key = self::mappingKey($index);
+        try {
+            // ArrayStore 只在当前进程使用，本地 revision 已覆盖初始化和失效。
+            if ($cache->getStore() instanceof ArrayStore) {
+                return null;
+            }
+            if ($initialize) {
+                return self::version($key, $cache);
+            }
+            if (isset(self::$pending[$cache][$key])) {
+                throw new CacheUnavailable('Pending mapping invalidation.');
+            }
+            $value = $cache->get($key);
+            return $value === null ? null : self::parseVersion($value);
+        } catch (Throwable $error) {
+            throw new CacheUnavailable('Cannot read mapping version.', 0, $error);
+        }
+    }
 
     /** @param null|Closure(bool, string, array=): void $signal */
     public function __construct(
@@ -34,6 +68,13 @@ final class QueryCacheManager
             $store = $cache->getStore();
             if (!$store instanceof LockProvider) {
                 throw new CacheUnavailable('Cache store does not support locks.');
+            }
+            $ticket = self::$pending[$cache][$key] ?? null;
+            if ($ticket !== null) {
+                // 整个仓库不可用时可能连删除也失败。恢复后首次读先补偿，抢不到锁直接回源。
+                $version = self::updateVersion($cache, $store, $key, true, false);
+                self::resolvePending($cache, $key, $ticket);
+                return $version;
             }
             $version = $cache->get($key);
             return $version === null
@@ -55,7 +96,7 @@ final class QueryCacheManager
     }
 
     /** 单独淘汰版本键后，首次读和首次写都必须使用新的随机起点。 */
-    private static function updateVersion(Repository $cache, LockProvider $store, string $key, bool $increment): int
+    private static function updateVersion(Repository $cache, LockProvider $store, string $key, bool $increment, bool $wait = true): int
     {
         if ($store instanceof RedisStore && ($cache::class === CacheRepository::class || $cache instanceof TaggedCache)) {
             // 单条脚本封闭 add 和 increment 之间的淘汰窗口。返回十进制字符串，避免 Lua 浮点数截断。
@@ -82,7 +123,7 @@ final class QueryCacheManager
         $deadline = hrtime(true) + 2_000_000_000;
         while (!$lock->get()) {
             // 普通读取抢不到初始化锁直接回源。写入保持最多 2 秒等待，兼容没有 now() 的独立宿主。
-            if (!$increment || hrtime(true) >= $deadline) {
+            if (!$increment || !$wait || hrtime(true) >= $deadline) {
                 throw new CacheUnavailable('Cannot acquire cache version lock.');
             }
             usleep(20_000);
@@ -104,21 +145,62 @@ final class QueryCacheManager
         }
     }
 
-    public static function invalidate(string $index, string $key, ?Repository $cache = null): void
+    /** 只取消本次操作开始时的标记，不能清除并发写入新增的待补偿任务。 */
+    private static function resolvePending(Repository $cache, string $key, stdClass $ticket): void
+    {
+        $entries = self::$pending[$cache] ?? [];
+        if (($entries[$key] ?? null) === $ticket) {
+            unset($entries[$key]);
+            self::$pending[$cache] = $entries;
+        }
+    }
+
+    public static function invalidate(string $index, string $key, ?Repository $cache = null, ?object $client = null): bool
     {
         try {
             $cache ??= ClientCache::defaultRepository();
             $store = $cache?->getStore();
             if ($store instanceof LockProvider) {
+                $ticket = self::$pending[$cache][$key] ?? null;
                 self::updateVersion($cache, $store, $key, true);
+                if ($ticket !== null) {
+                    self::resolvePending($cache, $key, $ticket);
+                }
+                return true;
             }
+            return false;
         } catch (Throwable) {
-            // ES 写入可能已成功，缓存或日志故障不能诱发写入重放。
+            // 失效失败时直接淘汰版本，下一次初始化使用全新随机值，所有读进程都放弃旧键。
+            if ($cache === null) {
+                return false;
+            }
+            self::$pending ??= new WeakMap();
+            $ticket = new stdClass();
+            self::$pending[$cache] = [$key => $ticket] + (self::$pending[$cache] ?? []);
             try {
-                Log::warning('Failed to bump index cache version');
+                if ($cache->forget($key) || $cache->get($key) === null) {
+                    self::resolvePending($cache, $key, $ticket);
+                }
+            } catch (Throwable) {
+                // 保留待补偿标记，绝不重放 ES 写入。
+            }
+            $pending = isset(self::$pending[$cache][$key]);
+            if ($client instanceof EsClientInterface) {
+                $monitor = Telemetry::forClient($client);
+                $monitor->signal('cache.invalidate', 'error', [
+                    'error_type' => $key === self::mappingKey($index) ? 'mapping_version' : 'index_version',
+                ]);
+                $monitor->signal('cache.invalidate', $pending ? 'pending' : 'recovered');
+            }
+            try {
+                Log::warning('Failed to bump index cache version', ['pending' => $pending]);
             } catch (Throwable) {
                 // 独立的静态失效入口可能没有可用的日志服务。
             }
+            if ($pending && $client !== null) {
+                ClientCache::reportFailure($client, $index);
+            }
+            return !$pending;
         }
     }
 

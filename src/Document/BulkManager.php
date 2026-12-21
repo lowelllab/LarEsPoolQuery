@@ -19,11 +19,14 @@ final class BulkManager
         'refresh', 'routing', 'timeout', 'wait_for_active_shards', 'pipeline', 'require_alias', 'require_physical_index',
     ];
     private const ACTIONS = ['index', 'create', 'update', 'upsert', 'delete'];
+    private readonly WriteVisibility $visibility;
 
     public function __construct(
         private readonly DocumentClientInterface $client,
-        private readonly bool|string|null $defaultRefresh = null,
+        bool|string|null $defaultRefresh = null,
+        string $visibility = 'eventual',
     ) {
+        $this->visibility = new WriteVisibility($visibility, $defaultRefresh);
     }
 
     /**
@@ -63,7 +66,7 @@ final class BulkManager
         if ($chunkSize < 1) {
             throw new InvalidArgumentException('Bulk chunkSize must be positive.');
         }
-        $options = WriteGuard::options($options, self::OPTIONS, $this->defaultRefresh);
+        $options = $this->visibility->options($options, self::OPTIONS);
         $target = PhysicalBulkTarget::fromOptions($this->client, $index, $options);
         unset($options['require_physical_index']);
         $body = $actions = [];

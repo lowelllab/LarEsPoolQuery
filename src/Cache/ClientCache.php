@@ -14,6 +14,31 @@ final class ClientCache
 {
     /** @var WeakMap<object, Repository>|null */
     private static ?WeakMap $repositories = null;
+    /** @var WeakMap<object, callable(string): void>|null */
+    private static ?WeakMap $failureHandlers = null;
+
+    /**
+     * 仅在版本更新和删除均失败时通知宿主持久化补偿任务，参数为需要失效的索引或别名。
+     * @param callable(string): void $handler
+     */
+    public static function onInvalidationFailure(object $client, callable $handler): void
+    {
+        self::$failureHandlers ??= new WeakMap();
+        self::$failureHandlers[$client] = $handler;
+    }
+
+    /** @internal 业务回调与日志、观测器分离，后两者不能包含索引名。 */
+    public static function reportFailure(object $client, string $index): void
+    {
+        try {
+            $handler = self::$failureHandlers[$client] ?? null;
+            if ($handler !== null) {
+                $handler($index);
+            }
+        } catch (Throwable) {
+            // 回调失败不改变 ES 已确认的写入结果。
+        }
+    }
 
     public static function register(object $client, Repository $repository): void
     {

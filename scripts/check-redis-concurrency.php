@@ -10,8 +10,10 @@ use Illuminate\Http\Request;
 use Illuminate\Redis\RedisManager;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Facade;
+use Lowell\EsQueryBuilder\Cache\ClientCache;
 use Lowell\EsQueryBuilder\Client\EsClientFactory;
 use Lowell\EsQueryBuilder\Document\DocumentManager;
+use Lowell\EsQueryBuilder\Index\AliasManager;
 use Lowell\EsQueryBuilder\Index\IndexManager;
 use Lowell\EsQueryBuilder\Query\QueryBuilder;
 use Symfony\Component\Process\Process;
@@ -47,11 +49,71 @@ $redis = new RedisManager($app, 'phpredis', ['default' => [
     'host' => getenv('ES_TEST_REDIS_HOST'), 'port' => (int) (getenv('ES_TEST_REDIS_PORT') ?: 6379),
 ]]);
 Cache::swap(new Repository(new RedisStore($redis, $prefix)));
+$hits = 0;
 $client = EsClientFactory::fromConfig([
     'hosts' => [getenv('ES_HOSTS') ?: 'http://127.0.0.1:9200'],
     'username' => getenv('ES_USERNAME') ?: 'elastic',
     'password' => getenv('ES_PASSWORD'),
+    'observability' => ['observer' => static function (array $event) use (&$hits): void {
+        if ($event['outcome'] === 'hit' && in_array($event['operation'], ['cache.get', 'cache.paginate'], true)) {
+            ++$hits;
+        }
+    }],
 ]);
+$indices = new IndexManager($client);
+$docs = new DocumentManager($client, defaultRefresh: true);
+$settings = ['number_of_shards' => 1, 'number_of_replicas' => 0];
+$alias = $index . '_read';
+$daily = $index . '_daily_';
+$oldIndex = $daily . '1';
+$newIndex = $daily . '2';
+
+// 写进程与读进程只共享 Redis 和 ES。禁止通过本进程内的静态 mapping 失效掩盖跨进程问题。
+if (isset($argv[2])) {
+    $docs = new DocumentManager($client, visibility: 'searchable');
+    switch ($argv[2]) {
+        case 'rollover':
+            $indices->create($newIndex, [
+                'settings' => $settings,
+                'mappings' => ['properties' => ['title' => ['type' => 'text']]],
+            ]);
+            $docs->index($newIndex, 1, ['num' => 888, 'title' => 'Blue Sky']);
+            break;
+        case 'switch-alias':
+            (new AliasManager($client))->switchTo($alias, $newIndex);
+            break;
+        case 'update-physical':
+            $docs->update($newIndex, 1, ['num' => 999]);
+            break;
+        case 'update-lookup':
+            $docs->update($index, 1, ['allowed' => [1000, 1001]]);
+            break;
+        case 'failed-invalidation':
+            // 仅模拟本写进程的缓存连接故障。其他读写进程继续使用真实 Redis。
+            $offline = new class($redis, $prefix) extends RedisStore {
+                public function connection()
+                {
+                    throw new RuntimeException('Test cache outage.');
+                }
+            };
+            ClientCache::register($client, new Repository($offline));
+            $jobs = [];
+            ClientCache::onInvalidationFailure($client, static function (string $name) use (&$jobs): void {
+                $jobs[] = $name;
+            });
+            $response = $docs->update($index, 1, ['allowed' => [999]]);
+            checkConcurrency($response['result'] === 'updated' && $jobs === [$index], 'Missing repair job.');
+            checkConcurrency(!QueryBuilder::retryCacheInvalidation($client, $index) && $jobs === [$index],
+                'Failed repair was acknowledged or enqueued again.');
+            break;
+        case 'repair':
+            checkConcurrency(QueryBuilder::retryCacheInvalidation($client, $index), 'Redis repair failed.');
+            break;
+        default:
+            throw new InvalidArgumentException('Unknown dependency check.');
+    }
+    exit(0);
+}
 
 function barrier(string $stage): void
 {
@@ -96,13 +158,11 @@ if ($worker) {
     exit(0);
 }
 
-$indices = new IndexManager($client);
 $workers = [];
-$created = false;
+$created = [];
 try {
-    $indices->create($index, ['settings' => ['number_of_shards' => 1, 'number_of_replicas' => 0]]);
-    $created = true;
-    $docs = new DocumentManager($client, defaultRefresh: true);
+    $indices->create($index, ['settings' => $settings]);
+    $created[] = $index;
     $docs->index($index, 1, ['num' => 42]);
     $initial = (int) Cache::get($key);
     checkConcurrency($initial > 0 && Cache::forget($key), 'Missing version.');
@@ -170,6 +230,66 @@ try {
     checkConcurrency((int) Cache::get($key) > 0 && (int) Cache::get($key) !== 123, 'Serialized version was not rotated.');
     printf("%d workers in %.1f ms, %d contended searches, %d invalidations, lock takeover and version eviction OK\n",
         WORKERS, $workersMs, $queries, $increments);
+
+    $write = static function (string $operation) use ($index): void {
+        (new Process([PHP_BINARY, __FILE__, $index, $operation]))->setTimeout(45)->mustRun();
+    };
+    $cached = static fn (string $target) => (new QueryBuilder($client, $target, ['cache_enabled' => true]))->orderBy('num');
+    $read = static function (QueryBuilder $query, array $expected, string $stage, bool $warm = false) use (&$hits): void {
+        $before = $hits;
+        checkConcurrency($query->get()->pluck('num')->all() === $expected, "Invalid get at {$stage}.");
+        $page = $query->paginate(5, 1);
+        checkConcurrency($page->total() === count($expected) && array_column($page->items(), 'num') === $expected,
+            "Invalid page at {$stage}.");
+        checkConcurrency(!$warm || $hits - $before === 2, "Missing Redis hits at {$stage}.");
+    };
+
+    $indices->create($oldIndex, [
+        'settings' => $settings,
+        'mappings' => ['properties' => ['title' => ['type' => 'keyword']]],
+        'aliases' => [$alias => []],
+    ]);
+    $created[] = $oldIndex;
+    $docs->index($oldIndex, 1, ['num' => 100, 'title' => 'Blue']);
+    $byAlias = $cached($alias);
+    $wildcard = $cached($daily . '*');
+    $read($byAlias, [100], 'original alias');
+    $read($cached($alias), [100], 'warm alias', true);
+    $read($wildcard, [100], 'original wildcard');
+
+    // 子进程可能创建索引后异常退出，父进程也要负责清理。
+    checkConcurrency(!$indices->exists($newIndex), 'Unexpected rollover target.');
+    $created[] = $newIndex;
+    $write('rollover');
+    // 切别名前检查，避免切换顺带失效旧物理索引，掩盖单纯新增索引时的过期结果。
+    $read($wildcard, [100, 888], 'expanded wildcard');
+    $write('switch-alias');
+    // 已存在的构建器在追加条件时必须使用新映射，旧 keyword 的 term 无法匹配 Blue Sky。
+    $read((clone $byAlias)->where('title', 'Blue'), [888], 'reused alias mapping');
+    $read($byAlias, [888], 'switched alias');
+    $read($cached($alias), [888], 'new alias reader', true);
+
+    $write('update-physical');
+    $read($byAlias, [999], 'updated physical index');
+    $read($cached($alias), [999], 'new physical reader', true);
+
+    // 主索引不再变化，只更新独立的 terms lookup 文档，结果及分页总数均须失效。
+    $docs->index($newIndex, 2, ['num' => 1000]);
+    $docs->index($newIndex, 3, ['num' => 1001]);
+    $docs->update($index, 1, ['allowed' => [999]]);
+    $lookup = static fn () => $cached($newIndex)->whereIn('num', ['index' => $index, 'id' => '1', 'path' => 'allowed']);
+    $authorized = $lookup();
+    $read($authorized, [999], 'original lookup');
+    $read($lookup(), [999], 'warm lookup', true);
+    $write('update-lookup');
+    $read($authorized, [1000, 1001], 'updated lookup');
+    $read($lookup(), [1000, 1001], 'new lookup reader', true);
+    $write('failed-invalidation');
+    $write('repair');
+    $read($authorized, [999], 'repaired lookup');
+    $read($lookup(), [999], 'warm repaired lookup', true);
+    echo "Writer cache outage and separate Redis repair process OK\n";
+    echo "Cross-process alias mapping, searchable physical writes, wildcard rollover and terms lookup OK\n";
 } finally {
     foreach ($workers as $process) {
         if ($process->isRunning()) {
@@ -177,8 +297,10 @@ try {
         }
     }
     try {
-        if ($created) {
-            $indices->delete($index);
+        foreach (array_reverse($created) as $target) {
+            if ($indices->exists($target)) {
+                $indices->delete($target);
+            }
         }
     } finally {
         // 只清理本次随机前缀，不刷新 Redis 数据库。

@@ -51,11 +51,25 @@ final class WriteCacheInvalidator
 
     public static function invalidateFor(DocumentClientInterface|IndexClientInterface $client, string ...$targets): void
     {
+        self::clearTargets($client, false, $targets);
+    }
+
+    /** 索引、映射及别名管理改变查询依赖。单独轮换元数据版本，避免文档写入引发跨进程映射重载。 */
+    public static function metadataChanged(IndexClientInterface $client, string ...$targets): void
+    {
+        self::clearTargets($client, true, $targets);
+    }
+
+    private static function clearTargets(DocumentClientInterface|IndexClientInterface $client, bool $metadata, array $targets): void
+    {
         $cache = ClientCache::resolve($client);
         foreach (array_unique($targets) as $target) {
             QueryBuilder::clearMappingCache($target);
             if ($cache !== null) {
-                QueryBuilder::clearIndexCacheIn($target, $cache);
+                if ($metadata) {
+                    QueryCacheManager::invalidate($target, QueryCacheManager::mappingKey($target), $cache, $client);
+                }
+                QueryBuilder::clearIndexCacheIn($target, $cache, $client);
             }
         }
     }

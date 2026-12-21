@@ -163,7 +163,7 @@ final class AliasManager
             $response = $this->client->updateAliases(['body' => ['actions' => $actions]]);
         } finally {
             // 部分失败或响应丢失时也可能已有动作生效。
-            WriteCacheInvalidator::invalidateFor($this->client, ...$targets);
+            WriteCacheInvalidator::metadataChanged($this->client, ...$targets);
         }
         if (($response['errors'] ?? false) !== false || ($response['acknowledged'] ?? null) !== true) {
             throw new RuntimeException('Alias update failed or was not acknowledged. Check the aliases before retrying.');

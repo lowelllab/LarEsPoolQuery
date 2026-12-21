@@ -548,21 +548,56 @@ $deleted = $docs->deleteByQuery($alias, $query, $options);
 
 ### 缓存与接入
 
-默认沿用 ES 的刷新策略。写入后即使已清除旧缓存，刷新前的搜索仍可能读到旧值并再次缓存，直到下一次失效或 TTL 到期。需要写后可搜时，可在 Laravel 管理器配置中选择刷新策略。
+**要求写后立即可搜的应用，建议在写入进程设置 `ES_WRITE_VISIBILITY=searchable`。** 沿用旧配置的应用仍为 `eventual`。该模式下写入成功与搜索可见有时间差，刷新前的搜索可能把旧记录重新缓存到下一次失效或 TTL 到期。
 
 | 环境变量 | 适用范围 | 可选值 |
 |---|---|---|
+| `ES_WRITE_VISIBILITY` | Laravel 容器解析的文档与批量管理器 | `eventual`（默认）、`searchable` |
 | `ES_WRITE_REFRESH` | 单文档和每一批 Bulk | `wait_for`、`true`、`false` |
 | `ES_BY_QUERY_REFRESH` | 按条件更新和删除 | `true`、`false` |
 
-两个变量默认均不设置。单次调用的 `['refresh' => false]` 等选项优先。手动构造可传 `new DocumentManager($client, defaultRefresh: 'wait_for', defaultByQueryRefresh: true)` 或 `new BulkManager($client, defaultRefresh: true)`。关闭自动刷新时，`wait_for` 可能持续阻塞，建议使用 `true`，或批后通过本包的 `IndexManager::refresh()` 统一刷新并再次失效缓存。
+两个刷新变量默认均不设置。`eventual` 下单次选项优先，批量导入也可在结束后调用本包的 `$indices->refresh($index)` 统一刷新并再次失效缓存。`searchable` 默认单条和每批 Bulk 使用 [`refresh=wait_for`](https://www.elastic.co/docs/reference/elasticsearch/rest-apis/refresh-parameter)，按条件更新和删除使用 `true`。配置或单次显式关闭刷新都会抛出 `InvalidArgumentException`。关闭索引自动刷新时请设置 `ES_WRITE_REFRESH=true`，避免 `wait_for` 持续等待。
 
-- `get()`、`paginate()` 与 `cursorPaginate()` 共用缓存策略。`short` / `hot` 为 60 秒，`medium` 为 300 秒，`long` / `cold` 为 3600 秒。`custom` 使用 `cacheTTL()` 指定的秒数。默认策略下简单查询使用基准 TTL 的 6 倍，复杂查询用基准 TTL。有效 TTL 已纳入第 5 版缓存键，旧键按原 TTL 过期。
+```php
+use Lowell\EsQueryBuilder\Document\BulkManager;
+use Lowell\EsQueryBuilder\Document\DocumentManager;
+
+$docs = new DocumentManager($client, visibility: 'searchable');
+$bulk = new BulkManager($client, visibility: 'searchable');
+```
+
+管理器按每次响应失效缓存，Bulk 按分块生效。搜索可见性只涵盖 ES 已确认的成功项。多批操作不具备事务性，响应丢失、分片错误或缓存故障时仍需对账。刷新等待计入请求超时预算。
+
+#### 查询依赖
+
+- 结果缓存默认关闭。启用后解析最终搜索和计数请求中的 `terms lookup`，一起追踪主索引、外部名单及各自的物理来源。名单可用别名，读取其映射需要元数据权限。无法解析名单、明确使用 `skip_bootstrap` 的 lookup、动态索引、相对时间如 `now-1d/d`、随机评分及无法可靠分析的查询都会绕过结果缓存。该规则也适用于完整结果切片和分页。
+- 解析器只能看到请求内容。若相对时间或外部数据依赖隐藏在 ES 端过滤别名、lookup 文档值、脚本或宿主处理器中，请对相关查询使用 `withCache(false)` 或在依赖变更时显式失效。结果缓存不能代替授权校验。
+- 使用相同缓存仓库和前缀的进程可共享映射版本。通过本包修改索引、映射和别名后，其他进程会在新建构建器、空查询首次推断字段或构建缓存快照时重新检查版本。普通文档写入仅更新结果版本并清理当前进程的映射。已经按旧字段类型编译的条件不会被改写，映射变化后请用 `newQuery()` 重新添加条件。
+
+- `get()`、`paginate()` 与 `cursorPaginate()` 共用缓存策略。`short` / `hot` 为 60 秒，`medium` 为 300 秒，`long` / `cold` 为 3600 秒。`custom` 使用 `cacheTTL()` 指定的秒数。默认策略下简单查询使用基准 TTL 的 6 倍，复杂查询用基准 TTL。第 6 版缓存键包含有效 TTL 和依赖版本，旧键按原 TTL 过期。
 - 单独淘汰索引版本键后，首次读取或失效都会生成新的随机版本。Redis 通过 Lua 原子初始化和递增，其他支持锁的存储在锁内复查版本。结果缓存取得锁后复查，等待耗尽时直接查 ES 且不覆盖持锁者的数据。默认最多等待 3 轮，初始 200 毫秒，逐轮翻倍，单轮上限 1 秒。可配置 `ES_CACHE_RETRY_MAX`、`ES_CACHE_RETRY_DELAY`（微秒）。
-- 多进程部署建议使用同一 Redis 缓存和锁连接。缓存驱动不支持锁、版本读取失败或缓存不可用时直接查询 ES。缓存写入失败不会重放搜索。写入期间若缓存失效失败，会尝试记录告警，恢复后应主动调用 `clearIndexCache()`。搜索超时、分片失败和部分响应会报错，不写入缓存。
-- 写入后管理器会清理进程内 mapping 并更新 Laravel 查询缓存版本。别名查询还会跟踪 mapping 返回的物理索引版本。需要立即通过搜索读到结果时，单条和批量写入可用 [`refresh=wait_for`](https://www.elastic.co/docs/reference/elasticsearch/rest-apis/refresh-parameter)，或在整批导入后调用 `$indices->refresh($index)`。
-- 按条件写入和刷新通过索引元数据解析别名。缺少元数据读取权限时只能保证请求名失效。使用原生客户端、跳过 mapping 加载或在包外切换别名时，请对相关名称调用 `QueryBuilder::clearIndexCache($name)` 和 `QueryBuilder::clearMappingCache($name)`。常驻进程在其他进程切换映射后也要重新加载 mapping。
+- 多进程部署建议使用同一 Redis 缓存和锁连接。缓存驱动不支持锁、版本读取失败或缓存不可用时直接查询 ES。缓存写入失败不会重放搜索。搜索超时、分片失败和部分响应会报错，不写入缓存。
+- 按条件写入和刷新通过索引元数据解析别名。缺少元数据读取权限时只能保证请求名失效。使用原生客户端、跳过映射加载或在包外切换别名时，请对相关名称调用 `QueryBuilder::clearIndexCache($name)` 和 `QueryBuilder::clearMappingCache($name)`。跳过映射加载时须显式覆盖读别名及物理写入目标。
 - 工厂创建的适配器可直接传给四个管理器的构造函数。`EsClientInterface` 保持原样。自定义只读客户端可继续用于查询，需要写入时可在 Laravel 中另行绑定 `Contracts\DocumentClientInterface` 和 `Contracts\IndexClientInterface`。
+
+#### 缓存失效失败与补偿
+
+管理器在更新版本失败后尝试删除版本键。若删除也失败，本进程会标记该缓存仓库的待补偿键，再次读取前先尝试恢复，仍失败就直接查询 ES。进程退出会丢失本地标记，其他进程也无法看到该标记。需要跨进程恢复的应用，请把目标名交给独立于故障缓存的持久化队列，恢复期间关闭相关查询的结果缓存。
+
+```php
+use Lowell\EsQueryBuilder\Cache\ClientCache;
+use Lowell\EsQueryBuilder\Query\QueryBuilder;
+
+// 在写入客户端上注册。$enqueue 是宿主提供的持久化回调，按连接和目标名去重。
+ClientCache::onInvalidationFailure($client, static function (string $target) use ($enqueue): void {
+    $enqueue($target);
+});
+
+// 在补偿进程中使用同一缓存仓库和前缀。返回 false 时保留任务稍后重试。
+$repaired = QueryBuilder::retryCacheInvalidation($client, $target);
+```
+
+补偿只处理缓存版本及本地映射，不重新发送写请求。回调失败不会改变 ES 写入结果，宿主应自行监控入队失败。监控事件不含目标名或原始异常。
 
 ## 使用边界（摘要）
 
@@ -628,7 +663,8 @@ $client->info();
 | `type` | 如何解读 |
 |---|---|
 | `request` | 每次适配器调用汇总一条。`operation` 是方法名，`outcome` 为 `success`、`partial` 或 `failure`。`duration_ms` 含节点选择与重试，`took_ms` 和 `failed_shards` 来自 ES 响应，缺失时为 `null`。慢请求、部分结果和失败以 `warning` 记录，其余为 `info` |
-| `cache` | `cache.get` 和 `cache.paginate` 分别记录命中 `hit`、未命中 `miss`、等待 `wait`、回源 `fallback` 或错误 `error`。等待事件包含 `wait_ms` 和 `wait_attempts`。一次等待后可能另有命中或回源事件 |
+| `cache` | `cache.get` 和 `cache.paginate` 记录 `hit`、`miss`、`wait`、`fallback`、`error` 或主动绕过 `bypass`。等待事件包含 `wait_ms` 和 `wait_attempts`。绕过时 `reason` 表示 `dynamic_index`、`relative_time`、`dynamic_query` 或 `unresolved_lookup` |
+| `cache` | `cache.invalidate` 版本更新失败时发送 `error`，`error_type` 区分 `index_version` 和 `mapping_version`。随后 `recovered` 表示已通过淘汰旧版本完成补偿，`pending` 表示仍待补偿 |
 | `query` | 查询层使用兼容性降级时记录 `fallback` 及 `error_type`。分页超出窗口且允许缩小时记录 `query.paginate` 的 `clamped` |
 
 请求事件还包括最后一次 HTTP 状态 `status`、发送次数 `attempts`、实际重试次数 `retries`、最近一次重试原因 `retry_reason`、探测次数 `probes`、探测失败数 `failed_probes` 和 `budget_exhausted`。例如 `outcome=success` 且 `retry_reason=timeout` 表示超时后恢复。统计 ES 调用量时只计 `request`，缓存命中无需再发搜索请求。

@@ -69,7 +69,7 @@ final class Telemetry
         }
         $type = str_starts_with($operation, 'cache.') ? 'cache' : 'query';
         $event = compact('type', 'operation', 'outcome');
-        foreach (['wait_ms', 'wait_attempts', 'error_type'] as $name) {
+        foreach (['wait_ms', 'wait_attempts', 'error_type', 'reason'] as $name) {
             if (isset($metrics[$name]) && is_scalar($metrics[$name])) {
                 $event[$name] = $metrics[$name];
             }

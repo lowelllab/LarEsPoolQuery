@@ -3,6 +3,10 @@
 namespace Lowell\EsQueryBuilder\Query;
 
 use InvalidArgumentException;
+use Lowell\EsQueryBuilder\Cache\CacheUnavailable;
+use Lowell\EsQueryBuilder\Cache\ClientCache;
+use Lowell\EsQueryBuilder\Cache\QueryCacheManager;
+use Lowell\EsQueryBuilder\Cache\QueryDependencies;
 use Throwable;
 use WeakMap;
 
@@ -25,17 +29,23 @@ trait FieldMapping
     /**
      * 客户端释放时一并释放 mapping，避免常驻进程积累临时客户端的映射。
      *
-     * @var WeakMap<object, array<string, array{index: string, mappings: array, analyzers: array, sources: list<string>, conflicts: array}>>|null
+     * @var WeakMap<object, array<string, array{index: string, generation: ?int, mappings: array, analyzers: array, sources: list<string>, conflicts: array}>>|null
      */
     protected static $mappingCache = null;
     private static int $mappingRevision = 0;
     private ?int $loadedMappingRevision = null;
+    private ?int $mappingGeneration = null;
 
     /** 旧实例按需重新访问共享缓存，未失效的条目不会重新请求 ES。 */
     private function refreshInvalidatedMapping(): void
     {
-        if (!$this->config['skip_bootstrap'] && $this->loadedMappingRevision !== null
-            && $this->loadedMappingRevision !== self::$mappingRevision) {
+        if ($this->config['skip_bootstrap'] || $this->loadedMappingRevision === null) {
+            return;
+        }
+        // 复用未附加条件的构建器时，首次推断前检查跨进程变更。避免每个 where 都访问 Redis。
+        if ($this->loadedMappingRevision !== self::$mappingRevision
+            || (($this->mappingGeneration !== null || $this->mappingSources)
+                && QueryDependencies::singleIndex($this->index) && !array_filter($this->dsl['query']['bool'] ?? []))) {
             $this->bootstrapFieldMapping();
         }
     }
@@ -45,23 +55,43 @@ trait FieldMapping
      */
     protected function bootstrapFieldMapping(): void
     {
+        $cache = $this->activeCache ?? ClientCache::resolve($this->client);
+        $generation = null;
+        $reusable = QueryDependencies::singleIndex($this->index);
+        if ($reusable && $cache !== null) {
+            try {
+                $generation = QueryCacheManager::mappingVersion($this->index, $cache, $this->useCache);
+            } catch (CacheUnavailable $error) {
+                if ($this->activeCache !== null) {
+                    throw $error;
+                }
+                // 元数据版本不可读时仍允许直接查询，但不能沿用或发布未经确认的进程映射。
+                $reusable = false;
+            }
+        }
         self::$mappingCache ??= new WeakMap();
         $key = $this->cacheScopeKey() . ':' . $this->index;
         $entry = self::$mappingCache[$this->client][$key] ?? null;
-        if ($entry !== null) {
+        if ($reusable && $entry !== null && $entry['generation'] === $generation) {
             $this->esFieldMapping = $entry['mappings'];
             $this->fieldAnalyzers = $entry['analyzers'];
             $this->mappingSources = $entry['sources'];
             $this->mappingConflicts = $entry['conflicts'];
+            $this->mappingGeneration = $generation;
             $this->loadedMappingRevision = self::$mappingRevision;
             return;
         }
 
         $this->loadFieldMapping($this->client->getMapping(['index' => $this->index]));
+        $this->mappingGeneration = $generation;
         $this->loadedMappingRevision = self::$mappingRevision;
+        if (!$reusable) {
+            return;
+        }
         self::$mappingCache[$this->client] ??= [];
         self::$mappingCache[$this->client][$key] = [
             'index' => $this->index,
+            'generation' => $generation,
             'mappings' => $this->esFieldMapping,
             'analyzers' => $this->fieldAnalyzers,
             'sources' => $this->mappingSources,
@@ -92,6 +122,7 @@ trait FieldMapping
      */
     protected function reloadFieldMapping(): void
     {
+        $this->mappingGeneration = null;
         $this->loadedMappingRevision = null;
         $this->esFieldMapping = [];
         $this->fieldAnalyzers = [];
@@ -371,6 +402,7 @@ trait FieldMapping
      */
     public function loadFieldMapping(array $mapping): self
     {
+        $this->mappingGeneration = null;
         $this->loadedMappingRevision = null;
         // ES 没有保证响应顺序。同一字段以稳定顺序记录元数据，再合并各索引独有的字段。
         ksort($mapping, SORT_STRING);

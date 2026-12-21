@@ -16,12 +16,15 @@ final class DocumentManager
     private const WRITE = ['routing', 'refresh', 'timeout', 'wait_for_active_shards'];
     private const CONCURRENCY = ['if_seq_no', 'if_primary_term'];
     private const READ = ['routing', 'preference', 'realtime'];
+    private readonly WriteVisibility $visibility;
 
     public function __construct(
         private readonly DocumentClientInterface $client,
-        private readonly bool|string|null $defaultRefresh = null,
-        private readonly bool|string|null $defaultByQueryRefresh = null,
+        bool|string|null $defaultRefresh = null,
+        bool|string|null $defaultByQueryRefresh = null,
+        string $visibility = 'eventual',
     ) {
+        $this->visibility = new WriteVisibility($visibility, $defaultRefresh, $defaultByQueryRefresh);
     }
 
     public function exists(string $index, string|int $id, array $options = []): bool
@@ -40,7 +43,7 @@ final class DocumentManager
     {
         WriteGuard::document($document);
         $params = $this->target($index, $id)
-            + WriteGuard::options($options, [...self::WRITE, 'pipeline'], $this->defaultRefresh);
+            + $this->visibility->options($options, [...self::WRITE, 'pipeline']);
         $params['body'] = $document;
         return $this->write($index, fn () => $this->client->create($params));
     }
@@ -58,7 +61,7 @@ final class DocumentManager
         if ($id !== null) {
             $allowed = [...$allowed, ...self::CONCURRENCY];
         }
-        $params += WriteGuard::options($options, $allowed, $this->defaultRefresh);
+        $params += $this->visibility->options($options, $allowed);
         return $this->write($index, fn () => $this->client->index($params));
     }
 
@@ -77,7 +80,7 @@ final class DocumentManager
     public function delete(string $index, string|int $id, array $options = []): array
     {
         $params = $this->target($index, $id)
-            + WriteGuard::options($options, [...self::WRITE, ...self::CONCURRENCY], $this->defaultRefresh);
+            + $this->visibility->options($options, [...self::WRITE, ...self::CONCURRENCY]);
         return $this->write($index, fn () => $this->client->delete($params));
     }
 
@@ -113,7 +116,7 @@ final class DocumentManager
         if (!$upsert) {
             $allowed = [...$allowed, ...self::CONCURRENCY];
         }
-        $params += WriteGuard::options($options, $allowed, $this->defaultRefresh);
+        $params += $this->visibility->options($options, $allowed);
         $params['body'] = ['doc' => $changes];
         if ($upsert) {
             $params['body']['doc_as_upsert'] = true;
@@ -139,15 +142,11 @@ final class DocumentManager
     {
         WriteGuard::target($index);
         WriteGuard::query($query);
-        // 按条件写入只支持布尔值，不能沿用普通写入的 wait_for。
-        $options = WriteGuard::options(
+        $options = $this->visibility->options(
             $options,
             [...self::WRITE, 'conflicts', 'max_docs', 'requests_per_second'],
-            $this->defaultByQueryRefresh,
+            byQuery: true,
         );
-        if (($options['refresh'] ?? null) === 'wait_for') {
-            throw new InvalidArgumentException('By-query refresh only accepts true or false.');
-        }
         if (!in_array($options['conflicts'] ?? 'abort', ['abort', 'proceed'], true)) {
             throw new InvalidArgumentException('conflicts must be abort or proceed.');
         }

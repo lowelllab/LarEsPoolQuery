@@ -6,6 +6,7 @@ use Illuminate\Contracts\Cache\Repository;
 use Illuminate\Support\Collection;
 use Lowell\EsQueryBuilder\Observability\Telemetry;
 use ReflectionMethod;
+use Throwable;
 
 /** @internal 将当前构建器的查询状态转换为缓存键和缓存策略。 */
 trait CachesQueries
@@ -132,12 +133,22 @@ trait CachesQueries
         if ($identity === null) {
             return $fallback();
         }
+        $dependencies = QueryDependencies::analyze($requests);
+        $reason = $dependencies['bypass'];
+        if ($reason === null && $dependencies['indices'] && $this->config['skip_bootstrap']) {
+            // 无法知道 lookup 名是否指向其他物理索引。
+            $reason = 'unresolved_lookup';
+        }
+        if ($reason !== null) {
+            $this->cacheSignal(isset($requests['count']), 'bypass', ['reason' => $reason]);
+            return $fallback();
+        }
 
         $previous = $this->cacheSnapshot;
         $previousCache = $this->activeCache;
         try {
             $this->activeCache = ClientCache::resolve($this->client) ?? throw new CacheUnavailable('No cache repository.');
-            $this->cacheSnapshot = $this->cacheKeyData($requests, $identity);
+            $this->cacheSnapshot = $this->cacheKeyData($requests, $identity, $dependencies['indices']);
             return $callback();
         } catch (CacheUnavailable) {
             $this->cacheSignal(isset($requests['count']), 'error');
@@ -237,11 +248,12 @@ trait CachesQueries
     }
 
     /** 缓存身份取决于子类处理后的请求，含 routing、动态过滤及分页计数请求。 */
-    private function cacheKeyData(array $requests, ?string $identity = null): array
+    private function cacheKeyData(array $requests, ?string $identity = null, ?array $lookupIndices = null): array
     {
+        $lookupIndices ??= QueryDependencies::analyze($requests)['indices'];
         $data = [
             // 不同有效期不能共享同一条目，避免短时策略读到尚未过期的长时缓存。
-            'schema' => 5,
+            'schema' => 6,
             'ttl' => $this->determineCacheTTL(),
             'result_policy' => $identity ?? $this->resultCacheIdentity(),
             'scope' => $this->cacheScopeKey(),
@@ -253,14 +265,35 @@ trait CachesQueries
         // 物理索引名也可能已被复用为别名。共享映射失效后按当前绑定计算缓存键。
         if (empty($this->config['skip_bootstrap'])) {
             $this->bootstrapFieldMapping();
+            $data['mapping_versions'][$this->index] = $this->mappingGeneration;
         }
         $sources = $this->mappingSources;
+        $targets = $lookupIndices;
         foreach ($requests as $params) {
             // 子类也可能根据租户改写实际索引，写后失效必须覆盖该目标。
             foreach ((array) ($params['index'] ?? []) as $target) {
                 if (is_string($target) && $target !== $this->index) {
-                    $sources[] = $target;
+                    $targets[] = $target;
                 }
+            }
+        }
+        foreach (array_unique($targets) as $target) {
+            if ($target === $this->index) {
+                continue;
+            }
+            $sources[] = $target;
+            if (!$this->config['skip_bootstrap']) {
+                // lookup 和改写后的目标也可以是别名。只在映射代次变化时解析其物理来源。
+                $dependency = clone $this;
+                $dependency->index = $target;
+                try {
+                    $dependency->bootstrapFieldMapping();
+                } catch (Throwable $error) {
+                    // 仅有搜索权限时仍可执行原请求，不缓存缺少来源的结果。
+                    throw new CacheUnavailable('Cannot resolve cache dependency.', 0, $error);
+                }
+                $data['mapping_versions'][$target] = $dependency->mappingGeneration;
+                array_push($sources, ...$dependency->mappingSources);
             }
         }
         foreach (array_unique($sources) as $index) {
@@ -313,14 +346,28 @@ trait CachesQueries
     public static function clearIndexCache(string $index)
     {
         foreach (ClientCache::all() as $cache) {
+            QueryCacheManager::invalidate($index, QueryCacheManager::mappingKey($index), $cache);
             self::clearIndexCacheIn($index, $cache);
         }
     }
 
-    /** @internal 管理器写入只失效对应客户端使用的缓存。 */
-    public static function clearIndexCacheIn(string $index, Repository $cache): void
+    /** 供持久化补偿任务使用。只轮换指定客户端的版本，不重放 ES 写入，不再触发入队回调。 */
+    public static function retryCacheInvalidation(object $client, string $index): bool
     {
-        QueryCacheManager::invalidate($index, self::indexCacheVersionKey($index), $cache);
+        $cache = ClientCache::resolve($client);
+        if ($cache === null) {
+            return false;
+        }
+        self::clearMappingCache($index);
+        $mapping = QueryCacheManager::invalidate($index, QueryCacheManager::mappingKey($index), $cache);
+        $result = QueryCacheManager::invalidate($index, self::indexCacheVersionKey($index), $cache);
+        return $mapping && $result;
+    }
+
+    /** @internal 管理器写入只失效对应客户端使用的缓存。 */
+    public static function clearIndexCacheIn(string $index, Repository $cache, ?object $client = null): void
+    {
+        QueryCacheManager::invalidate($index, self::indexCacheVersionKey($index), $cache, $client);
     }
 
     /**
