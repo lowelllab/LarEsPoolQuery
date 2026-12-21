@@ -22,6 +22,8 @@ return [
         'observability' => [
             // 默认关闭。绑定 TelemetryObserver 后自动开启，显式 false 可统一停用。
             'enabled' => env('ES_OBSERVABILITY_ENABLED'),
+            // 额外分析每次 search/count 的 DSL，需同时启用观测。
+            'dsl_metrics' => env('ES_DSL_METRICS', false),
             'slow_ms' => env('ES_SLOW_REQUEST_MS', 1000),
         ],
 
@@ -68,6 +70,10 @@ return [
         'expected_version' => env('ES_EXPECTED_VERSION', null),
         // 秒。默认仅工厂连接复用 30 秒。0 强制每次构造都探测，临时客户端需显式开启。
         'server_info_ttl' => env('ES_SERVER_INFO_TTL'),
+        // 每个客户端的进程内 LRU 容量，Mapping 按作用域和索引分别计数。容量或秒数为 0 时禁用对应复用。
+        'server_info_cache_max_entries' => env('ES_SERVER_INFO_CACHE_MAX_ENTRIES', 32),
+        'mapping_cache_max_entries' => env('ES_MAPPING_CACHE_MAX_ENTRIES', 64),
+        'mapping_cache_ttl' => env('ES_MAPPING_CACHE_TTL', 300),
         // 跳过构造时的 info + getMapping 往返（子查询自动开启；宿主一般保持 false）
         'skip_bootstrap' => filter_var(env('ES_SKIP_BOOTSTRAP', false), FILTER_VALIDATE_BOOLEAN),
         // like/wildcard 打在 text 的 keyword 子字段上（analyzed text 上的 wildcard 基本无效）

@@ -122,6 +122,37 @@ final class QueryOptimizationTest extends TestCase
         }
     }
 
+    public function test_nested_metrics_match_the_executed_search_count_and_each_pit_page(): void
+    {
+        $query = $this->query()->whereAttributes(['color' => ['v001', 'v002'], 'material' => ['wood']])
+            ->orderBy('id')->withCache();
+        $previous = Telemetry::forClient($this->client);
+        $events = [];
+        Telemetry::register($this->client, [
+            'dsl_metrics' => true,
+            'observer' => static function (array $event) use (&$events): void {
+                if ($event['type'] === 'request' && in_array($event['operation'], ['search', 'count'], true)) {
+                    $events[] = $event;
+                }
+            },
+        ]);
+        try {
+            $stats = $query->queryStats();
+            $this->assertSame([1, 4], $query->get()->pluck('id')->all());
+            $this->assertSame([1, 4], $query->get()->pluck('id')->all());
+            $this->assertSame(2, $query->count());
+            $this->assertSame([1, 4], array_column(iterator_to_array($query->pitIterator(1)), 'id'));
+            $this->assertSame(['search', 'count', 'search', 'search', 'search'], array_column($events, 'operation'));
+            $this->assertSame($stats['optimized_bytes'], $events[0]['dsl_bytes']);
+            $this->assertGreaterThan($events[0]['dsl_bytes'], $events[2]['dsl_bytes']);
+            $this->assertSame([2, 2, 2, 2, 2], array_column($events, 'nested_count'));
+            $this->assertSame(array_fill(0, 5, $stats['max_depth']), array_column($events, 'max_depth'));
+            $this->assertStringNotContainsString($this->index, serialize($events));
+        } finally {
+            Telemetry::register($this->client, $previous);
+        }
+    }
+
     public function test_terms_limits_cover_nested_and_top_level_values_before_pagination(): void
     {
         $build = fn (int $total) => (new QueryBuilder($this->client, $this->index, [

@@ -23,12 +23,12 @@ trait MonitorsRequests
         return $this->client;
     }
 
-    private function execute(string $operation, callable $request): array|bool
+    private function execute(string $operation, callable $request, mixed $queryBody = null): array|bool
     {
         try {
             return $this->monitor === null
                 ? $request()
-                : $this->monitor->run($operation, $request, Telemetry::forClient($this));
+                : $this->monitor->run($operation, $request, Telemetry::forClient($this), $queryBody);
         } finally {
             // 7.17 只在收到正常响应时复位计数。失败的请求不得消耗后续读取的重试额度。
             if ($this->client instanceof LegacyClient && isset($this->client->transport->retryAttempts)) {

@@ -202,6 +202,11 @@ jobs:
       - name: Long-running Laravel application
         run: php scripts/check-long-running.php 500
 
+      - name: Metadata limits and long-running Laravel Redis queue worker
+        run: |
+          php scripts/check-metadata-cache.php
+          php scripts/check-queue-worker.php
+
       - name: Independent Composer consumer with live Elasticsearch
         run: sh scripts/check-consumer.sh '${{ matrix.es-client }}' '${{ matrix.illuminate }}' --live
 

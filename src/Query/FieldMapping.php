@@ -5,8 +5,11 @@ namespace Lowell\EsQueryBuilder\Query;
 use InvalidArgumentException;
 use Lowell\EsQueryBuilder\Cache\CacheUnavailable;
 use Lowell\EsQueryBuilder\Cache\ClientCache;
+use Lowell\EsQueryBuilder\Cache\MetadataCache;
 use Lowell\EsQueryBuilder\Cache\QueryCacheManager;
 use Lowell\EsQueryBuilder\Cache\QueryDependencies;
+use Lowell\EsQueryBuilder\Cache\ServerInfoCache;
+use Lowell\EsQueryBuilder\Contracts\EsClientInterface;
 use Throwable;
 use WeakMap;
 
@@ -26,15 +29,12 @@ trait FieldMapping
     /** @var array<string, array{type?:true, keyword?:true}> 仅记录影响字段推断的差异。 */
     private array $mappingConflicts = [];
 
-    /**
-     * 客户端释放时一并释放 mapping，避免常驻进程积累临时客户端的映射。
-     *
-     * @var WeakMap<object, array<string, array{index: string, generation: ?int, mappings: array, analyzers: array, sources: list<string>, conflicts: array}>>|null
-     */
+    /** @var WeakMap<EsClientInterface, MetadataCache>|null */
     protected static $mappingCache = null;
     private static int $mappingRevision = 0;
     private ?int $loadedMappingRevision = null;
     private ?int $mappingGeneration = null;
+    private float $mappingExpires = INF;
     /** 自动加载未成功时保留重试标志，与主动跳过引导、手动映射区分。 */
     private bool $mappingRetryPending = false;
 
@@ -51,9 +51,11 @@ trait FieldMapping
         }
         // 复用未附加条件的构建器时，首次推断前检查跨进程变更。避免每个 where 都访问 Redis。
         // 此处重试仍失败就向调用方抛出，不能把未知字段当作 text 编译条件。
+        $checkGeneration = ($this->mappingGeneration !== null || $this->mappingSources)
+            && QueryDependencies::singleIndex($this->index);
+        $refresh = $checkGeneration || hrtime(true) / 1e9 >= $this->mappingExpires;
         if ($this->loadedMappingRevision !== self::$mappingRevision
-            || (($this->mappingGeneration !== null || $this->mappingSources)
-                && QueryDependencies::singleIndex($this->index) && !array_filter($this->dsl['query']['bool'] ?? []))) {
+            || ($refresh && !array_filter($this->dsl['query']['bool'] ?? []))) {
             $this->bootstrapFieldMapping();
         }
     }
@@ -76,6 +78,7 @@ trait FieldMapping
 
     private function resolveFieldMapping(): void
     {
+        $revision = self::$mappingRevision;
         $cache = $this->activeCache ?? ClientCache::resolve($this->client);
         $generation = null;
         $reusable = QueryDependencies::singleIndex($this->index);
@@ -90,22 +93,26 @@ trait FieldMapping
                 $reusable = false;
             }
         }
-        self::$mappingCache ??= new WeakMap();
-        $key = $this->cacheScopeKey() . ':' . $this->index;
-        $entry = self::$mappingCache[$this->client][$key] ?? null;
-        if ($reusable && $entry !== null && $entry['generation'] === $generation) {
-            $this->esFieldMapping = $entry['mappings'];
-            $this->fieldAnalyzers = $entry['analyzers'];
-            $this->mappingSources = $entry['sources'];
-            $this->mappingConflicts = $entry['conflicts'];
-            $this->mappingGeneration = $generation;
-            $this->loadedMappingRevision = self::$mappingRevision;
-            $this->mappingRetryPending = false;
-            return;
-        }
-
         try {
-            $this->loadFieldMapping($this->client->getMapping(['index' => $this->index]));
+            if ($reusable && $revision === self::$mappingRevision) {
+                self::$mappingCache ??= new WeakMap();
+                $local = self::$mappingCache[$this->client] ??= new MetadataCache();
+                $result = $local->remember(
+                    $this->cacheScopeKey() . ':' . $this->index,
+                    $this->config['mapping_cache_max_entries'],
+                    $this->config['mapping_cache_ttl'],
+                    $this->fetchMapping(...),
+                    $generation,
+                );
+                $entry = $result['value'];
+                $this->esFieldMapping = $entry['mappings'];
+                $this->fieldAnalyzers = $entry['analyzers'];
+                $this->mappingSources = $entry['sources'];
+                $this->mappingConflicts = $entry['conflicts'];
+                $this->mappingExpires = $result['expires'];
+            } else {
+                $this->fetchMapping();
+            }
         } catch (Throwable $error) {
             $this->resetFieldMapping();
             $this->mappingRetryPending = true;
@@ -116,18 +123,28 @@ trait FieldMapping
             throw $error;
         }
         $this->mappingGeneration = $generation;
-        $this->loadedMappingRevision = self::$mappingRevision;
-        if (!$reusable) {
-            return;
-        }
-        self::$mappingCache[$this->client] ??= [];
-        self::$mappingCache[$this->client][$key] = [
+        $this->loadedMappingRevision = $revision;
+        $this->mappingRetryPending = false;
+    }
+
+    private function fetchMapping(): array
+    {
+        $this->loadFieldMapping($this->client->getMapping(['index' => $this->index]));
+        return [
             'index' => $this->index,
-            'generation' => $generation,
             'mappings' => $this->esFieldMapping,
             'analyzers' => $this->fieldAnalyzers,
             'sources' => $this->mappingSources,
             'conflicts' => $this->mappingConflicts,
+        ];
+    }
+
+    /** 当前进程中该客户端的累计计数，不触发 ES 请求，不暴露索引、凭据或作用域。 */
+    public static function metadataCacheStats(EsClientInterface $client): array
+    {
+        return [
+            'server_info' => ServerInfoCache::stats($client),
+            'mapping' => (self::$mappingCache[$client] ?? new MetadataCache())->stats(),
         ];
     }
 
@@ -137,21 +154,18 @@ trait FieldMapping
     public static function clearMappingCache(?string $index = null): void
     {
         ++self::$mappingRevision;
-        if ($index === null) {
-            self::$mappingCache = null;
-            return;
-        }
         // 原有静态 API 只有索引名。跨作用域清理同名索引及其别名，不能遗漏写后失效。
-        foreach (self::$mappingCache ?? [] as $client => $entries) {
-            self::$mappingCache[$client] = array_filter($entries, static fn ($entry) =>
-                $entry['index'] !== $index && !in_array($index, $entry['sources'], true)
-            );
+        $matches = $index === null ? null : static fn ($entry) =>
+            $entry['index'] === $index || in_array($index, $entry['sources'], true);
+        foreach (self::$mappingCache ?? [] as $local) {
+            $local->invalidate($matches);
         }
     }
 
     private function copyFieldMappingFrom(self $source): void
     {
         $this->mappingGeneration = $source->mappingGeneration;
+        $this->mappingExpires = $source->mappingExpires;
         $this->loadedMappingRevision = $source->loadedMappingRevision;
         $this->mappingRetryPending = $source->mappingRetryPending;
         $this->esFieldMapping = $source->esFieldMapping;
@@ -162,6 +176,7 @@ trait FieldMapping
 
     private function resetFieldMapping(): void
     {
+        $this->mappingExpires = INF;
         $this->mappingGeneration = null;
         $this->loadedMappingRevision = null;
         $this->mappingRetryPending = false;
@@ -457,6 +472,7 @@ trait FieldMapping
      */
     public function loadFieldMapping(array $mapping): self
     {
+        $this->mappingExpires = INF;
         $this->mappingGeneration = null;
         $this->loadedMappingRevision = null;
         // ES 没有保证响应顺序。同一字段以稳定顺序记录元数据，再合并各索引独有的字段。

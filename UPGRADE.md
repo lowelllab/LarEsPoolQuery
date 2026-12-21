@@ -11,6 +11,8 @@
 7. 使用 `cursorPaginate()` 或 `SearchAfterIterator` 的子类应保持 `processResults()` 输出的顺序、`_id` 和 `_sort`，可以过滤行和调整业务字段。PIT 每个命中仅允许返回零行或一行。游标分页的 `total()` 仍是 ES 端处理前的总数，请使用下一页链接判断结束。若已发布配置，可将 `'cursor_max_requests' => env('ES_CURSOR_MAX_REQUESTS', 100)` 合并到 `elasticsearch.query_builder`。
 8. `distinct()` 的总数会包含缺失组，仍按 `cardinality` 估算有值的组数。配合 `search_after` 时只按分组字段排序。需要其他排序时使用页码分页。
 9. JSON 中超出 PHP 整数范围的整数现在以十进制字符串交付。保留字符串类型，丢弃旧版本中已经舍入的浮点游标并重新开始遍历。自行包装 SDK 7 时，请在构建客户端之前设置 `->setSerializer(new \Lowell\EsQueryBuilder\Client\Elasticsearch7Serializer())`。详见[超大整数排序](README.md#超大整数排序)。
+10. 服务端信息默认从单个作用域改为每客户端最多 32 项，Mapping 默认最多 64 项并在 300 秒后按需刷新。已发布配置可按[元数据配置表](README.md#复用服务端信息)合并三项新配置。需要原有单作用域行为时设 `ES_SERVER_INFO_CACHE_MAX_ENTRIES=1`。按访问量和映射宽度评估额外探测，保留每个租户独立的 `cache_scope`。
+11. 如需上报嵌套规模，在 `elasticsearch.client.observability` 中加入 `'dsl_metrics' => env('ES_DSL_METRICS', false)`，并启用观测。升级后请重建配置缓存并重启常驻进程。
 
 ## 升级到 1.0.0
 

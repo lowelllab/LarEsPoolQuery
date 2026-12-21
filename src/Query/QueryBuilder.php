@@ -8,6 +8,7 @@ use Illuminate\Support\Facades\Log;
 use InvalidArgumentException;
 use Lowell\EsQueryBuilder\Advanced\Capabilities;
 use Lowell\EsQueryBuilder\Cache\CachesQueries;
+use Lowell\EsQueryBuilder\Cache\MetadataCache;
 use Lowell\EsQueryBuilder\Cache\ServerInfoCache;
 use Lowell\EsQueryBuilder\Client\EsClientFactory;
 use Lowell\EsQueryBuilder\Contracts\CapabilitiesInterface;
@@ -52,6 +53,9 @@ class QueryBuilder
         'force_minimum_should_match' => true,
         'expected_version' => null,
         'server_info_ttl' => null,
+        'server_info_cache_max_entries' => 32,
+        'mapping_cache_max_entries' => 64,
+        'mapping_cache_ttl' => 300,
     ];
 
     /** @var EsClientInterface */
@@ -90,6 +94,9 @@ class QueryBuilder
             $this->config['cursor_max_requests'], 'cursor_max_requests',
         );
         $this->config['server_info_ttl'] = ServerInfoCache::ttl($client, $this->config['server_info_ttl']);
+        foreach (['server_info_cache_max_entries', 'mapping_cache_max_entries', 'mapping_cache_ttl'] as $key) {
+            $this->config[$key] = MetadataCache::nonNegativeInt($this->config[$key], $key);
+        }
         $this->config['optimization'] = $this->optimizationOptions(
             $config['optimization'] ?? [],
             $host['optimization'] ?? [],
@@ -144,6 +151,7 @@ class QueryBuilder
         try {
             $info = ServerInfoCache::read(
                 $this->client, $this->config['cache_scope'], $this->config['server_info_ttl'], $force,
+                $this->config['server_info_cache_max_entries'],
             );
             $esVersion = $info['version']['number'];
             $this->serverInfo = $info;

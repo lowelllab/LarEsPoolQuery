@@ -108,9 +108,25 @@ $page = $query->withCache()->orderBy('id')->paginate(20);
 
 ### 复用服务端信息
 
-`EsClientFactory::fromConfig()` 创建的连接默认复用 `info()` 中的版本和集群 UUID 30 秒。相同进程、客户端实例和 `cache_scope` 下，新建构建器仍会加载或复用 mapping。每个客户端只保留最近一个作用域，切换凭据请创建新客户端。通过 `wrap()` 包装的连接和第三方客户端默认每次构造都探测。
+常驻进程可以复用一个客户端，每个任务按权限范围传入 `cache_scope` 并新建构建器。进程内的两类元数据分别按最近最少使用顺序淘汰，客户端释放时一起回收。切换凭据请创建新客户端。结果缓存关闭时，元数据仍可复用。
 
-- 通过 `query_builder.server_info_ttl`、`ES_SERVER_INFO_TTL` 或构造配置 `['server_info_ttl' => 15]` 设置秒数。`0` 关闭复用。只有收到有效版本和集群 UUID 才会复用，命中不会延长有效期。
+| `query_builder` 或构造参数 | 环境变量 | 默认值和范围 |
+|---|---|---|
+| `server_info_ttl` | `ES_SERVER_INFO_TTL` | 工厂连接 30 秒，`wrap()` 和第三方客户端 0 秒。仅复用有有效版本和集群 UUID 的响应 |
+| `server_info_cache_max_entries` | `ES_SERVER_INFO_CACHE_MAX_ENTRIES` | 每客户端 32 项，区分连接指纹和作用域 |
+| `mapping_cache_ttl` | `ES_MAPPING_CACHE_TTL` | 300 秒。过期后按需重新获取，手动载入的字段规则不受影响 |
+| `mapping_cache_max_entries` | `ES_MAPPING_CACHE_MAX_ENTRIES` | 每客户端 64 项，另区分集群 UUID 和索引名或别名 |
+
+以上设置接受非负整数。容量或 TTL 设为 `0` 时关闭对应的跨构建器复用。TTL 从请求开始计算，读取时取写入与当前配置中较短的期限，命中不续期。容量按每次访问的配置执行，同一客户端建议使用相同限额。宽映射可以调小容量，条目数不能直接换算成内存上限。跨进程版本校验与写后失效仍生效，已编译的条件不会自动改写。
+
+```php
+$stats = QueryBuilder::metadataCacheStats($client);
+$m = $stats['mapping']; // 另一项为 server_info
+$hitRate = $m['hits'] / max(1, $m['hits'] + $m['misses']);
+```
+
+统计只包含当前进程内该客户端的数值。可对两次采样求差，跟踪命中、未命中、容量淘汰 `evictions`、访问时过期 `expirations`、主动失效 `invalidations` 和禁用复用 `bypasses`。`entries` 是当前占用的槽位，包含加载中和未再次访问的过期条目。一个构建器可能多次检查元数据，实际 ES 请求次数请使用 `request` 事件统计。
+
 - `getHealth()` 表示上次检查结果。`checkESHealth()` 始终实时请求并刷新信息，失败时返回 `false`，清除该客户端的版本缓存，当前构建器绕过结果缓存。`skip_bootstrap` 还会跳过 mapping，普通查询请保持关闭。
 - 有效期内后台切换集群或滚动升级可能暂时无法被发现。需要即时感知时设置 `0`，切换后调用 `checkESHealth()` 并重新构造查询。常驻进程应复用客户端，每次请求新建构建器。`newQuery()` 和闭包继承现有上下文，不发起新的版本检查。
 
@@ -691,6 +707,10 @@ $client->info();
 | `cache` | `cache.invalidate` 版本更新失败时发送 `error`，`error_type` 区分 `index_version` 和 `mapping_version`。随后 `recovered` 表示已通过淘汰旧版本完成补偿，`pending` 表示仍待补偿 |
 | `query` | 查询层使用兼容性降级时记录 `fallback` 及 `error_type`。分页超出窗口且允许缩小时记录 `query.paginate` 的 `clamped` |
 
+打开观测后，可另外设置 `client.observability.dsl_metrics=true` 或 `ES_DSL_METRICS=true`。工厂客户端的 `search`、`count` 请求事件将附带 `nested_count`、`bool_count`、`leaf_count`、`max_depth`、`term_count`、`terms_count`、`terms_values`、`max_terms_values` 和 `dsl_bytes`。节点统计范围与 `queryStats()` 一致，字节数按该次调用最终 body 的紧凑 JSON 计算，包含运行时 PIT 游标。预览和结果缓存命中不会产生搜索事件，SDK 内部重试也不会重复计数。
+
+开启该选项后，超过已配置的复杂度上限时还会产生 `query.complexity` 事件，携带上述数值和 `warning_count`。`warn` 表示告警，`rejected` 表示拦截。阈值检查发生在读取结果缓存之前。DSL 监控需要额外遍历和编码，默认关闭。字符串请求体、含自定义对象或无法编码的请求体会省略规模指标。事件不包含查询内容。
+
 请求事件还包括最后一次 HTTP 状态 `status`、发送次数 `attempts`、实际重试次数 `retries`、最近一次重试原因 `retry_reason`、探测次数 `probes`、探测失败数 `failed_probes` 和 `budget_exhausted`。例如 `outcome=success` 且 `retry_reason=timeout` 表示超时后恢复。统计 ES 调用量时只计 `request`，缓存命中无需再发搜索请求。
 
 Bulk 每个请求按响应项统计 `bulk_succeeded`、`bulk_failed` 和 `bulk_failure_types`（按固定故障类别汇总）。删除缺失文档的子项 404 会计入 `not_found`，即使 HTTP 状态为 200 且顶层 `errors=false`。部分失败标为 `partial`，全部失败标为 `failure`。响应丢失或条目无法解析时不推算计数。
@@ -763,12 +783,14 @@ E2E 会在 `estest` 库创建 `esqb_product*` 表并写入 12 条商品，同步
 |---|---|
 | PHPStan | `sh scripts/check-phpstan.sh` 在安装 SDK 9.6 及开发依赖后检查 `src/`，等级 3 |
 | 独立应用 | `sh scripts/check-consumer.sh '8.19.*' 12 --live` 创建临时应用，通过 Composer 安装本包副本和指定 SDK、Illuminate，验证读写、缓存失效及分页。省略 `--live` 只验证安装和加载 |
-| 常驻进程 | `php scripts/check-long-running.php 500` 在同一个 Laravel 容器中模拟连续请求，检查两种作用域、别名切换、对象释放、缓存命中，报告预热后内存变化。需要开发依赖，未启动 Octane 或队列守护进程 |
+| 常驻进程 | `php scripts/check-long-running.php 500` 在同一个 Laravel 容器中模拟连续请求，检查两种作用域、别名切换、对象释放、缓存命中并报告内存变化 |
+| 元数据缓存 | `php scripts/check-metadata-cache.php` 分组验证固定、交替、不同租户、混合写入和宽映射。对照实际调用量、缓存统计、PHP 堆和可用时的 RSS，并验证外部字段变更后 TTL 生效 |
+| Laravel 队列 | `php scripts/check-queue-worker.php` 启动独立 Redis 队列 Worker，复用同一客户端处理 200 个任务，检查跨进程别名切换、租户文档 ID 和请求数。需要开发依赖、`proc_open`、`ext-redis`、`ES_TEST_REDIS_HOST`，端口 `ES_TEST_REDIS_PORT` 默认 6379 |
 | 三节点 TLS | `bash scripts/check-cluster.sh 8.19.0`，也可选择 `7.17.29` 或 `9.6.0`。依赖 Docker Compose v2 以上、Bash、OpenSSL，需预留三个 ES 节点的内存并允许下载镜像与 Composer 依赖 |
 
 独立应用的 `--live` 和常驻进程脚本读取进程环境变量 `ES_INTEGRATION=1`、`ES_HOSTS`、`ES_PASSWORD` 和可选 `ES_USERNAME`、`ES_TEST_SERVER_VERSION`、`ES_SSL_VERIFICATION`，仅在独立测试集群运行。每次创建随机测试索引并清理。常驻进程的内存读数用于跟踪趋势，生产环境还需使用实际工作进程和业务负载验证。
 
-[Production validation](https://github.com/lowelllab/LarEsPoolQuery/actions/workflows/production.yml) 每周一 UTC 03:23、发布材料或集群脚本更新时以及手动触发时运行。脚本创建隔离的三节点集群，不暴露宿主端口。临时 CA 分别签发节点证书，HTTP 和节点间通信均使用 TLS。验证错误主机名被拒绝、正常写入、节点实际停机后的读取重试、存活节点写入及故障节点重新加入后的数据，退出时删除本次 Compose 项目和数据卷。
+[Production validation](https://github.com/lowelllab/LarEsPoolQuery/actions/workflows/production.yml) 每周一 UTC 03:23、发布材料、集群脚本、客户端、观测或元数据缓存相关路径更新时以及手动触发时运行。脚本创建隔离的三节点集群，不暴露宿主端口。临时 CA 分别签发节点证书，HTTP 和节点间通信均使用 TLS。验证错误主机名被拒绝后，同一 SDK 连接池贯穿正常、单节点停机和恢复三个阶段，检查读取重试、恢复节点重新接收请求和三次写入的有序文档 ID。退出时删除本次 Compose 项目和数据卷。
 
 [Optional inference](https://github.com/lowelllab/LarEsPoolQuery/actions/workflows/inference.yml) 仅在 `master` 手动确认后运行，可能产生费用。为 `inference-test` 环境设置 `INFERENCE_ES_URL`（单个 HTTPS 测试节点）、`INFERENCE_ES_USERNAME`、`INFERENCE_ES_PASSWORD` 和 `INFERENCE_ENDPOINT_ID`，并选择匹配的 SDK。必须使用专用测试集群，测试将写入固定示例并删除临时索引。端点缺失或能力不支持时任务会失败。普通 CI 不调用外部推理服务。
 

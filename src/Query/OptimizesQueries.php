@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Lowell\EsQueryBuilder\Query;
 
 use InvalidArgumentException;
+use Lowell\EsQueryBuilder\Observability\Telemetry;
 use Lowell\EsQueryBuilder\Query\Optimization\DslOptimizer;
 use Lowell\EsQueryBuilder\Query\Optimization\QueryComplexityAnalyzer;
 
@@ -128,9 +129,12 @@ trait OptimizesQueries
         $limits = $options['complexity'];
         // 默认无阈值，避免每次查询都多一次遍历和 JSON 编码。
         if (QueryComplexityAnalyzer::hasLimits($limits)) {
-            $warnings = QueryComplexityAnalyzer::analyze($body, $body, $limits)['warnings'];
+            $stats = QueryComplexityAnalyzer::analyze($body, $body, $limits);
+            $warnings = $stats['warnings'];
             if ($warnings) {
-                if (($limits['mode'] ?? 'warn') === 'throw') {
+                $rejected = ($limits['mode'] ?? 'warn') === 'throw';
+                Telemetry::forClient($this->client)->complexity($stats, $rejected);
+                if ($rejected) {
                     throw new InvalidArgumentException('ES query complexity limit exceeded: ' . implode(', ', $warnings));
                 }
                 $this->queryLog('warning', 'ES query complexity limit exceeded', ['warnings' => $warnings]);

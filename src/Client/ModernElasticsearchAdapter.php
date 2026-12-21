@@ -39,14 +39,14 @@ abstract class ModernElasticsearchAdapter implements EsClientInterface, Document
     public function search(array $params): array
     {
         if (isset($params['scroll'])) {
-            return $this->execute(__FUNCTION__, fn () => $this->sendOnce('search', $params));
+            return $this->execute(__FUNCTION__, fn () => $this->sendOnce('search', $params), $params['body'] ?? null);
         }
-        return $this->execute(__FUNCTION__, fn () => $this->toArray($this->client->search($params)));
+        return $this->execute(__FUNCTION__, fn () => $this->toArray($this->client->search($params)), $params['body'] ?? null);
     }
 
     public function count(array $params): array
     {
-        return $this->execute(__FUNCTION__, fn () => $this->toArray($this->client->count($params)));
+        return $this->execute(__FUNCTION__, fn () => $this->toArray($this->client->count($params)), $params['body'] ?? null);
     }
 
     public function get(array $params): array

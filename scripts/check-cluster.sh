@@ -21,8 +21,11 @@ trap cleanup EXIT
 "${compose[@]}" run --rm -T certs
 "${compose[@]}" up -d es1 es2 es3
 "${compose[@]}" run --rm -T consumer "$sdk" "$illuminate" --prepare /app
-"${compose[@]}" run --rm -T probe healthy
-"${compose[@]}" stop -t 25 es1
-"${compose[@]}" run --rm -T probe outage
-"${compose[@]}" start es1
-"${compose[@]}" run --rm -T probe recovered
+# 保持探针进程和 SDK 连接池存活。仅宿主操作固定的 Compose 服务，探针通过集群状态确认切换。
+"${compose[@]}" run --rm -T probe | while IFS= read -r line; do
+    printf '%s\n' "$line"
+    case "$line" in
+        'STOP es1')  "${compose[@]}" stop -t 25 es1 </dev/null ;;
+        'START es1') "${compose[@]}" start es1 </dev/null ;;
+    esac
+done

@@ -49,8 +49,12 @@ final class RequestMonitor
         return $this->clock === null ? hrtime(true) / 1e9 : ($this->clock)();
     }
 
-    public function run(string $operation, callable $send, ?Telemetry $telemetry = null): array|bool
-    {
+    public function run(
+        string $operation,
+        callable $send,
+        ?Telemetry $telemetry = null,
+        mixed $queryBody = null,
+    ): array|bool {
         $telemetry ??= $this->telemetry;
         $key = Fiber::getCurrent() ?? $this;
         $parent = $this->states[$key] ?? null;
@@ -69,7 +73,8 @@ final class RequestMonitor
             }
             if ($telemetry->enabled()) {
                 try {
-                    $telemetry->request($state->event($operation, $this->now() - $state->started, $result, $error));
+                    $event = $state->event($operation, $this->now() - $state->started, $result, $error);
+                    $telemetry->request($event, $queryBody);
                 } catch (Throwable) {
                     // 监控不可改变调用结果，尤其是已经提交的写入。
                 }
