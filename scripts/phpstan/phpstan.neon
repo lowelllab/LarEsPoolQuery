@@ -1,0 +1,9 @@
+parameters:
+    level: 3
+    paths:
+        - ../../src
+    scanDirectories:
+        - %env.ES7_VENDOR%/elasticsearch/elasticsearch/src
+        - %env.ES7_VENDOR%/ezimuel/ringphp/src
+    stubFiles:
+        - redis.stub

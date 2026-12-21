@@ -138,6 +138,7 @@ trait BuildsConditions
         }
     }
 
+    /** @return $this */
     private function addConditionGroup(\Closure $callback, string $boolean, string $method, ?string $path = null): self
     {
         $sub = $this->newSubBuilder();

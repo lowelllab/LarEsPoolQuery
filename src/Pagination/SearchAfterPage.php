@@ -33,6 +33,7 @@ final class SearchAfterPage
         int $maxWindow,
         callable $search,
     ): Collection {
+        /** @var Collection<int, array{_sort: list<mixed>, ...}> $rows */
         $rows = new Collection();
         do {
             $remaining = $pageSize - $rows->count();

@@ -1,0 +1,32 @@
+{
+    "name": "lowell/es-query-builder-consumer",
+    "description": "Minimal application consuming the package as a Composer dependency",
+    "type": "project",
+    "license": "MIT",
+    "repositories": [
+        {
+            "type": "path",
+            "url": "../package",
+            "options": {
+                "symlink": false,
+                "versions": {
+                    "lowell/laravel-es-query-builder": "dev-consumer"
+                }
+            }
+        }
+    ],
+    "require": {
+        "php": "^8.2",
+        "lowell/laravel-es-query-builder": "dev-consumer",
+        "elasticsearch/elasticsearch": "^7.17 || ^8.0 || ^9.0",
+        "illuminate/cache": "^11.0 || ^12.0",
+        "illuminate/pagination": "^11.0 || ^12.0",
+        "illuminate/support": "^11.0 || ^12.0"
+    },
+    "config": {
+        "platform": {
+            "php": "8.2.0"
+        },
+        "allow-plugins": false
+    }
+}

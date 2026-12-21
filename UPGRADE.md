@@ -1,0 +1,86 @@
+# 升级到 1.0.0
+
+本指南面向从开发分支、固定提交或本地源码升级的应用。首次接入可直接阅读[安装与快速使用](README.md#安装)。完整变更见 [CHANGELOG](CHANGELOG.md)。
+
+## 1. 在应用中锁定一套依赖
+
+最低环境为 PHP 8.2、Composer 2、Illuminate Cache / Pagination / Support 11 或 12。Laravel 项目对应 Laravel 11 或 12。仅使用自定义客户端的应用也会安装官方 SDK 和 Guzzle 7。使用 SDK 7.17 时检查 `ezimuel/ringphp` 的锁定版本，最低为 1.2.2。
+
+**一份应用依赖只能安装一个官方 SDK。** 先确认目标集群主次版本，在应用的 `composer.json` 中显式约束客户端。三个版本的测试矩阵对应多套独立安装。若要同时访问不同主版本，分别部署安装了对应 SDK 的应用或工作进程。
+
+| 目标集群 | 应用中 `elasticsearch/elasticsearch` 的约束示例 |
+|---|---|
+| 7.17.x | `7.17.*` |
+| 8.15.x / 8.19.x | `8.15.*` / `8.19.*` |
+| 9.0.x / 9.6.x | `9.0.*` / `9.6.*` |
+
+在应用的升级分支中记录当前代码提交、配置和 `composer.lock`。若依赖源尚未包含本包，可用 GitHub 标签安装。在已有仓库配置的项目中先检查旧的 `path`、`vcs` 或私有镜像是否指向同一包名和版本。以下示例使用 ES 8.19。
+
+```bash
+composer config repositories.lar-es vcs https://github.com/lowelllab/LarEsPoolQuery.git
+composer require "lowell/laravel-es-query-builder:1.0.0" "elasticsearch/elasticsearch:8.19.*"
+composer show lowell/laravel-es-query-builder
+composer show elasticsearch/elasticsearch
+composer check-platform-reqs --no-dev
+```
+
+若已有依赖源能解析 `1.0.0`，跳过第一条命令。检查锁文件差异，再将应用的 `composer.json` 和 `composer.lock` 一同提交。部署时从该锁文件执行 `composer install --no-dev --prefer-dist --no-interaction`。
+
+高级功能同时受服务端、SDK 版本和部署配置限制。PIT、SQL 和脚本向量检索从 7.17 起可用，顶层 kNN 从 8.4 起，ES|QL 从 8.11 起，语义检索从 8.15 起，ES|QL `FORK` 从 9.1 起。调用前可用 `$query->capabilities()->supports('knn_search')` 检查。未启用的能力会被拒绝。语义检索默认关闭，需另行配置推理端点、字段映射和访问权限。
+
+## 2. 合并配置和查询入口
+
+Laravel 首次发布配置可运行 `php artisan vendor:publish --tag=es-query-builder-config`。已发布过配置的应用请逐项对照 [elasticsearch.php](config/elasticsearch.php) 和 [es-fields.php](config/es-fields.php)，尤其要检查本地覆盖的嵌套数组。保留原有业务字段与连接配置，避免强制覆盖。
+
+| 检查项 | 迁移动作 |
+|---|---|
+| 服务地址与索引 | 确认 `ES_HOSTS`、`ES_DEFAULT_INDEX` 和 `ES_INDEX_PREFIX`。服务提供者会给默认索引添加尚未包含的前缀。直接传给构建器或管理器的目标请使用实际名称。 |
+| TLS | HTTPS 保持 `ES_SSL_VERIFICATION=true`。使用私有 CA 时，在实际运行应用的 PHP 环境中配置证书信任，可通过 `curl.cainfo` 和 `openssl.cafile` 指向 CA 文件。检查种子节点和嗅探地址与证书名称是否匹配。 |
+| 连接超时 | 工厂默认连接 2 秒、单次请求 30 秒、总预算 60 秒、节点探测 2 秒。长导出或批量写入应核对 `ES_REQUEST_TIMEOUT`、`ES_TOTAL_TIMEOUT` 和宿主超时。总预算按适配器调用计算。 |
+| 探测和节点池 | 工厂在同一客户端和作用域下默认复用服务端信息 30 秒。切换集群时可设置 `ES_SERVER_INFO_TTL=0` 或调用 `checkESHealth()` 刷新。普通查询保留 `ES_SKIP_BOOTSTRAP=false` 以加载映射。只有应用能访问节点公布地址时才启用嗅探。 |
+| 观测 | `ES_LOG_QUERIES` 只输出结构摘要。依赖完整 DSL 的日志解析器需改用事件字段。可绑定 `TelemetryObserver` 接收 `request`、`cache` 和 `query` 事件。 |
+| 高级能力与写入 | 合并 `features`、`write`、`client.observability` 和 `query_builder.optimization`。需要超限拦截时，先观察 `queryStats()` 和告警，再按业务流量设置阈值与 `ES_DSL_LIMIT_MODE=throw`。 |
+
+原入口 `Lowell\EsQueryBuilder\EsQueryBuilderIntegrated` 可继续使用。换用 `Lowell\EsQueryBuilder\Query\QueryBuilder` 时，同步调整依赖注入、闭包参数和返回类型。旧的实验入口 `get1()` 和 `whereNested1()` 改用 `get()` 和 `whereNested()`。自定义只读客户端继续实现 `EsClientInterface`，需要管理器时请另行提供 `DocumentClientInterface` 和 `IndexClientInterface`。
+
+## 3. 核对查询结果与数据范围
+
+`where(...)->orWhere(...)` 同层混用且缺少显式 `minimum_should_match` 会抛出 `InvalidArgumentException`。下面的查询限定当前租户，且要求商品处于两个状态中的任意一个。示例假设 `tenant_id` 与 `state` 均支持精确匹配，`$tenantId` 来自已认证的上下文。
+
+```php
+use Lowell\EsQueryBuilder\Contracts\EsClientInterface;
+use Lowell\EsQueryBuilder\Query\QueryBuilder;
+
+$query = new QueryBuilder(app(EsClientInterface::class), 'products', [
+    'cache_scope' => 'tenant-' . $tenantId,
+]);
+
+$rows = $query->where('tenant_id', 'term', $tenantId, 'filter')
+    ->where(fn (QueryBuilder $group) => $group
+        ->orWhere('state', 'term', 'active')
+        ->orWhere('state', 'term', 'preorder'))
+    ->get();
+```
+
+若两个候选值只用于同字段过滤，也可用 `whereIn('state', ['active', 'preorder'], 'filter')`。若 `should` 只参与评分，在含有必选条件的同层显式设置 `minimumShouldMatch(0)`。
+
+- **租户和权限**　`cache_scope` 用来隔离缓存，授权仍需通过查询条件或宿主访问控制实施。`newQuery()` 保留客户端、配置、子类和宿主属性，清空普通 `where`、投影、聚合及分页。统一的租户约束应覆盖 `buildParams()` 的搜索和计数路径。每次请求或队列任务都要建立独立构建器。
+- **输入**　空候选值列表、无效三元组、非法操作符和错误区间会抛异常，即使设置 `throw_exceptions=false`。缺失字段用 `whereNull()`。当“没有候选值”表示“无权访问任何记录”时，在应用中直接返回空结果，避免删掉过滤条件。
+- **字段规则**　`text` 字段的 `=` 使用 `match`，`!=` 和 `<>` 否定同一个匹配条件。需要精确值时显式选择合适的 `keyword` 字段和 `term`。`like` 与 `not like` 默认优先使用现有的 `keyword` 子字段。多索引映射冲突时应统一映射或显式指定查询方式。
+- **按 ID 查询**　`find()` 保留过滤、路由、别名和字段裁剪。只有符合条件的无过滤物理索引读取可走实时 GET。过滤别名与受限读取会走搜索，刷新前可能看不到新写入的文档。处理未命中返回的 `null` 和网络、权限、索引缺失异常时应采用不同分支。使用 `DocumentManager` 按 ID 读写前须单独检查权限。
+- **统计与展示**　`count()` 统计匹配记录，折叠时返回近似去重数。`count($field)` 使用 `value_count`，多值字段可能贡献多个值。`_id` 与 `_sort` 为结果元数据，脚本值位于 `_fields` 并保留数组。依赖原始 DSL 结构的测试可对比 `toDslJson(optimized: false)` 与 `toDslJson()`。
+
+## 4. 调整分页、缓存和写入策略
+
+- **分页**　`paginate()` 分别请求计数和记录。`total()` 保留匹配总数，`lastPage()` 与链接只覆盖可读窗口。越过窗口默认抛错，关闭异常后仅返回窗口剩余记录或空页，并保留请求页码。无需总数时用 `simplePaginate()`，它只执行一次搜索且绕过结果缓存。
+- **深分页**　`cursorPaginate()` 需要稳定且唯一的排序组合，按返回的 `nextPageUrl()` 续页。并发写入期间的完整导出使用 `pitIterator()`。默认 Scroll 需要 Laravel 请求与会话，升级前的会话请重新开始，后续使用新的 `scroll_token`。
+- **缓存**　结果缓存默认关闭。启用后普通查询和分页共用第 5 版键格式，旧条目按原 TTL 过期。默认策略下简单查询按基准 TTL 的 6 倍缓存，若要固定 300 秒，使用 `cacheStrategy('custom')->cacheTTL(300)`。覆写 `processResults()` 的子类默认绕过缓存。仅当相同标识保证相同可见字段时，才通过 `resultCacheScope(): ?string` 返回包含角色与输出规则版本的标识。
+- **写后可见性**　单文档和批量操作可选 `ES_WRITE_REFRESH=wait_for`。关闭自动刷新时改用显式刷新。按条件写入只支持布尔型 `ES_BY_QUERY_REFRESH`。在包外写入或切换别名后，对受影响名称执行 `QueryBuilder::clearIndexCache($name)`，并在每个常驻进程调用 `QueryBuilder::clearMappingCache($name)` 或重新加载进程。
+- **部分失败**　检查 Bulk 的 `failed` 和每个 `items` 状态，HTTP 200 仍可能包含 404 或 409。按条件写入必须指定有效范围。捕获 `Lowell\EsQueryBuilder\Document\ByQueryException` 时检查 `$e->response` 中的实际进度。传输异常无法证明写入未生效，应按稳定业务 ID 核实已提交内容，再决定是否补写。
+
+## 5. 灰度上线与回滚
+
+1. 在独立测试集群重放代表性查询，逐项对比命中 ID、跨租户不可见记录、总数、字段投影和最后一页。测试专用脚本会创建或删除数据，勿对生产索引或业务数据库运行。
+2. 核对部署配置、证书信任和各节点连通性。多进程共享缓存时，确认各实例指向同一数据与锁存储。更新宿主配置缓存，滚动重载队列、Octane 等常驻进程。
+3. 先向少量请求开放新版本，观察查询 P95、缓存命中、失败分片、重试和 Bulk 逐项失败数。校验降级路径不会放宽查询范围，再扩大流量。
+4. 如需回滚，暂停有冲突的写入，恢复上一版应用制品、锁文件和配置，重载进程并使相关缓存失效。若同时重建了索引，确保旧索引已同步新增写入后，再恢复别名的目标、过滤和路由。代码回退不会撤销已提交的文档、映射或别名变更。

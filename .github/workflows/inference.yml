@@ -1,0 +1,49 @@
+name: Optional inference
+
+on:
+  workflow_dispatch:
+    inputs:
+      sdk:
+        description: SDK for the dedicated test cluster
+        type: choice
+        required: true
+        options: ['8.15.*', '8.19.*', '9.0.*', '9.6.*']
+      confirm:
+        description: Use a disposable HTTPS test cluster and allow inference charges
+        type: boolean
+        required: true
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  semantic:
+    if: github.ref == 'refs/heads/master' && inputs.confirm
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: inference-test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.2'
+          extensions: curl, json, mbstring
+          coverage: none
+      - name: Install matching SDK
+        env:
+          SDK: ${{ inputs.sdk }}
+        run: composer require --no-interaction --no-progress --prefer-dist "elasticsearch/elasticsearch:$SDK"
+      - name: Exercise a real semantic_text endpoint
+        env:
+          ES_INTEGRATION: '1'
+          ES_REQUIRE_INFERENCE: '1'
+          ES_SSL_VERIFICATION: 'true'
+          ES_HOSTS: ${{ secrets.INFERENCE_ES_URL }}
+          ES_USERNAME: ${{ secrets.INFERENCE_ES_USERNAME }}
+          ES_PASSWORD: ${{ secrets.INFERENCE_ES_PASSWORD }}
+          ES_TEST_INFERENCE_ID: ${{ secrets.INFERENCE_ENDPOINT_ID }}
+        run: |
+          [[ "$ES_HOSTS" == https://* && -n "$ES_USERNAME" && -n "$ES_PASSWORD" && -n "$ES_TEST_INFERENCE_ID" ]]
+          vendor/bin/phpunit --fail-on-skipped --fail-on-empty-test-suite \
+            --filter test_semantic_search_requires_a_configured_inference_endpoint tests/Integration/AdvancedSearchTest.php

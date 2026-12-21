@@ -140,7 +140,7 @@ class EsClientFactory
     /**
      * 8.x / 9.x 共用类名。以实际加载的官方 Client::VERSION 分流，避免联网或依赖服务端版本。
      *
-     * @return class-string<EsClientInterface>
+     * @return value-of<self::ADAPTERS>
      */
     private static function adapterClass(?object $client = null): string
     {
@@ -163,7 +163,7 @@ class EsClientFactory
 
     /**
      * @internal
-     * @return class-string<EsClientInterface>
+     * @return value-of<self::ADAPTERS>
      */
     public static function adapterForVersion(string $version): string
     {

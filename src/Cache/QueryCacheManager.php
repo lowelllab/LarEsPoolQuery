@@ -174,7 +174,11 @@ final class QueryCacheManager
         }
 
         try {
-            $lock = $this->cache->getStore()->lock('lock:' . $this->pageKey, $lockTtl);
+            $store = $this->cache->getStore();
+            if (!$store instanceof LockProvider) {
+                throw new CacheUnavailable('Cache store does not support locks.');
+            }
+            $lock = $store->lock('lock:' . $this->pageKey, $lockTtl);
             $started = hrtime(true);
             $acquired = $lock->get();
         } catch (Throwable $error) {

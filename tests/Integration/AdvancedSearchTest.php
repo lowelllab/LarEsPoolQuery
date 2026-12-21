@@ -168,6 +168,10 @@ final class AdvancedSearchTest extends TestCase
         $enabled = new Capabilities($this->client, ['semantic_search' => true]);
         $this->assertSame(version_compare($this->version, '8.15.0', '>='), $enabled->supports('semantic_search'));
         $inference = getenv('ES_TEST_INFERENCE_ID');
+        if (getenv('ES_REQUIRE_INFERENCE') === '1') {
+            $this->assertNotEmpty($inference, 'The inference endpoint is required for this job.');
+            $this->assertTrue($enabled->supports('semantic_search'), 'Semantic search is unavailable.');
+        }
         if (!$inference || !$enabled->supports('semantic_search')) {
             $this->expectException(UnsupportedFeatureException::class);
             (new VectorSearch($this->client, new Capabilities($this->client)))

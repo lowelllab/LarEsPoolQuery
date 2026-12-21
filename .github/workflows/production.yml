@@ -1,0 +1,30 @@
+name: Production validation
+
+on:
+  schedule:
+    - cron: '23 3 * * 1'
+  workflow_dispatch:
+  push:
+    branches: [master]
+    paths:
+      - '.github/workflows/production.yml'
+      - 'scripts/check-cluster.sh'
+      - 'scripts/cluster/**'
+      - 'docs/releases/**'
+
+permissions:
+  contents: read
+
+jobs:
+  cluster:
+    name: TLS and failover / ES ${{ matrix.es }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        es: ['7.17.29', '8.19.0', '9.6.0']
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify three nodes, lose one node and rejoin
+        run: bash scripts/check-cluster.sh '${{ matrix.es }}'

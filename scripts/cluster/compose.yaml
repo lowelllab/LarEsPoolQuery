@@ -1,0 +1,93 @@
+x-settings: &settings
+  cluster.name: esqb-validation
+  discovery.seed_hosts: es1,es2,es3
+  cluster.initial_master_nodes: es1,es2,es3
+  node.store.allow_mmap: "false"
+  ingest.geoip.downloader.enabled: "false"
+  ES_JAVA_OPTS: "-Xms512m -Xmx512m -XX:ActiveProcessorCount=2"
+  ELASTIC_PASSWORD: ${ES_PASSWORD:?}
+  xpack.security.enabled: "true"
+  xpack.security.transport.ssl.enabled: "true"
+  xpack.security.transport.ssl.verification_mode: certificate
+  xpack.security.transport.ssl.certificate_authorities: certs/ca.crt
+  xpack.security.transport.ssl.key: certs/node.key
+  xpack.security.transport.ssl.certificate: certs/node.crt
+  xpack.security.http.ssl.enabled: "true"
+  xpack.security.http.ssl.key: certs/node.key
+  xpack.security.http.ssl.certificate: certs/node.crt
+
+x-node: &node
+  image: docker.elastic.co/elasticsearch/elasticsearch:${ES_TEST_SERVER_VERSION:?}
+  networks: [cluster]
+
+services:
+  certs:
+    image: php:8.2-cli
+    network_mode: none
+    volumes:
+      - ./certs.sh:/certs.sh:ro
+      - ca:/ca
+      - cert1:/es1
+      - cert2:/es2
+      - cert3:/es3
+    command: ["sh", "/certs.sh"]
+
+  es1:
+    <<: *node
+    environment:
+      <<: *settings
+      node.name: es1
+    volumes: ["cert1:/usr/share/elasticsearch/config/certs:ro"]
+
+  es2:
+    <<: *node
+    environment:
+      <<: *settings
+      node.name: es2
+    networks:
+      cluster:
+        aliases: [wrong-name]
+    volumes: ["cert2:/usr/share/elasticsearch/config/certs:ro"]
+
+  es3:
+    <<: *node
+    environment:
+      <<: *settings
+      node.name: es3
+    volumes: ["cert3:/usr/share/elasticsearch/config/certs:ro"]
+
+  consumer:
+    image: composer:2
+    working_dir: /package
+    entrypoint: ["sh", "scripts/check-consumer.sh"]
+    volumes:
+      - ../../composer.json:/package/composer.json:ro
+      - ../../src:/package/src:ro
+      - ../../config:/package/config:ro
+      - ../../tests/Consumer:/package/tests/Consumer:ro
+      - ..:/package/scripts:ro
+      - app:/app
+
+  probe:
+    image: php:8.2-cli
+    networks: [cluster]
+    environment:
+      ES_PASSWORD: ${ES_PASSWORD:?}
+      ES_TEST_SERVER_VERSION: ${ES_TEST_SERVER_VERSION:?}
+      ES_TEST_INDEX: ${ES_TEST_INDEX:?}
+    volumes:
+      - ca:/ca:ro
+      - app:/app:ro
+      - ./probe.php:/probe.php:ro
+    entrypoint: ["php", "-d", "curl.cainfo=/ca/ca.crt", "-d", "openssl.cafile=/ca/ca.crt", "/probe.php"]
+
+networks:
+  cluster:
+    internal: true
+
+volumes:
+  app:
+  ca:
+  cert1:
+  cert2:
+  cert3:

@@ -4,11 +4,16 @@ Laravel 风格的 Elasticsearch 查询构建器，支持链式 DSL、分页、�
 
 ## 安装
 
+首个稳定版 [v1.0.0](https://github.com/lowelllab/LarEsPoolQuery/releases/tag/v1.0.0) 通过 GitHub 标签发布。已有应用请先查看[升级与回滚指南](UPGRADE.md)和[变更记录](CHANGELOG.md)。若应用的 Composer 源尚未收录本包，先配置 GitHub VCS 仓库。
+
 ```bash
+# 仅在应用还没有配置本包的依赖源时运行
+composer config repositories.lar-es vcs https://github.com/lowelllab/LarEsPoolQuery.git
+
 # 按集群版本选择一条安装命令，示例分别对应 ES 9.6、8.19、7.17
-composer require lowell/laravel-es-query-builder "elasticsearch/elasticsearch:9.6.*"
-# composer require lowell/laravel-es-query-builder "elasticsearch/elasticsearch:8.19.*"
-# composer require lowell/laravel-es-query-builder "elasticsearch/elasticsearch:7.17.*"
+composer require "lowell/laravel-es-query-builder:^1.0" "elasticsearch/elasticsearch:9.6.*"
+# composer require "lowell/laravel-es-query-builder:^1.0" "elasticsearch/elasticsearch:8.19.*"
+# composer require "lowell/laravel-es-query-builder:^1.0" "elasticsearch/elasticsearch:7.17.*"
 php artisan vendor:publish --tag=es-query-builder-config
 ```
 
@@ -22,7 +27,7 @@ php artisan vendor:publish --tag=es-query-builder-config
 
 `EsClientFactory::fromConfig()` 和 `wrap()` 根据实际加载的官方 `Client::VERSION` 选择适配器，遇到未知版本会报错。一个 Composer 安装只选择一个官方客户端版本。`wrap()` 也接受自定义 `EsClientInterface` 实例并原样返回。
 
-构建器默认读取一次集群信息。若服务端和客户端主版本不同，会记录警告以便排查滚动升级。此检查不额外发请求，也不会自动更换客户端。若服务端拒绝该版本的请求，可能在返回版本信息前就报错。正式部署按上表配对。
+工厂客户端默认在同一作用域内复用集群信息 30 秒。若服务端和客户端主版本不同，构建器会记录警告以便排查滚动升级。版本比较不额外发请求，也不会自动更换客户端。若服务端拒绝该版本的请求，可能在返回版本信息前就报错。正式部署按上表配对。
 
 ## 快速使用
 
@@ -689,6 +694,23 @@ php scripts/probe-pagination.php       # 使用上一步的测试数据核对页
 
 密钥只放 `.env.testing`（已 gitignore）。
 E2E 会在 `estest` 库创建 `esqb_product*` 表并写入 12 条商品，同步到索引 `lowell_esqb_e2e_product`。
+
+### 生产部署前验证
+
+从 GitHub 源码检出对应标签后执行。Composer 分发包会排除开发脚本和测试。普通 CI 在 PHP 8.2、8.3、8.4 上跑单元测试，集成任务使用 PHP 8.2。每组只安装一个 SDK。静态检查在独立目录扫描 7.17 的符号，运行时使用 9.6。
+
+| 验证 | 命令和范围 |
+|---|---|
+| PHPStan | `sh scripts/check-phpstan.sh` 在安装 SDK 9.6 及开发依赖后检查 `src/`，等级 3 |
+| 独立应用 | `sh scripts/check-consumer.sh '8.19.*' 12 --live` 创建临时应用，通过 Composer 安装本包副本和指定 SDK、Illuminate，验证读写、缓存失效及分页。省略 `--live` 只验证安装和加载 |
+| 常驻进程 | `php scripts/check-long-running.php 500` 在同一个 Laravel 容器中模拟连续请求，检查两种作用域、别名切换、对象释放、缓存命中，报告预热后内存变化。需要开发依赖，未启动 Octane 或队列守护进程 |
+| 三节点 TLS | `bash scripts/check-cluster.sh 8.19.0`，也可选择 `7.17.29` 或 `9.6.0`。依赖 Docker Compose v2 以上、Bash、OpenSSL，需预留三个 ES 节点的内存并允许下载镜像与 Composer 依赖 |
+
+独立应用的 `--live` 和常驻进程脚本读取进程环境变量 `ES_INTEGRATION=1`、`ES_HOSTS`、`ES_PASSWORD` 和可选 `ES_USERNAME`、`ES_TEST_SERVER_VERSION`、`ES_SSL_VERIFICATION`，仅在独立测试集群运行。每次创建随机测试索引并清理。常驻进程的内存读数用于跟踪趋势，生产环境还需使用实际工作进程和业务负载验证。
+
+[Production validation](https://github.com/lowelllab/LarEsPoolQuery/actions/workflows/production.yml) 每周一 UTC 03:23、发布材料或集群脚本更新时以及手动触发时运行。脚本创建隔离的三节点集群，不暴露宿主端口。临时 CA 分别签发节点证书，HTTP 和节点间通信均使用 TLS。验证错误主机名被拒绝、正常写入、节点实际停机后的读取重试、存活节点写入及故障节点重新加入后的数据，退出时删除本次 Compose 项目和数据卷。
+
+[Optional inference](https://github.com/lowelllab/LarEsPoolQuery/actions/workflows/inference.yml) 仅在 `master` 手动确认后运行，可能产生费用。为 `inference-test` 环境设置 `INFERENCE_ES_URL`（单个 HTTPS 测试节点）、`INFERENCE_ES_USERNAME`、`INFERENCE_ES_PASSWORD` 和 `INFERENCE_ENDPOINT_ID`，并选择匹配的 SDK。必须使用专用测试集群，测试将写入固定示例并删除临时索引。端点缺失或能力不支持时任务会失败。普通 CI 不调用外部推理服务。
 
 ## 目录
 

@@ -1,0 +1,13 @@
+<?php
+
+namespace Illuminate\Redis\Connections;
+
+/**
+ * Illuminate 将统一的 eval 参数转发给 Predis 或 PhpRedisConnection。
+ * 抽象类的 Redis mixin 描述的是原生扩展，参数顺序与这里不同。
+ *
+ * @method mixed eval(string $script, int $numberOfKeys, mixed ...$arguments)
+ */
+abstract class Connection
+{
+}

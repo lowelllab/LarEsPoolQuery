@@ -26,6 +26,7 @@ final class SimpleResultPaginator extends Paginator
         return in_array($key, ['last_sort', 'scroll_token'], true) ? $this : parent::addQuery($key, $value);
     }
 
+    /** @return string|null 窗口外的页码没有链接。 */
     public function url($page)
     {
         return $page > $this->maxPage ? null : parent::url($page);

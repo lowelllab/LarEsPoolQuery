@@ -55,6 +55,7 @@ final class ResultPaginator extends LengthAwarePaginator
         return $this->canAdvance !== null || parent::onFirstPage();
     }
 
+    /** @return string|null 不可达的页码或游标没有链接。 */
     public function url($page)
     {
         if ($this->maxPage !== null && $page > $this->maxPage) {

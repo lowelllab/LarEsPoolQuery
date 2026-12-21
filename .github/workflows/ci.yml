@@ -5,11 +5,29 @@ on:
     branches: [main, master]
   pull_request:
 
+permissions:
+  contents: read
+
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
+  static:
+    name: PHPStan / SDK 7 and 9 symbols
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.2'
+          extensions: curl, json, mbstring, redis
+          coverage: none
+      - name: Install analysis dependencies and check src
+        run: |
+          composer require --no-interaction --no-progress --prefer-dist 'elasticsearch/elasticsearch:9.6.*'
+          sh scripts/check-phpstan.sh
+
   unit:
     name: Unit / PHP ${{ matrix.php }}
     runs-on: ubuntu-latest
@@ -180,6 +198,12 @@ jobs:
 
       - name: Redis concurrency with live Elasticsearch
         run: php scripts/check-redis-concurrency.php
+
+      - name: Long-running Laravel application
+        run: php scripts/check-long-running.php 500
+
+      - name: Independent Composer consumer with live Elasticsearch
+        run: sh scripts/check-consumer.sh '${{ matrix.es-client }}' '${{ matrix.illuminate }}' --live
 
       # PHPUnit E2E + scripts/e2e-examples-check.php（examples 不进 PHPUnit 套件）
       - name: E2E (MySQL -> ES -> examples)
