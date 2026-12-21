@@ -9,6 +9,8 @@ use Lowell\EsQueryBuilder\Contracts\CapabilitiesInterface;
 use Lowell\EsQueryBuilder\Contracts\DocumentClientInterface;
 use Lowell\EsQueryBuilder\Contracts\EsClientInterface;
 use Lowell\EsQueryBuilder\Contracts\IndexClientInterface;
+use Lowell\EsQueryBuilder\Document\BulkManager;
+use Lowell\EsQueryBuilder\Document\DocumentManager;
 use Lowell\EsQueryBuilder\EsQueryBuilderIntegrated;
 use Lowell\EsQueryBuilder\Query\QueryBuilder;
 use LogicException;
@@ -42,6 +44,11 @@ class EsQueryBuilderServiceProvider extends ServiceProvider
                 return $client;
             });
         }
+
+        $this->app->when([DocumentManager::class, BulkManager::class])
+            ->needs('$defaultRefresh')->giveConfig('elasticsearch.write.refresh');
+        $this->app->when(DocumentManager::class)
+            ->needs('$defaultByQueryRefresh')->giveConfig('elasticsearch.write.by_query_refresh');
 
         foreach ([QueryBuilder::class, EsQueryBuilderIntegrated::class] as $builder) {
             $this->app->bind($builder, function ($app) use ($builder) {

@@ -94,14 +94,21 @@ final class WriteGuard
     }
 
     /** @param list<string> $allowed */
-    public static function options(array $options, array $allowed): array
+    public static function options(array $options, array $allowed, bool|string|null $defaultRefresh = null): array
     {
+        // 未配置时不改变请求。单次调用可显式传 false，传 null 仍按非法选项处理。
+        if ($defaultRefresh !== null) {
+            $options += ['refresh' => $defaultRefresh];
+        }
         foreach ($options as $key => $value) {
             if (!in_array($key, $allowed, true) || $value === null) {
                 throw new InvalidArgumentException("Unknown or null Elasticsearch option: {$key}.");
             }
-            if ($key === 'refresh' && !in_array($value, [true, false, 'true', 'false', 'wait_for'], true)) {
-                throw new InvalidArgumentException('refresh must be true, false or wait_for.');
+            if ($key === 'refresh' && $value !== 'wait_for') {
+                if (!in_array($value, [true, false, 'true', 'false'], true)) {
+                    throw new InvalidArgumentException('refresh must be true, false or wait_for.');
+                }
+                $options[$key] = filter_var($value, FILTER_VALIDATE_BOOLEAN);
             }
             if ($key === 'routing' && ((!is_int($value) && !is_string($value)) || trim((string) $value) === '')) {
                 throw new InvalidArgumentException('routing must be a non-empty string or integer.');

@@ -3,8 +3,6 @@
 namespace Lowell\EsQueryBuilder\Cache;
 
 use Illuminate\Support\Collection;
-use Illuminate\Support\Facades\Cache;
-use Illuminate\Support\Facades\Log;
 
 /** @internal 将当前构建器的查询状态转换为缓存键和缓存策略。 */
 trait CachesQueries
@@ -75,22 +73,37 @@ trait CachesQueries
             return $load();
         }
 
-        $key = $this->withCacheSnapshot($requests, fn () => $this->getPaginateCacheKey($page, $perPage));
-        return Cache::remember($key, $this->cacheTTL, $load);
+        return $this->withCacheSnapshot($requests, function () use ($page, $perPage, $load) {
+            $cache = new QueryCacheManager($this->getPaginateCacheKey($page, $perPage));
+            return $cache->remember(
+                $this->cacheTTL,
+                $this->determineLockTTL(),
+                fn () => [$load(), false],
+                fn () => $cache->retry(null, $this->config['cache_retry_max'], $this->config['cache_retry_delay'])
+                    ?? $load(),
+            );
+        }, $load);
     }
 
     private function getCachedResults(): Collection
     {
         $params = $this->preparedParams();
-        return $this->withCacheSnapshot(['search' => $params], fn () => $this->readCachedResults($params));
+        return $this->withCacheSnapshot(
+            ['search' => $params],
+            fn () => $this->readCachedResults($params),
+            fn () => $this->processResults($this->searchResponse($params)),
+        );
     }
 
-    private function withCacheSnapshot(array $requests, callable $callback): mixed
+    private function withCacheSnapshot(array $requests, callable $callback, callable $fallback): mixed
     {
         $previous = $this->cacheSnapshot;
-        $this->cacheSnapshot = $this->cacheKeyData($requests);
         try {
+            $this->cacheSnapshot = $this->cacheKeyData($requests);
             return $callback();
+        } catch (CacheUnavailable $error) {
+            QueryCacheManager::warn('Query cache unavailable, falling back to ES', ['reason' => $error->getMessage()]);
+            return $fallback();
         } finally {
             $this->cacheSnapshot = $previous;
         }
@@ -102,46 +115,43 @@ trait CachesQueries
         // 游标或子类改写的分页窗口无法用构建器的 offset / limit 在本地切片。
         $fullKey = $this->canSliceFullResult($params) ? $this->generateFullResultCacheKey() : null;
         $cache = new QueryCacheManager($cacheKey, $fullKey);
-        $hit = $cache->read($this->applyPaginationToCachedResult(...));
-        if ($hit !== null) {
-            if ($this->config['log_queries']) {
-                $this->debugDsl('ES cache hit', ['key' => $cacheKey, 'index' => $this->index]);
-            }
-            return $hit;
+        $fetched = false;
+        $result = $cache->remember(
+            $this->determineCacheTTL(),
+            $this->determineLockTTL(),
+            function () use ($params, &$fetched) {
+                $fetched = true;
+                $response = $this->searchResponse($params);
+                $result = $this->processResults($response);
+                return [$result, $this->shouldCacheFullResult() && $this->responseIsCompleteResult($response, $result)];
+            },
+            function () use ($cacheKey, $fullKey, &$fetched) {
+                $fetched = true;
+                return $this->retryGetCache($cacheKey, $fullKey);
+            },
+            $this->applyPaginationToCachedResult(...),
+        );
+        if ($this->config['log_queries']) {
+            $this->debugDsl($fetched ? 'ES cache miss' : 'ES cache hit', ['key' => $cacheKey, 'index' => $this->index]);
         }
-
-        $result = $cache->withLock($this->determineLockTTL(), function () use ($cache, $cacheKey, $params) {
-            $response = $this->client->search($params);
-            $result = $this->processResults($response);
-            $complete = $this->shouldCacheFullResult() && $this->responseIsCompleteResult($response, $result);
-            $ttl = $this->determineCacheTTL();
-            $cache->put($result, $ttl, $complete);
-            if ($this->config['log_queries']) {
-                $this->debugDsl('ES cache updated', ['key' => $cacheKey, 'ttl' => $ttl]);
-            }
-            return $result;
-        });
-
-        return $result ?? $this->retryGetCache($cacheKey, $fullKey);
+        return $result;
     }
 
     protected function retryGetCache(string $cacheKey, ?string $fullKey = null)
     {
-        $cache = new QueryCacheManager($cacheKey, $fullKey);
-        $hit = $cache->retry(
+        $hit = (new QueryCacheManager($cacheKey, $fullKey))->retry(
             $this->applyPaginationToCachedResult(...),
-            $this->config['cache_retry_max'] ?? 3,
-            $this->config['cache_retry_delay'] ?? 200000,
+            $this->config['cache_retry_max'],
+            $this->config['cache_retry_delay'],
         );
         if ($hit !== null) {
             return $hit;
         }
 
-        Log::warning('ES cache retry exhausted, falling back to ES', ['key' => $cacheKey]);
+        // 等待超时仍应返回真实数据。未取得锁的请求不回填，避免覆盖当前持有者。
+        QueryCacheManager::warn('ES cache retry exhausted, falling back to ES', ['key' => $cacheKey]);
         $params = $this->cacheSnapshot['search'] ?? $this->preparedParams();
-        $result = $this->processResults($this->client->search($params));
-        $cache->put($result, min($this->determineCacheTTL(), 60));
-        return $result;
+        return $this->processResults($this->searchResponse($params));
     }
 
     protected function responseIsCompleteResult(array $response, Collection $result): bool
@@ -158,7 +168,7 @@ trait CachesQueries
             }
             $total = $total['value'] ?? null;
         }
-        return $total !== null && $result->count() >= (int) $total;
+        return is_int($total) && $result->count() === $total;
     }
 
     private function canSliceFullResult(array $params): bool
@@ -168,7 +178,10 @@ trait CachesQueries
             return false;
         }
         if ($this->limit <= 0) {
-            return $this->offset === 0 && !isset($params['size']) && !isset($params['from']);
+            if ($this->offset > 0) {
+                return ($params['from'] ?? null) === $this->offset && ($params['size'] ?? 10) === 10;
+            }
+            return !isset($params['size']) && !isset($params['from']);
         }
         return ($params['from'] ?? null) === $this->offset && ($params['size'] ?? null) === $this->limit;
     }
@@ -186,6 +199,8 @@ trait CachesQueries
     private function cacheKeyData(array $requests): array
     {
         $data = [
+            // 旧条目可能包含未经完整性检查的部分响应。
+            'schema' => 2,
             'scope' => $this->cacheScopeKey(),
             'index' => $this->index,
             'index_cache_version' => $this->indexCacheVersion(),

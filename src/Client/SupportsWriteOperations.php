@@ -14,7 +14,7 @@ use UnexpectedValueException;
 trait SupportsWriteOperations
 {
     /**
-     * 响应丢失时服务端可能已提交写入。只禁止 SDK 自动重放，保留读取的故障切换能力。
+     * 响应丢失时服务端可能已提交写入或创建、推进 Scroll。禁止自动重放，保留普通读取的故障切换能力。
      * 8/9 的重试次数属于 Transport，不能临时修改共享实例（常驻进程中可能并发读取）。
      */
     private function writeOnce(string $method, array $params, bool $indices = false): array

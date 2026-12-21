@@ -11,12 +11,14 @@ use Throwable;
 
 final class WriteRetryTest extends TestCase
 {
-    public function test_reads_can_still_retry_on_the_next_connection(): void
+    #[TestWith(['info'])]
+    #[TestWith(['search'])]
+    public function test_reads_can_still_retry_on_the_next_connection(string $method): void
     {
         $loss = new LostResponse();
         $client = $loss->client();
         try {
-            $client->info();
+            $method === 'info' ? $client->info() : $client->search(['index' => 'products']);
         } catch (Throwable $failure) {
             $this->assertTrue($loss->dropped, $failure->getMessage());
             $this->assertGreaterThan(1, $loss->attempts);
@@ -38,6 +40,8 @@ final class WriteRetryTest extends TestCase
     #[TestWith(['putMapping', ['index' => 'products', 'body' => ['properties' => ['id' => ['type' => 'long']]]]])]
     #[TestWith(['putSettings', ['index' => 'products', 'body' => ['number_of_replicas' => 0]]])]
     #[TestWith(['updateAliases', ['body' => ['actions' => [['add' => ['index' => 'products', 'alias' => 'v1']]]]]])]
+    #[TestWith(['search', ['index' => 'products', 'scroll' => '1m', 'size' => 10]])]
+    #[TestWith(['scroll', ['scroll_id' => 'id', 'scroll' => '1m']])]
     public function test_mutation_is_never_automatically_replayed(string $method, array $params): void
     {
         $loss = new LostResponse();

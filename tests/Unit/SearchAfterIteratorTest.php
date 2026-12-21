@@ -13,8 +13,8 @@ class SearchAfterIteratorTest extends TestCase
     {
         $client = new FakeEsClient([], [
             'hits' => [
-                'total' => ['value' => 0],
-                'hits' => [],
+                'total' => ['value' => 101],
+                'hits' => array_map(fn ($id) => ['_id' => (string) $id, 'sort' => [$id]], range(1, 101)),
             ],
         ]);
         $builder = new EsQueryBuilderIntegrated($client, 'test_index', [
@@ -28,6 +28,8 @@ class SearchAfterIteratorTest extends TestCase
 
         $searchCalls = array_values(array_filter($client->calls, fn ($c) => $c['method'] === 'search'));
         $this->assertNotEmpty($searchCalls);
-        $this->assertSame(100, $searchCalls[0]['params']['size'] ?? null);
+        $this->assertSame(101, $searchCalls[0]['params']['size'] ?? null);
+        $this->assertCount(100, $iterator->current());
+        $this->assertSame('100', $iterator->current()->last()['_id']);
     }
 }

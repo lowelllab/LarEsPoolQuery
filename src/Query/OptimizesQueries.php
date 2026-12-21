@@ -66,6 +66,13 @@ trait OptimizesQueries
         $params = $this->buildParams($count);
         if ($count) {
             unset($params['_source'], $params['body']['sort']);
+            // 在复杂度检查和生成分页键之前确定聚合计数的实际请求。
+            if (isset($params['body']['aggs']) || isset($this->dsl['collapse']['field'])) {
+                $params['size'] = 0;
+                if (!isset($this->dsl['collapse']['field'])) {
+                    $params['body']['track_total_hits'] = true;
+                }
+            }
         }
         return $this->finalizeParams($params);
     }

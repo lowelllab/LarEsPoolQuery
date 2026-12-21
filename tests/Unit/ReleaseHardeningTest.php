@@ -148,7 +148,7 @@ class ReleaseHardeningTest extends TestCase
         $paginator = $this->paginateOnce();
 
         $this->assertSame([123, 'a1'], $paginator->last_sort);
-        $this->assertStringContainsString('last_sort', urldecode($paginator->url(2)));
+        $this->assertStringNotContainsString('last_sort', urldecode($paginator->url(2)));
     }
 
     // ---- 非法列表值拦截 ----
@@ -410,7 +410,10 @@ class ReleaseHardeningTest extends TestCase
 
         $search = array_values(array_filter($client->calls, static fn ($c) => $c['method'] === 'search'));
         $this->assertSame('1m', $search[0]['params']['scroll']);
-        $this->assertSame('scroll-1', session()->get('es_scroll_id'));
+        $this->assertTrue($search[0]['params']['body']['track_total_hits']);
+        $this->assertSame('clearScroll', $client->calls[array_key_last($client->calls)]['method']);
+        $this->assertNull($paginator->scroll_token);
+        $this->assertFalse(session()->has('es_scroll_id'));
         $this->assertSame(1, $paginator->total());
     }
 

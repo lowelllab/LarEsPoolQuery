@@ -4,9 +4,29 @@ declare(strict_types=1);
 
 namespace Lowell\EsQueryBuilder\Client;
 
-/** @internal 三代 SDK 共用的 PIT 和 SQL 端点。 */
+/** @internal 三代 SDK 共用的 Scroll、PIT 和 SQL 端点。 */
 trait SupportsAdvancedOperations
 {
+    public function scroll(array $params): array
+    {
+        return $this->writeOnce('scroll', self::scrollParams($params));
+    }
+
+    public function clearScroll(array $params): array
+    {
+        return $this->requireResponse($this->client->clearScroll(self::scrollParams($params)));
+    }
+
+    /** SDK 会将顶层 scroll_id 拼入 URL。长游标应放在请求体内，避免超出 URI 长度限制。 */
+    private static function scrollParams(array $params): array
+    {
+        if (isset($params['scroll_id']) && !isset($params['body'])) {
+            $params['body'] = ['scroll_id' => $params['scroll_id']];
+            unset($params['scroll_id']);
+        }
+        return $params;
+    }
+
     public function openPointInTime(array $params): array
     {
         return $this->requireResponse($this->client->openPointInTime($params));

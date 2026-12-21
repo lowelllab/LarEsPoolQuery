@@ -95,6 +95,33 @@ $page = $query->withCache()->orderBy('id')->paginate(20);
 | `scrollPaginate` | 仅支持顺序翻页；默认 session 存储下跳页抛异常 |
 | 布尔配置 | `log_queries` / `throw_exceptions` / `cache_enabled` / `skip_bootstrap` / `force_minimum_should_match` / `like_prefers_keyword_subfield` 统一按布尔归一，`.env` 写 `false` 生效 |
 
+## 深分页与并发读取
+
+| 场景 | 推荐入口 | 使用方式 |
+|---|---|---|
+| 列表需要上一页或跳页 | `paginate(20)` | 页码链接只带普通参数。超过实际末页返回空页，超出 `max_result_window` 默认抛错 |
+| 列表只向前加载 | `cursorPaginate(20)` | 从首页开始只跟随 `nextPageUrl()`。返回 `null` 表示结束 |
+| 顺序处理静态数据 | `new SearchAfterIterator($query->take(500))` | 每次返回一页集合，不读取结果缓存，默认每页 100 条 |
+| 导出期间仍有增删改 | `pitIterator(500)` | 同一快照内逐条读取，自动追加 `_shard_doc`，详见 [PIT 快照遍历](#pit-快照遍历) |
+| 跨 HTTP 请求继续同一 Scroll | `scrollPaginate(100, '1m')` | 同一会话使用返回的下一页链接，保留查询条件和页大小 |
+
+```php
+// 每次请求都重建相同的授权条件与排序。id 应为可排序且全局唯一的业务字段。
+$page = app(\Lowell\EsQueryBuilder\Query\QueryBuilder::class)
+    ->where('status', 'term', 1, 'filter')
+    ->orderBy('price')
+    ->orderBy('id')
+    ->cursorPaginate(50);
+
+return ['items' => $page->items(), 'next' => $page->nextPageUrl()];
+```
+
+`cursorPaginate()` 和 `SearchAfterIterator` 预读 1 条。当分页边界两侧的排序值完全相同时会抛出异常，避免下一页静默漏读。页大小等于窗口时通过两次搜索完成探测，因此窗口至少为 2。游标分页保留总数，使用独立计数请求。没有 PIT 时，并发修改仍可能改变顺序和总数。
+
+普通 `paginate()` 保留 `$page->last_sort` 供手动续页，请求显式带 `last_sort` 时切换为单向游标。底层 `searchAfter($values)->take(50)->get()` 不预读，调用方负责排序唯一性。游标必须是非空列表并与排序字段个数一致，不能混用 `skip()`。单独 `skip(3)->get()` 从第 4 条起取最多 10 条，`take(0)` 保留默认大小。
+
+Scroll 默认将 ES 原始 ID 保存在 session，链接只传随机 `scroll_token`。令牌绑定会话、用户、连接作用域、实际请求及投影。同查询有多个窗口时必须携带对应令牌。末页或读取异常时会尝试清理，提前退出可调用 `$query->clearScroll($page->scroll_token)`。同一会话可能并发写入时，请在 Laravel 路由上启用 `->block()` 并使用支持原子锁的共享存储。自定义回调继续管理原始 ID，自行保证隔离与顺序。跨请求使用默认会话时请使用工厂创建的客户端，或确保复用同一自定义客户端实例。
+
 ## OR 查询的正确写法
 
 ES 的 `bool` 与 SQL 的 `OR` 不是一回事：一旦 `bool` 里同时有 `must`/`filter` 和 `should`，
@@ -340,7 +367,7 @@ $docs->delete($alias, 2);
 
 ### 写入重试与幂等性
 
-内置适配器对文档写入、每个 Bulk 分块、按条件写入、索引和别名变更禁用 SDK 自动重放。读取仍使用 `ES_RETRIES`。这也适用于用 `EsClientFactory::wrap()` 包装的官方客户端。直接使用 `raw()`、自定义客户端、HTTP 代理和队列自己的重试策略由宿主控制。
+内置适配器对文档写入、每个 Bulk 分块、按条件写入、索引和别名变更禁用 SDK 自动重放。创建和推进 Scroll 也只请求一次，响应丢失后应重新开始遍历。普通搜索仍使用 `ES_RETRIES`。这也适用于用 `EsClientFactory::wrap()` 包装的官方客户端。直接使用 `raw()`、自定义客户端、HTTP 代理和队列自己的重试策略由宿主控制。
 
 **响应丢失时，写入可能已生效。** 客户端会抛出异常，调用方应先核对服务端状态。需要业务去重时用稳定的业务 ID 和 `create`，遇到 409 时核对已有记录。需要防止覆盖并发更新时携带 `if_seq_no` 和 `if_primary_term`。自动生成 ID 的写入、已部分提交的 Bulk 和按条件写入都不宜直接重发。`retry_on_conflict` 只控制 ES 端的更新冲突处理。
 
@@ -391,6 +418,17 @@ $deleted = $docs->deleteByQuery($alias, $query, $options);
 
 ### 缓存与接入
 
+默认沿用 ES 的刷新策略。写入后即使已清除旧缓存，刷新前的搜索仍可能读到旧值并再次缓存，直到下一次失效或 TTL 到期。需要写后可搜时，可在 Laravel 管理器配置中选择刷新策略。
+
+| 环境变量 | 适用范围 | 可选值 |
+|---|---|---|
+| `ES_WRITE_REFRESH` | 单文档和每一批 Bulk | `wait_for`、`true`、`false` |
+| `ES_BY_QUERY_REFRESH` | 按条件更新和删除 | `true`、`false` |
+
+两个变量默认均不设置。单次调用的 `['refresh' => false]` 等选项优先。手动构造可传 `new DocumentManager($client, defaultRefresh: 'wait_for', defaultByQueryRefresh: true)` 或 `new BulkManager($client, defaultRefresh: true)`。关闭自动刷新时，`wait_for` 可能持续阻塞，建议使用 `true`，或批后通过本包的 `IndexManager::refresh()` 统一刷新并再次失效缓存。
+
+- `get()`、`paginate()` 与 `cursorPaginate()` 共享锁和回源机制。Redis 使用原子递增的版本号，取得锁后复查缓存，等待耗尽时直接查 ES 且不覆盖持锁者的数据。默认最多等待 3 轮，初始 200 毫秒，逐轮翻倍，单轮上限 1 秒。可配置 `ES_CACHE_RETRY_MAX`、`ES_CACHE_RETRY_DELAY`（微秒）。
+- 多进程部署建议使用同一 Redis 缓存和锁连接。缓存驱动不支持锁、版本读取失败或缓存不可用时直接查询 ES。缓存写入失败不会重放搜索。写入期间若缓存失效失败，会尝试记录告警，恢复后应主动调用 `clearIndexCache()`。搜索超时、分片失败和部分响应会报错，不写入缓存。
 - 写入后管理器会清理进程内 mapping 并更新 Laravel 查询缓存版本。别名查询还会跟踪 mapping 返回的物理索引版本。需要立即通过搜索读到结果时，单条和批量写入可用 [`refresh=wait_for`](https://www.elastic.co/docs/reference/elasticsearch/rest-apis/refresh-parameter)，或在整批导入后调用 `$indices->refresh($index)`。
 - 按条件写入和刷新通过索引元数据解析别名。缺少元数据读取权限时只能保证请求名失效。使用原生客户端、跳过 mapping 加载或在包外切换别名时，请对相关名称调用 `QueryBuilder::clearIndexCache($name)` 和 `QueryBuilder::clearMappingCache($name)`。常驻进程在其他进程切换映射后也要重新加载 mapping。
 - 工厂创建的适配器可直接传给四个管理器的构造函数。`EsClientInterface` 保持原样。自定义只读客户端可继续用于查询，需要写入时可在 Laravel 中另行绑定 `Contracts\DocumentClientInterface` 和 `Contracts\IndexClientInterface`。
@@ -428,7 +466,7 @@ k8s 或 NAT 之后时，该地址（如 `172.20.0.2:9200`）对应用侧通常�
 
 ## 测试
 
-CI 对 7.17.29、8.15.3、8.19.0、9.0.0、9.6.0 分别安装相同主次版本的 PHP 客户端，运行单测、真实集群集成测试及 MySQL 端到端测试。另有最小生产依赖检查，验证 SDK 9 在没有完整 Laravel 框架和 Testbench 的环境下能创建客户端及探活组件。
+CI 对 7.17.29、8.15.3、8.19.0、9.0.0、9.6.0 分别安装相同主次版本的 PHP 客户端，运行单测、真实集群集成测试、Redis 多进程竞争及 MySQL 端到端测试。另有最小生产依赖检查，验证 SDK 9 在没有完整 Laravel 框架和 Testbench 的环境下能创建客户端及探活组件。
 
 **请使用独立的测试数据库和集群。** 集成测试会重建测试表及索引，包括 `ES_DEFAULT_INDEX` 指定的索引。开启联调需设置 `ES_INTEGRATION=1`、`ES_PASSWORD` 和 `DB_*`，并安装 `pdo_mysql`。可设置 `ES_TEST_SERVER_VERSION`（如 `9.6.0`）校验实际服务端版本及 SDK 主次版本。
 
@@ -438,7 +476,9 @@ composer install
 composer test:unit
 # 测试其他集群版本时，在独立测试副本中执行 composer require "elasticsearch/elasticsearch:8.19.*" -W 等
 composer test:integration              # Docker ES @9200
+php scripts/check-redis-concurrency.php # 需 ext-redis、独立测试 Redis、ES_TEST_REDIS_HOST，可指定 ES_TEST_REDIS_PORT
 composer test:e2e                      # MySQL(13306) 灌数 → ES → 查询构建器全链路
+php scripts/probe-pagination.php       # 使用上一步的测试数据核对页码和游标遍历
 ```
 
 高级查询测试按真实服务端版本验证支持路径和拒绝路径。若测试集群已配置专用文本嵌入端点，可以在 `.env.testing` 设置 `ES_TEST_INFERENCE_ID`，在 ES 8.15+ 执行真实语义索引和检索。该测试向指定端点发送固定示例文本，可能产生推理费用。未设置时只验证语义能力开关及版本判断。

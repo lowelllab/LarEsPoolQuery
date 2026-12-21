@@ -5,7 +5,6 @@ namespace Lowell\EsQueryBuilder\Pagination;
 use Generator;
 use Illuminate\Pagination\LengthAwarePaginator;
 use Illuminate\Support\Collection;
-use Illuminate\Support\Facades\Log;
 use InvalidArgumentException;
 use Lowell\EsQueryBuilder\Advanced\PointInTime;
 use RuntimeException;
@@ -17,6 +16,7 @@ trait PaginatesQueries
     protected $offset = 0;
     protected $limit = 0;
     protected $searchAfter = null;
+    private bool $cursorPage = false;
 
     /**
      * 在同一快照内遍历命中记录。保留条件、排序和字段别名，take() 限制总行数。
@@ -47,7 +47,7 @@ trait PaginatesQueries
         }
         $limit = $this->getLimit();
         $pit = new PointInTime($this->client, $this->capabilities());
-        $size = $limit > 0 ? min($pageSize, $limit) : $pageSize;
+        $size = min($pageSize, $this->maxResultWindow(), $limit ?: PHP_INT_MAX);
         foreach ($pit->iterate($params['index'], $body, $size, $keepAlive) as $key => $hit) {
             yield $this->processResults(['hits' => ['hits' => [$hit]]])->first();
             if ($limit > 0 && $key + 1 >= $limit) {
@@ -61,6 +61,9 @@ trait PaginatesQueries
      */
     public function skip(int $value)
     {
+        if ($value < 0) {
+            throw new InvalidArgumentException('skip() must be non-negative.');
+        }
         $this->offset = $value;
         return $this;
     }
@@ -70,6 +73,9 @@ trait PaginatesQueries
      */
     public function take(int $value)
     {
+        if ($value < 0) {
+            throw new InvalidArgumentException('take() must be non-negative.');
+        }
         $this->limit = $value;
         return $this;
     }
@@ -79,6 +85,19 @@ trait PaginatesQueries
         return (int) $this->limit;
     }
 
+    public function maxResultWindow(): int
+    {
+        return SearchAfterPaginator::positiveInt($this->config['max_result_window'], 'max_result_window');
+    }
+
+    /** get() 的 take 是请求大小。PIT 的 take 则是可跨多页的总条数。 */
+    private function assertResultWindow(): void
+    {
+        if (($this->limit ?: 10) > $this->maxResultWindow() - $this->offset) {
+            throw new InvalidArgumentException('Requested window exceeds max_result_window; use search_after or PIT.');
+        }
+    }
+
     /**
      * 设置 search_after 分页的排序值
      * @param array $searchAfter
@@ -86,7 +105,7 @@ trait PaginatesQueries
      */
     public function searchAfter(array $searchAfter)
     {
-        $this->searchAfter = $searchAfter;
+        $this->searchAfter = SearchAfterPaginator::cursor($searchAfter);
         return $this;
     }
 
@@ -108,73 +127,108 @@ trait PaginatesQueries
     /** @return LengthAwarePaginator */
     public function autoPaginate(int $perPage = 15)
     {
-        $requestedPerPage = request()->input('pageSize', $perPage);
-        // 已有游标时继续当前遍历，避免切换为独立的 Scroll 会话。
-        if (!empty($this->searchAfter) || !empty(request()->input('last_sort'))) {
-            return $this->paginate($requestedPerPage);
+        $size = SearchAfterPaginator::positiveInt(request()->input('pageSize', $perPage), 'pageSize');
+        if (request()->has('scroll_token')) {
+            if ($this->searchAfter !== null || request()->has('last_sort')) {
+                throw new InvalidArgumentException('scroll_token and search_after cannot be combined.');
+            }
+            return $this->scrollPaginate($size);
         }
-
-        $page = request()->page ?? 1;
-        $total = $this->count();
-        if ($total <= 10000 && $page <= 10) {
-            return $this->paginate($requestedPerPage);
-        }
-
-        if ($total <= 200000) {
-            Log::warning('Missing last_sort parameter for deep pagination', [
-                'page' => $page,
-                'total' => $total
-            ]);
-            return $this->paginate($requestedPerPage);
-        }
-
-        return $this->scrollPaginate($requestedPerPage);
+        return $this->paginateRequest($size, null, ['*'], true);
     }
 
     public function paginate(int $perPage = 15, $page = null, $columns = ['*'])
     {
+        return $this->paginateRequest($perPage, $page, $columns, false);
+    }
+
+    /** 从第一页启用游标模式，仅提供下一页链接。 */
+    public function cursorPaginate(int $perPage = 15, $page = null, $columns = ['*']): LengthAwarePaginator
+    {
+        return $this->paginateRequest($perPage, $page, $columns, false, true);
+    }
+
+    private function paginateRequest(
+        int $perPage,
+        mixed $page,
+        mixed $columns,
+        bool $automatic,
+        bool $cursor = false,
+    ): LengthAwarePaginator {
+        $page = SearchAfterPaginator::positiveInt($page ?? request()->input('page', 1), 'page');
+        SearchAfterPaginator::positiveInt($perPage, 'perPage');
+        $previous = [$this->select, $this->fieldAliases, $this->searchAfter, $this->limit, $this->cursorPage];
+        $scroll = false;
         try {
-            $page = max(1, (int) ($page ?? request()->input('page', 1)));
             if ($columns !== ['*']) {
                 $this->select($columns);
             }
-            $cursor = SearchAfterPaginator::cursor(request()->input('last_sort'));
-            if ($cursor !== null) {
-                $this->searchAfter($cursor);
+            if (request()->has('last_sort')) {
+                $requested = SearchAfterPaginator::cursor(request()->input('last_sort'));
+                if ($this->searchAfter !== null && $this->searchAfter !== $requested) {
+                    throw new InvalidArgumentException('Conflicting last_sort and search_after values.');
+                }
+                $this->searchAfter = $requested;
+            }
+            if ($cursor && $page > 1 && $this->searchAfter === null) {
+                throw new InvalidArgumentException('cursorPaginate requires last_sort after the first page.');
+            }
+            $this->cursorPage = $cursor || $this->searchAfter !== null;
+            $knownTotal = null;
+            if ($automatic && !$this->cursorPage) {
+                $count = $this->preparedParams(true);
+                $total = $this->queryTotal($count);
+                if ($total > 200000) {
+                    $scroll = true;
+                    return $this->scrollPaginate($perPage);
+                }
+                // 缓存的总数必须在同一个索引版本快照内读取，不能复用此前的计数。
+                if (!$this->useCache) {
+                    $knownTotal = ['params' => $count, 'total' => $total];
+                }
             }
             [$page, $perPage] = SearchAfterPaginator::window(
                 $page,
                 $perPage,
-                !empty($this->searchAfter),
-                $this->config['max_result_window'],
+                $this->cursorPage,
+                $this->maxResultWindow(),
                 $this->config['throw_exceptions'],
                 $this->index,
             );
             $this->take($perPage);
 
-            [$items, $total] = $this->pageData($page, $perPage, function (array $params, array $countParams) {
-                $total = $this->queryTotal($countParams);
-                $this->logQuery($params);
-                return [$this->processResults($this->client->search($params)), $total];
-            });
-            return SearchAfterPaginator::make($items, $total, $perPage, $page, $this->getLastSortValue($items));
+            [$items, $total] = $this->pageData(
+                $page,
+                $perPage,
+                function (array $params, array $countParams) use ($knownTotal, $perPage) {
+                    $total = $countParams === ($knownTotal['params'] ?? null)
+                        ? $knownTotal['total']
+                        : $this->queryTotal($countParams);
+                    $this->logQuery($params);
+                    $items = $this->cursorPage
+                        ? $this->readCursorPage($params, $perPage)
+                        : $this->processResults($this->searchResponse($params));
+                    return [$items, $total];
+                }
+            );
+            // 游标请求仅用页码展示位置，不能据此判断是否读到了末页。
+            $canAdvance = $this->cursorPage ? $items->count() > $perPage : null;
+            if ($canAdvance) {
+                $items = $items->take($perPage);
+            }
+            return SearchAfterPaginator::make($items, $total, $perPage, $page, $this->getLastSortValue($items), $canAdvance);
         } catch (InvalidArgumentException $e) {
             // 调用方写错了查询，不属于「ES 不可达」的降级范围；吞掉等于又回到静默出错
             throw $e;
         } catch (Throwable $e) {
             $errorMsg = "ES Paginate failed: {$e->getMessage()}";
-            Log::error($errorMsg, [
-                'exception' => $e,
-                'index' => $this->index,
-                'page' => $page ?? 1,
-                'per_page' => $perPage
-            ]);
-
-            if ($this->config['throw_exceptions']) {
+            if ($scroll || $this->config['throw_exceptions'] || $this->cursorPage || $e instanceof \UnexpectedValueException) {
                 throw new RuntimeException($errorMsg, 500, $e);
             }
 
-            return new LengthAwarePaginator([], 0, $perPage);
+            return new LengthAwarePaginator([], 0, $perPage, $page);
+        } finally {
+            [$this->select, $this->fieldAliases, $this->searchAfter, $this->limit, $this->cursorPage] = $previous;
         }
     }
 
@@ -183,51 +237,86 @@ trait PaginatesQueries
     {
         $count = $this->preparedParams(true);
         $params = $this->preparedParams();
-        if (empty($this->searchAfter)) {
+        if (!$this->cursorPage) {
             $params['from'] = ($page - 1) * $perPage;
+        } else {
+            if (empty($params['body']['sort'])) {
+                throw new InvalidArgumentException('cursorPaginate requires an explicit sort.');
+            }
+            if (($params['body']['search_after'] ?? null) !== $this->searchAfter || ($params['from'] ?? 0) !== 0
+                || isset($params['body']['from']) || ($params['size'] ?? null) !== $perPage || isset($params['body']['size'])) {
+                throw new InvalidArgumentException('Cannot override search_after, from or size during cursor pagination.');
+            }
+            unset($params['from']);
+            $params['size'] = SearchAfterPage::requestSize($perPage, $this->maxResultWindow());
         }
         return ['search' => $params, 'count' => $count];
     }
 
-    /** 默认通过 session 维护 scroll_id，只允许顺序翻页。 */
+    private function readCursorPage(array $params, int $perPage): Collection
+    {
+        return SearchAfterPage::read(
+            $this->searchAfter,
+            SearchAfterPaginator::sortWidth($params['body']['sort']),
+            $perPage,
+            $this->maxResultWindow(),
+            function (?array $after, int $size) use ($params): Collection {
+                if (($params['body']['search_after'] ?? null) !== $after) {
+                    $params['body']['search_after'] = $after;
+                    $params['size'] = $size;
+                    $params = $this->finalizeParams($params);
+                }
+                return $this->processResults($this->searchResponse($params));
+            },
+        );
+    }
+
+    /** 默认使用 session 中独立的滚动快照，后续请求请沿用 nextPageUrl()。 */
     public function scrollPaginate(int $perPage = 15, string $scroll = '1m', $storeScrollIdCallback = null)
     {
-        try {
-            $total = $this->queryTotal();
-            $page = min(max(1, (int) (request()->page ?? 1)), max(1, (int) ceil($total / $perPage)));
-            $paginator = new ScrollPaginator($this->client);
-            $response = $paginator->fetch($page, $scroll, function () use ($perPage, $scroll) {
-                $params = $this->preparedParams();
-                $params['size'] = $perPage;
-                $params['scroll'] = $scroll;
-                $this->logQuery($params);
-                return $this->client->search($params);
-            }, $storeScrollIdCallback);
+        $page = SearchAfterPaginator::positiveInt(request()->input('page', 1), 'page');
+        if ($perPage < 1 || $perPage > $this->maxResultWindow()) {
+            throw new InvalidArgumentException('Scroll requires a positive perPage within max_result_window.');
+        }
+        if ($storeScrollIdCallback !== null && !is_callable($storeScrollIdCallback)) {
+            throw new InvalidArgumentException('Scroll ID storage must be callable.');
+        }
 
-            return new LengthAwarePaginator(
-                $this->processResults($response),
-                $total,
-                $perPage,
-                $page,
-                ['path' => request()->url(), 'query' => request()->query()]
+        try {
+            $params = $this->buildParams();
+            if (($params['from'] ?? 0) !== 0 || ($params['body']['from'] ?? 0) !== 0
+                || array_intersect(['pit', 'search_after', 'collapse', 'slice'], array_keys($params['body']))) {
+                throw new InvalidArgumentException('Scroll cannot be combined with skip, PIT, search_after, collapse or slice.');
+            }
+            unset($params['from'], $params['body']['from'], $params['body']['size'], $params['track_total_hits']);
+            $params['size'] = $perPage;
+            $params['scroll'] = $scroll;
+            $params['body']['track_total_hits'] = true;
+            $params = $this->finalizeParams($params);
+            if ($page === 1) {
+                $this->logQuery($params);
+            }
+            return (new ScrollPaginator($this->client, $this->cacheScopeKey()))->fetch(
+                $page, $params, $this->fieldAliases, $storeScrollIdCallback, $this->processResults(...),
             );
         } catch (InvalidArgumentException $e) {
-            // 调用方写错了查询，不参与降级
             throw $e;
         } catch (Throwable $e) {
-            $errorMsg = "ES Scroll Paginate failed: {$e->getMessage()}";
-            Log::error($errorMsg, ['exception' => $e]);
-
-            if ($this->config['throw_exceptions']) {
-                throw new \RuntimeException($errorMsg, 500, $e);
+            // 已开始的遍历或不完整的响应不能降级为空页，否则调用方会静默丢失数据。
+            if ($page > 1 || $e instanceof \UnexpectedValueException || $this->config['throw_exceptions']) {
+                throw new RuntimeException('ES Scroll Paginate failed: ' . $e->getMessage(), 500, $e);
             }
-
             return new LengthAwarePaginator([], 0, $perPage);
         }
     }
 
+    /** 支持默认存储返回的 scroll_token 及自定义存储持有的原始 Scroll ID。 */
     public function clearScroll($scrollId)
     {
-        return (new ScrollPaginator($this->client))->clear($scrollId);
+        $paginator = new ScrollPaginator($this->client, $this->cacheScopeKey());
+        if (is_string($scrollId) && str_starts_with($scrollId, 'esqb_')) {
+            return $paginator->clearToken($scrollId);
+        }
+        return $paginator->clear($scrollId);
     }
 }

@@ -589,22 +589,29 @@ SQL);
         $page1 = $this->qb()->orderBy('id', 'asc')->scrollPaginate(40);
         $ids = array_merge($ids, $this->ids($page1->items()));
 
-        request()->merge(['page' => 2]);
-        $page2 = $this->qb()->orderBy('id', 'asc')->scrollPaginate(40);
-        $ids = array_merge($ids, $this->ids($page2->items()));
+        try {
+            request()->merge(['page' => 2]);
+            $page2 = $this->qb()->orderBy('id', 'asc')->scrollPaginate(40);
+            $ids = array_merge($ids, $this->ids($page2->items()));
 
-        $this->assertCount(80, $ids);
-        $this->assertCount(80, array_unique($ids), 'scroll 两批之间不应重复');
+            $this->assertCount(80, $ids);
+            $this->assertCount(80, array_unique($ids), 'scroll 两批之间不应重复');
+        } finally {
+            $this->assertTrue($this->qb()->clearScroll($page1->scroll_token));
+        }
     }
 
     public function test_scroll_paginate_rejects_page_jump(): void
     {
         request()->merge(['page' => 1]);
-        $this->qb()->orderBy('id', 'asc')->scrollPaginate(40);
-
-        request()->merge(['page' => 5]);
-        $this->expectException(RuntimeException::class);
-        $this->qb()->orderBy('id', 'asc')->scrollPaginate(40);
+        $page = $this->qb()->orderBy('id', 'asc')->scrollPaginate(40);
+        try {
+            request()->merge(['page' => 5]);
+            $this->expectException(RuntimeException::class);
+            $this->qb()->orderBy('id', 'asc')->scrollPaginate(40);
+        } finally {
+            $this->assertTrue($this->qb()->clearScroll($page->scroll_token));
+        }
     }
 
     // ------------------------------------------------------------------

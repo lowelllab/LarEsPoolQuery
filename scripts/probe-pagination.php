@@ -75,15 +75,15 @@ for ($page = 1; $page <= $maxPage; $page++) {
     );
 }
 
-// 越界页应被钳制到最后一页（不重复计入 coverage）
+// 请求窗口仍在 max_result_window 内，但超过实际末页时保留页码并返回空页。
 $overflow = qb($client, $index)->whereNull('deleted_at', 'filter')->orderBy('id', 'asc')->paginate($perPage, $maxPage + 5);
 echo sprintf(
-    "overflow page=%d clamped_to=%d ids=[%s]\n",
+    "overflow page=%d currentPage=%d ids=[%s]\n",
     $maxPage + 5,
     $overflow->currentPage(),
     implode(',', ids($overflow->items()))
 );
-$ok = $ok && $overflow->currentPage() === $maxPage;
+$ok = $ok && $overflow->currentPage() === $maxPage + 5 && !$overflow->items();
 
 $unique = array_values(array_unique($allIds));
 sort($unique);
@@ -111,7 +111,7 @@ $contiguous = !empty($id2) && max($id1) < min($id2);
 echo 'no_overlap=', $noOverlap ? 'YES' : 'NO', ' contiguous_asc=', $contiguous ? 'YES' : 'NO', "\n";
 $ok = $ok && $noOverlap && $contiguous;
 
-$sort2 = $page2->last()['sort'] ?? null;
+$sort2 = $page2->last()['_sort'] ?? null;
 if ($sort2) {
     $page3 = qb($client, $index)->whereNull('deleted_at', 'filter')->orderBy('id', 'asc')
         ->searchAfter($sort2)->take(4)->get();
@@ -128,6 +128,20 @@ try {
 } catch (InvalidArgumentException $e) {
     echo 'OK: ', $e->getMessage(), "\n";
 }
+
+echo "\n========== D) cursorPaginate ==========\n";
+$cursorIds = [];
+do {
+    $cursor = qb($client, $index)->whereNull('deleted_at', 'filter')->orderBy('id')->cursorPaginate($perPage);
+    array_push($cursorIds, ...ids($cursor->items()));
+    $ok = $ok && $cursor->previousPageUrl() === null;
+    if ($url = $cursor->nextPageUrl()) {
+        parse_str(parse_url($url, PHP_URL_QUERY), $args);
+        request()->replace($args);
+    }
+} while ($url && $cursor->currentPage() < $maxPage);
+$ok = $ok && !$url && $cursorIds === $allIds;
+echo 'cursor ids=[', implode(',', $cursorIds), "]\n";
 
 echo "\n========== RESULT ==========\n";
 echo $ok ? "PASS\n" : "FAIL\n";

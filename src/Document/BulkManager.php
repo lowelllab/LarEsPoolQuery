@@ -17,8 +17,10 @@ final class BulkManager
     private const OPTIONS = ['refresh', 'routing', 'timeout', 'wait_for_active_shards', 'pipeline', 'require_alias'];
     private const ACTIONS = ['index', 'create', 'update', 'upsert', 'delete'];
 
-    public function __construct(private readonly DocumentClientInterface $client)
-    {
+    public function __construct(
+        private readonly DocumentClientInterface $client,
+        private readonly bool|string|null $defaultRefresh = null,
+    ) {
     }
 
     /**
@@ -57,7 +59,7 @@ final class BulkManager
         if ($chunkSize < 1) {
             throw new InvalidArgumentException('Bulk chunkSize must be positive.');
         }
-        $options = WriteGuard::options($options, self::OPTIONS);
+        $options = WriteGuard::options($options, self::OPTIONS, $this->defaultRefresh);
         $body = $actions = [];
 
         foreach ($operations as $operation) {
@@ -217,8 +219,8 @@ final class BulkManager
                 throw new UnexpectedValueException('Elasticsearch reported bulk errors without a failed item.');
             }
         } catch (UnexpectedValueException $e) {
-            // 响应异常时已有写入可能生效，保守地让目标缓存失效。
-            WriteCacheInvalidator::invalidate(...array_unique([$index, ...$written]));
+            // 不完整的响应可能缺少已写入的物理索引，尽量通过别名补全。
+            WriteCacheInvalidator::invalidateResolved($this->client, $index, ...$written);
             throw $e;
         }
         if ($written !== []) {

@@ -30,6 +30,12 @@ return [
         'semantic_search' => env('ES_SEMANTIC_SEARCH_ENABLED', false),
     ],
 
+    // 未设置时沿用 Elasticsearch 的默认刷新策略。按条件写入只支持 true / false。
+    'write' => [
+        'refresh' => env('ES_WRITE_REFRESH'),
+        'by_query_refresh' => env('ES_BY_QUERY_REFRESH'),
+    ],
+
     'query_builder' => [
         'log_queries' => filter_var(env('ES_LOG_QUERIES', false), FILTER_VALIDATE_BOOLEAN),
         'throw_exceptions' => filter_var(env('ES_THROW_EXCEPTIONS', true), FILTER_VALIDATE_BOOLEAN),

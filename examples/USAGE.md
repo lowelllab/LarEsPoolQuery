@@ -118,23 +118,30 @@ $rows = $qb->get();
 ## 5. 排序 / 分页 / 缓存 / 聚合
 
 ```php
-// from/size：浅分页；返回 LengthAwarePaginator，含 total / last_sort
-$page1 = $qb->whereNull('deleted_at', 'filter')->orderBy('id', 'asc')->paginate(4, 1);
-$page2 = $qb->whereNull('deleted_at', 'filter')->orderBy('id', 'asc')->paginate(4, 2);
+$sorted = $qb->newQuery()->whereNull('deleted_at', 'filter')->orderBy('id');
+$page1 = $sorted->paginate(4, 1);
+$page2 = $sorted->paginate(4, 2);
 
-// search_after：深分页；必须 orderBy + take/size>0，cursor 用上一页 last_sort
-$page2sa = $qb->orderBy('id', 'asc')->searchAfter($page1->last_sort)->take(4)->get();
+// 手动续页要使用相同的排序与筛选，避免在原构建器上重复添加 orderBy。
+$page2sa = (clone $sorted)->searchAfter($page1->last_sort)->take(4)->get();
 
-$qb->withCache(true)->cacheTTL(600)->setVersion('2.1')->get();
+// 在独立的 HTTP 列表路由中，每次用相同查询处理 nextPageUrl() 携带的参数。
+$cursor = $sorted->cursorPaginate(4);
+$next = $cursor->nextPageUrl();
 
-$qb->count();
-$qb->distinct('parent_uniqid')->paginate(20); // collapse；count 走 cardinality
+// 后台导出期间允许并发更新时使用快照。
+foreach ($sorted->pitIterator(500) as $row) {
+    // 处理一条记录
+}
+
+$sorted->withCache()->cacheStrategy('custom')->cacheTTL(600)->setVersion('2.1')->get();
+$sorted->count();
+$qb->newQuery()->distinct('parent_uniqid')->paginate(20);
 ```
 
-边界：`from/size` 受 `max_result_window`（默认 10000）；越界页码会被钳到最后一页；`search_after` 无 `take` 会抛错。  
-本地探针：`php scripts/probe-pagination.php`（需已 `composer test:e2e`）。
+`paginate()` 的请求窗口受 `max_result_window` 限制，窗口内超过实际末页返回空集合。游标分页使用唯一且可排序的业务字段作为最后一项，重复的边界值会触发异常。分页探针可在执行 `composer test:e2e` 后运行 `php scripts/probe-pagination.php`。
 
-宿主建议 `CACHE_DRIVER=redis`；包只依赖 `illuminate/cache`。
+多进程共享缓存建议使用 Redis。需要写后立即可搜时，单条和批量写入可设置 `ES_WRITE_REFRESH=wait_for`。关闭自动刷新时请使用 `refresh=true` 或在整批写完后调用 `IndexManager::refresh()`。详见[深分页与并发读取](../README.md#深分页与并发读取)和[缓存与接入](../README.md#缓存与接入)。
 
 ---
 

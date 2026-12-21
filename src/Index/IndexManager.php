@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Lowell\EsQueryBuilder\Index;
 
 use InvalidArgumentException;
+use Lowell\EsQueryBuilder\Advanced\ResponseGuard;
 use Lowell\EsQueryBuilder\Cache\WriteCacheInvalidator;
 use Lowell\EsQueryBuilder\Contracts\IndexClientInterface;
 use Lowell\EsQueryBuilder\Support\WriteGuard;
@@ -80,6 +81,7 @@ final class IndexManager
         if (($response['_shards']['failed'] ?? null) !== 0) {
             throw new RuntimeException("Elasticsearch did not confirm a successful refresh for {$index}.");
         }
+        ResponseGuard::assertComplete($response);
         return $response;
     }
 

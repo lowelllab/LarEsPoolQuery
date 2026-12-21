@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased（深分页、缓存一致性与并发控制）
+
+### Added
+- 新增 `cursorPaginate()`，只生成下一页链接。与 `SearchAfterIterator` 共用边界检查，跨页排序值重复时明确报错。并发写入期间的完整导出可使用 `pitIterator()`。
+- 新增 `ES_WRITE_REFRESH`、`ES_BY_QUERY_REFRESH`，支持独立控制普通写入与按条件写入的可见性。未设置时沿用 ES 默认行为。
+- 增加超过一万条记录的分页、写入后刷新、Scroll 响应丢失和 Redis 多进程竞争测试。
+
+### Changed
+- 普通页码链接不再携带 `last_sort`。游标、页大小和负偏移的校验更严格，`skip()` 单独使用时保留默认 10 条窗口。分页不再覆盖查询对象原有的字段、页大小和游标。
+- 默认 Scroll 会话使用 `scroll_token` 隔离多个窗口，续页请使用 `nextPageUrl()`。请求不自动重放，结束时尝试释放上下文，部署升级前尚未完成的旧会话需要重新开始。
+- 缓存键更新，旧结果按 TTL 过期。读请求在写入缓存前拒绝部分响应。普通与分页查询使用有归属的锁、加锁后二次检查及限时回源。Redis 索引版本采用原子递增。
+
 ## Unreleased（DSL 优化与嵌套属性筛选）
 
 ### Added

@@ -53,7 +53,7 @@ class CacheAndPaginationTest extends TestCase
 
             public function lockCurrentPage(): void
             {
-                Cache::put('lock:' . $this->generateCacheKey(), 1, 60);
+                Cache::lock('lock:' . $this->generateCacheKey(), 60)->get();
             }
 
             protected function retryGetCache(string $cacheKey, ?string $fullKey = null): Collection
@@ -215,11 +215,14 @@ class CacheAndPaginationTest extends TestCase
 
     public function test_custom_scroll_store_keeps_the_latest_id_and_leaves_session_untouched(): void
     {
-        $client = new class([], ['_scroll_id' => 'first'], 4) extends FakeEsClient {
+        $client = new class([], [
+            '_scroll_id' => 'first',
+            'hits' => ['total' => ['value' => 3], 'hits' => [['_id' => '1'], ['_id' => '2']]],
+        ]) extends FakeEsClient {
             public function scroll(array $params): array
             {
                 parent::scroll($params);
-                return ['_scroll_id' => 'second', 'hits' => ['hits' => [['_id' => '3']]]];
+                return ['_scroll_id' => 'second', 'hits' => ['total' => ['value' => 3], 'hits' => [['_id' => '3']]]];
             }
         };
         $id = null;
@@ -232,8 +235,11 @@ class CacheAndPaginationTest extends TestCase
         request()->merge(['page' => 2]);
         $page = $query->scrollPaginate(2, '30s', $store);
         $this->assertSame('3', $page->items()[0]['_id']);
-        $this->assertSame(['scroll_id' => 'first', 'scroll' => '30s'], $client->calls[3]['params']);
+        $this->assertSame(['search', 'scroll', 'clearScroll'], array_column($client->calls, 'method'));
+        $this->assertSame(['scroll_id' => 'first', 'scroll' => '30s'], $client->calls[1]['params']);
+        $this->assertSame('second', $client->calls[2]['params']['scroll_id']);
         $this->assertSame('second', $id);
         $this->assertFalse(session()->has('es_scroll_id'));
+        $this->assertFalse(session()->has('es_scroll_contexts'));
     }
 }

@@ -45,6 +45,9 @@ abstract class ModernElasticsearchAdapter implements EsClientInterface, Document
 
     public function search(array $params): array
     {
+        if (isset($params['scroll'])) {
+            return $this->writeOnce('search', $params);
+        }
         return $this->toArray($this->client->search($params));
     }
 
@@ -56,16 +59,6 @@ abstract class ModernElasticsearchAdapter implements EsClientInterface, Document
     public function get(array $params): array
     {
         return $this->toArray($this->client->get($params));
-    }
-
-    public function scroll(array $params): array
-    {
-        return $this->toArray($this->client->scroll($params));
-    }
-
-    public function clearScroll(array $params): array
-    {
-        return $this->toArray($this->client->clearScroll($params));
     }
 
     public function getMapping(array $params): array

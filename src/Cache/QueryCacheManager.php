@@ -2,91 +2,166 @@
 
 namespace Lowell\EsQueryBuilder\Cache;
 
+use Illuminate\Cache\ArrayStore;
+use Illuminate\Cache\RedisStore;
+use Illuminate\Contracts\Cache\LockProvider;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Log;
 use Throwable;
 
-/**
- * 一次查询对应一组固定的缓存键，重试期间也不切换到新的索引版本。
- * @internal
- */
+/** @internal 按请求快照读写同一版本的键，失效时在途查询只能回填旧版本。 */
 final class QueryCacheManager
 {
     public function __construct(
         private readonly string $pageKey,
-        private readonly ?string $fullKey,
+        private readonly ?string $fullKey = null,
     ) {
     }
 
     public static function version(string $key): int
     {
         try {
-            return (int) Cache::get($key, 0);
-        } catch (Throwable) {
-            return 0;
+            $store = Cache::getStore();
+            if (!$store instanceof LockProvider) {
+                throw new CacheUnavailable('Cache store does not support locks.');
+            }
+            $version = Cache::get($key);
+            if ($version === null && $store instanceof RedisStore) {
+                self::seedRedisVersion($key);
+                $version = Cache::get($key);
+            }
+            if ($version === null && !$store instanceof RedisStore) {
+                return 0;
+            }
+            if (filter_var($version, FILTER_VALIDATE_INT, ['options' => ['min_range' => 0]]) === false) {
+                throw new CacheUnavailable('Invalid index cache version.');
+            }
+            return (int) $version;
+        } catch (Throwable $error) {
+            // 无法读取版本时，不能以版本 0 查找历史结果。
+            throw new CacheUnavailable('Cannot read index cache version.', 0, $error);
         }
+    }
+
+    /** Redis 可能单独淘汰版本键。用原子 add 初始化随机起点，避免重新命中历史版本。 */
+    private static function seedRedisVersion(string $key): void
+    {
+        Cache::add($key, random_int(1, PHP_INT_MAX >> 1), 365 * 86400);
     }
 
     public static function invalidate(string $index, string $key): void
     {
         try {
-            $current = (int) Cache::get($key, 0);
-            Cache::forever($key, $current + 1);
-        } catch (Throwable $e) {
-            Log::warning('Failed to bump index cache version', ['index' => $index, 'exception' => $e]);
-        }
-    }
-
-    /** 首次读取和锁竞争重试使用相同的查找顺序。 */
-    public function read(callable $slice): ?Collection
-    {
-        $page = Cache::get($this->pageKey);
-        if ($page instanceof Collection) {
-            return $page;
-        }
-        if ($this->fullKey !== null) {
-            $full = Cache::get($this->fullKey);
-            if ($full instanceof Collection) {
-                return $slice($full);
+            $store = Cache::getStore();
+            if ($store instanceof RedisStore || $store instanceof ArrayStore) {
+                if ($store instanceof RedisStore) {
+                    self::seedRedisVersion($key);
+                }
+                if (Cache::increment($key) === false) {
+                    throw new CacheUnavailable('Cache increment failed.');
+                }
+            } elseif ($store instanceof LockProvider) {
+                // 文件驱动的 increment 是读后写，数据库驱动的 increment 要求键已存在。
+                $store->lock('lock:' . $key, 10)->block(2, static function () use ($key) {
+                    if (!Cache::forever($key, self::version($key) + 1)) {
+                        throw new CacheUnavailable('Cache version update failed.');
+                    }
+                });
             }
+        } catch (Throwable $error) {
+            // ES 写入可能已成功，缓存或日志故障不能诱发写入重放。
+            self::warn('Failed to bump index cache version', ['index' => $index, 'error' => $error::class]);
         }
-        return null;
     }
 
-    public function retry(callable $slice, int $attempts, int $delay): ?Collection
+    /** null 切片回调表示 paginate 缓存，数据为 [Collection, int]。 */
+    private function read(?callable $slice): Collection|array|null
     {
+        try {
+            $page = Cache::get($this->pageKey);
+            if ($slice === null) {
+                return is_array($page) && ($page[0] ?? null) instanceof Collection && is_int($page[1] ?? null)
+                    ? [clone $page[0], $page[1]] : null;
+            }
+            if ($page instanceof Collection) {
+                return clone $page;
+            }
+            $full = $this->fullKey === null ? null : Cache::get($this->fullKey);
+        } catch (Throwable $error) {
+            throw new CacheUnavailable('Cannot read query cache.', 0, $error);
+        }
+        return $full instanceof Collection ? $slice(clone $full) : null;
+    }
+
+    public function retry(?callable $slice, int $attempts, int $delay): Collection|array|null
+    {
+        $delay = max(0, min(1000000, $delay));
         for ($attempt = 0; $attempt < $attempts; ++$attempt) {
             usleep($delay);
             $hit = $this->read($slice);
             if ($hit !== null) {
                 return $hit;
             }
-            $delay *= 2;
+            $delay = min(1000000, $delay * 2);
         }
         return null;
     }
 
-    /** 未取得锁时由调用方决定重试和回源策略。 */
-    public function withLock(int $ttl, callable $fetch): ?Collection
+    /** $load 返回 [结果, 是否为完整集合]。仅缓存 I/O 故障可降级，禁止重放失败的搜索。 */
+    public function remember(int $ttl, int $lockTtl, callable $load, callable $wait, ?callable $slice = null): Collection|array
     {
-        $lock = 'lock:' . $this->pageKey;
-        if (!Cache::add($lock, 1, $ttl)) {
-            return null;
+        $hit = $this->read($slice);
+        if ($hit !== null) {
+            return $hit;
+        }
+
+        try {
+            $lock = Cache::lock('lock:' . $this->pageKey, $lockTtl);
+            $started = hrtime(true);
+            $acquired = $lock->get();
+        } catch (Throwable $error) {
+            throw new CacheUnavailable('Cannot acquire query cache lock.', 0, $error);
+        }
+        if (!$acquired) {
+            return $wait();
         }
         try {
-            return $fetch();
-        } catch (Throwable $e) {
-            Log::error('ES query failed while holding lock', ['exception' => $e, 'key' => $this->pageKey]);
-            throw $e;
+            // 首次未命中到获得锁之间，前一持有者可能已写完并释放锁。
+            $hit = $this->read($slice);
+            if ($hit !== null) {
+                return $hit;
+            }
+            [$result, $complete] = $load();
+            $key = $complete && $this->fullKey !== null ? $this->fullKey : $this->pageKey;
+            $items = $result instanceof Collection ? $result : $result[0];
+            try {
+                // 超时的旧持有者不能覆盖新结果。add 也保护与其他窗口共享的 full key。
+                if ($ttl > 0 && hrtime(true) - $started < $lockTtl * 1000000000
+                    && (!method_exists($lock, 'isOwnedByCurrentProcess') || $lock->isOwnedByCurrentProcess())) {
+                    // ArrayStore 默认按引用保留对象，调用方修改返回集合不能改变缓存。
+                    $payload = $result instanceof Collection ? clone $result : [clone $items, $result[1]];
+                    Cache::add($key, $payload, $items->isEmpty() ? min(60, $ttl) : $ttl);
+                }
+            } catch (Throwable $error) {
+                self::warn('Failed to write query cache', ['error' => $error::class]);
+            }
+            return $result;
         } finally {
-            Cache::forget($lock);
+            try {
+                $lock->release();
+            } catch (Throwable $error) {
+                self::warn('Failed to release query lock', ['error' => $error::class]);
+            }
         }
     }
 
-    public function put(Collection $result, int $ttl, bool $complete = false): void
+    public static function warn(string $message, array $context = []): void
     {
-        $key = $complete && $this->fullKey !== null ? $this->fullKey : $this->pageKey;
-        Cache::put($key, $result, $result->isEmpty() ? min(60, $ttl) : $ttl);
+        try {
+            Log::warning($message, $context);
+        } catch (Throwable) {
+            // 日志不可用不改变回源结果。
+        }
     }
 }

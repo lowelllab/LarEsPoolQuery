@@ -14,13 +14,22 @@ use Throwable;
 final class WriteCacheInvalidator
 {
     /** 按条件写入和刷新不会返回 _index，尽量解析实际索引，避免别名与物理索引缓存不一致。 */
-    public static function invalidateResolved(DocumentClientInterface|IndexClientInterface $client, string $target): void
-    {
-        $targets = [$target];
+    public static function invalidateResolved(
+        DocumentClientInterface|IndexClientInterface $client,
+        string $target,
+        string ...$knownTargets,
+    ): void {
+        $targets = [$target, ...$knownTargets];
         if ($client instanceof IndexClientInterface && Cache::getFacadeApplication()?->bound('cache')) {
             try {
                 $metadata = $client->getAlias(['index' => $target]);
-                $targets = [...$targets, ...array_map('strval', array_keys($metadata))];
+                foreach ($metadata as $index => $info) {
+                    $targets[] = (string) $index;
+                    // 使用 skip_bootstrap 的读请求没有物理索引信息，也要让别名缓存失效。
+                    foreach (($info['aliases'] ?? []) as $alias => $_) {
+                        $targets[] = (string) $alias;
+                    }
+                }
             } catch (Throwable) {
                 // 仅有写入权限时仍要清理请求名，元数据读取失败不能掩盖原始写入结果。
             }

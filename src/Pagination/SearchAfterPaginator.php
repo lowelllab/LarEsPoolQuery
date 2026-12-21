@@ -7,6 +7,7 @@ use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\Log;
 use InvalidArgumentException;
 use RuntimeException;
+use Throwable;
 
 /** @internal 普通分页与游标分页共用的窗口、游标和链接处理。 */
 final class SearchAfterPaginator
@@ -22,38 +23,66 @@ final class SearchAfterPaginator
         return is_array($cursor) ? $cursor : null;
     }
 
-    public static function cursor(mixed $value): ?array
+    public static function cursor(mixed $value): array
     {
-        if (empty($value)) {
-            return null;
+        // 保持对象与 JSON 列表的区别，防止 {"0": 1} 被当作有效游标。
+        $cursor = is_string($value) ? json_decode($value, false, 512, JSON_BIGINT_AS_STRING) : $value;
+        if (!is_array($cursor) || !$cursor || !array_is_list($cursor)) {
+            throw new InvalidArgumentException('last_sort / search_after must be a non-empty list.');
         }
-        $cursor = is_string($value) ? json_decode($value, true) : $value;
-        if (is_array($cursor)) {
-            return $cursor;
+        foreach ($cursor as $entry) {
+            if ((!is_scalar($entry) && $entry !== null) || (is_float($entry) && !is_finite($entry))) {
+                throw new InvalidArgumentException('Invalid last_sort / search_after value.');
+            }
         }
-        Log::warning('Invalid last_sort value', ['last_sort' => $value]);
-        return null;
+        return $cursor;
     }
 
     public static function apply(array $params, int $offset, int $limit, ?array $after): array
     {
-        if ($limit <= 0) {
-            if (!empty($after)) {
-                throw new InvalidArgumentException('search_after requires take()/size > 0');
+        if ($offset < 0 || $limit < 0) {
+            throw new InvalidArgumentException('skip() and take() must be non-negative.');
+        }
+        if ($after === null) {
+            if ($limit > 0 || $offset > 0) {
+                $params['size'] = $limit ?: 10;
+                $params['from'] = $offset;
             }
             return $params;
         }
-        $params['size'] = $limit;
-        if (empty($after)) {
-            $params['from'] = $offset;
-        } else {
-            if (empty($params['body']['sort'])) {
-                throw new InvalidArgumentException('search_after requires an explicit sort.');
-            }
-            $params['body']['search_after'] = $after;
-            unset($params['from']);
+        if ($limit === 0 || $offset !== 0) {
+            throw new InvalidArgumentException('search_after requires take()/size > 0 and no skip().');
         }
+        $sort = $params['body']['sort'] ?? [];
+        if (!$sort) {
+            throw new InvalidArgumentException('search_after requires an explicit sort.');
+        }
+        if (count($after) !== self::sortWidth($sort)) {
+            throw new InvalidArgumentException('search_after requires one value per sort field.');
+        }
+        $params['size'] = $limit;
+        $params['body']['search_after'] = $after;
+        unset($params['from']);
         return $params;
+    }
+
+    public static function sortWidth(array $sort): int
+    {
+        $width = 0;
+        foreach ($sort as $entry) {
+            $width += is_array($entry) ? count($entry) : 1;
+        }
+        return $width;
+    }
+
+    /** HTTP 查询参数可以是数字字符串，但不得将数组、布尔值等强制转为页码。 */
+    public static function positiveInt(mixed $value, string $name): int
+    {
+        if ((!is_int($value) && !is_string($value)) || !filter_var($value, FILTER_VALIDATE_INT)
+            || (int) $value < 1) {
+            throw new InvalidArgumentException("{$name} must be a positive integer.");
+        }
+        return (int) $value;
     }
 
     /** @return array{int, int} 实际使用的页码和页大小 */
@@ -65,18 +94,12 @@ final class SearchAfterPaginator
         bool $throw,
         string $index,
     ): array {
-        if ($perPage > $maxWindow) {
-            Log::warning('perPage exceeds max_result_window, clamped', [
-                'index' => $index,
-                'per_page' => $perPage,
-                'max_result_window' => $maxWindow,
-            ]);
-            $perPage = $maxWindow;
-            $page = 1;
+        if ($perPage < 1 || $maxWindow < 1 || $page < 1) {
+            throw new InvalidArgumentException('page, perPage and max_result_window must be positive.');
         }
 
         // search_after 不发送 from，页码仅用于展示。
-        if (!$hasCursor && $page * $perPage > $maxWindow) {
+        if ($perPage > $maxWindow || (!$hasCursor && $page > intdiv($maxWindow, $perPage))) {
             $message = sprintf(
                 'Requested page %d exceeds max_result_window (%d); use search_after for deep pagination.',
                 $page,
@@ -85,8 +108,15 @@ final class SearchAfterPaginator
             if ($throw) {
                 throw new RuntimeException($message, 500);
             }
-            Log::warning($message, ['index' => $index, 'per_page' => $perPage]);
-            $page = max(1, (int) floor($maxWindow / $perPage));
+            try {
+                Log::warning($message, ['index' => $index, 'per_page' => $perPage]);
+            } catch (Throwable) {
+                // 日志不可用时仍要按配置限制窗口。
+            }
+            $perPage = min($perPage, $maxWindow);
+            if (!$hasCursor) {
+                $page = min($page, intdiv($maxWindow, $perPage));
+            }
         }
 
         return [$page, $perPage];
@@ -98,16 +128,17 @@ final class SearchAfterPaginator
         int $perPage,
         int $page,
         ?array $lastSort,
+        ?bool $canAdvance = null,
     ): LengthAwarePaginator {
-        $query = request()->query();
-        unset($query['page']);
-        $paginator = new LengthAwarePaginator($items, $total, $perPage, $page, [
+        $paginator = new ResultPaginator($items, $total, $perPage, $page, [
             'path' => request()->url(),
-            'query' => $query,
+            'query' => request()->query(),
         ]);
-        if ($lastSort) {
-            $paginator->appends('last_sort', json_encode($lastSort));
-            $paginator->last_sort = $lastSort;
+        $paginator->last_sort = $lastSort;
+        if ($canAdvance !== null) {
+            $paginator->forwardOnly($canAdvance ? [
+                'last_sort' => json_encode($lastSort, JSON_THROW_ON_ERROR | JSON_PRESERVE_ZERO_FRACTION),
+            ] : [], $canAdvance);
         }
         return $paginator;
     }

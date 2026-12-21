@@ -73,13 +73,31 @@ trait ExecutesQueries
 
     public function get($columns = ['*'])
     {
+        $this->assertResultWindow();
         if ($columns !== ['*']) {
             $this->select($columns);
         }
         if ($this->useCache) {
             return $this->getCachedResults();
         }
-        return $this->processResults($this->client->search($this->preparedParams()));
+        return $this->processResults($this->searchResponse($this->preparedParams()));
+    }
+
+    /** 在结果整形和写缓存之前检查原始响应，子类自定义 processResults 也不能绕过。 */
+    private function searchResponse(array $params): array
+    {
+        $response = $this->client->search($params);
+        ResponseGuard::assertComplete($response);
+        $hits = $response['hits']['hits'] ?? null;
+        if (!is_array($hits) || !array_is_list($hits)) {
+            throw new UnexpectedValueException('Elasticsearch returned invalid search hits.');
+        }
+        foreach ($hits as $hit) {
+            if (!is_array($hit) || !isset($hit['_id'])) {
+                throw new UnexpectedValueException('Elasticsearch returned a malformed search hit.');
+            }
+        }
+        return $response;
     }
 
     /**
@@ -161,12 +179,7 @@ trait ExecutesQueries
         $params['body']['query'] = ['bool' => $bool];
         unset($params['body']['size']);
         $params['size'] = 1;
-        $response = $this->client->search($this->finalizeParams($params));
-        ResponseGuard::assertComplete($response);
-        $hits = $response['hits']['hits'] ?? null;
-        if (!is_array($hits) || ($hits && !is_array($hits[0] ?? null))) {
-            throw new UnexpectedValueException('Elasticsearch returned invalid search hits.');
-        }
+        $hits = $this->searchResponse($this->finalizeParams($params))['hits']['hits'];
         return $hits[0] ?? null;
     }
 
@@ -177,13 +190,24 @@ trait ExecutesQueries
 
         // _count 不支持聚合，collapse 的去重计数通过 cardinality 返回。
         if (isset($this->dsl['collapse']['field']) || isset($params['body']['aggs'])) {
-            $params['size'] = 0;
             $response = $this->client->search($params);
-            return (int) ($response['aggregations']['total']['value']
-                ?? $response['hits']['total']['value']
-                ?? 0);
+            ResponseGuard::assertComplete($response);
+            $total = $response['aggregations']['total']['value'] ?? null;
+            if ($total === null && !isset($this->dsl['collapse']['field'])) {
+                $hits = $response['hits']['total'] ?? null;
+                $total = is_array($hits)
+                    ? (($hits['relation'] ?? 'eq') === 'eq' ? ($hits['value'] ?? null) : null)
+                    : $hits;
+            }
+        } else {
+            $response = $this->client->count($params);
+            ResponseGuard::assertComplete($response);
+            $total = $response['count'] ?? null;
         }
-        return $this->client->count($params)['count'] ?? 0;
+        if (!is_int($total) || $total < 0) {
+            throw new UnexpectedValueException('Elasticsearch returned an invalid or incomplete count.');
+        }
+        return $total;
     }
 
     /**
@@ -210,8 +234,8 @@ trait ExecutesQueries
                 return (int) ($value['value'] ?? 0);
             }
             return (int) ($value ?? 0);
-        } catch (InvalidArgumentException $e) {
-            // 调用方写错了查询，不参与降级
+        } catch (InvalidArgumentException|UnexpectedValueException $e) {
+            // 无效查询或部分响应不能降级成看似有效的零值。
             throw $e;
         } catch (Throwable $e) {
             $errorMsg = "ES Count failed: {$e->getMessage()}";
@@ -238,6 +262,7 @@ trait ExecutesQueries
             $params = $this->preparedParams();
             $params['size'] = 0; // 不需要返回文档，只需要聚合结果
             $response = $this->client->search($params);
+            ResponseGuard::assertComplete($response);
 
             $result = new Collection();
             if (isset($response['aggregations'][$alias])) {
@@ -247,8 +272,8 @@ trait ExecutesQueries
             }
 
             return $result;
-        } catch (InvalidArgumentException $e) {
-            // 调用方写错了查询，不参与降级
+        } catch (InvalidArgumentException|UnexpectedValueException $e) {
+            // 不将部分聚合降级为空集合。
             throw $e;
         } catch (Throwable $e) {
             $errorMsg = "ES Aggregate failed: {$e->getMessage()}";

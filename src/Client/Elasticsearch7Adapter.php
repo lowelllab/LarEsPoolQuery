@@ -33,6 +33,9 @@ class Elasticsearch7Adapter implements EsClientInterface, DocumentClientInterfac
 
     public function search(array $params): array
     {
+        if (isset($params['scroll'])) {
+            return $this->writeOnce('search', $params);
+        }
         return $this->client->search($params);
     }
 
@@ -44,16 +47,6 @@ class Elasticsearch7Adapter implements EsClientInterface, DocumentClientInterfac
     public function get(array $params): array
     {
         return $this->client->get($params);
-    }
-
-    public function scroll(array $params): array
-    {
-        return $this->client->scroll($params);
-    }
-
-    public function clearScroll(array $params): array
-    {
-        return $this->client->clearScroll($params);
     }
 
     public function getMapping(array $params): array
