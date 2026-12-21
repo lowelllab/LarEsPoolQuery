@@ -189,6 +189,7 @@ trait BuildsConditions
         }
 
         $field = $this->qualifyField($field);
+        $this->assertCompatibleMapping($field, $operator);
         $rule = $this->getQueryRuleByFieldType($field);
         $this->guardListValue($field, $operator, $value, $rule);
 
@@ -378,6 +379,8 @@ trait BuildsConditions
         $this->assertBooleanClause($boolean);
         $listOperator = in_array(strtolower($defaultOperator), ['in', 'not in', 'between', 'not between'], true);
 
+        // 整批校验通过后才写回，避免后续非法列表在原查询上留下部分条件。
+        $query = clone $this;
         foreach ($conditions as $key => $value) {
             $triple = is_array($value) && array_is_list($value) && count($value) === 3;
             if (is_int($key) && !$triple) {
@@ -395,11 +398,9 @@ trait BuildsConditions
                 || !is_string($operator) || trim($operator) === '' || $value === null) {
                 throw new InvalidArgumentException('whereArray requires a field, an operator and a non-null value.');
             }
-            if (in_array(strtolower($operator), ['in', 'not in'], true) && !is_iterable($value)) {
-                throw new InvalidArgumentException('whereArray requires an iterable value for in and not in.');
-            }
-            $this->where($field, $operator, $value, $boolean);
+            $query->where($field, $operator, $value, $boolean);
         }
+        $this->dsl = $query->dsl;
         return $this;
     }
 }

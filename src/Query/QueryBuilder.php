@@ -248,12 +248,14 @@ class QueryBuilder
      */
     protected function newSubBuilder(): self
     {
+        $this->refreshInvalidatedMapping();
         $config = $this->config;
         $config['skip_bootstrap'] = true;
         $sub = $this->createChildQuery($config);
         $sub->serverInfo = $this->serverInfo;
         $sub->esFieldMapping = $this->esFieldMapping;
         $sub->mappingSources = $this->mappingSources;
+        $sub->mappingConflicts = $this->mappingConflicts;
         $sub->fieldAnalyzers = $this->fieldAnalyzers;
         $sub->fieldsConfig = $this->fieldsConfig;
         $sub->useFieldPrefix($this->fieldPrefix);

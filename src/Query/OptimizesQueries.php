@@ -63,16 +63,50 @@ trait OptimizesQueries
     {
         $params = $this->buildParams($count);
         if ($count) {
-            unset($params['_source'], $params['body']['sort']);
-            // 在复杂度检查和生成分页键之前确定聚合计数的实际请求。
-            if (isset($params['body']['aggs']) || isset($this->dsl['collapse']['field'])) {
+            $field = $params['body']['collapse']['field'] ?? null;
+            $params = self::withoutHitOptions($params);
+            unset($params['body']['aggs'], $params['body']['aggregations']);
+            if ($field !== null) {
+                $params['body']['aggs'] = $this->returnSearchAggrCount($field);
+                $params = self::aggregationParams($params);
+            } elseif (array_diff_key($params['body'], ['query' => true])) {
+                // _count 只接收 query。不能丢弃子类注入的 post_filter、runtime_mappings 等。
                 $params['size'] = 0;
-                if (!isset($this->dsl['collapse']['field'])) {
-                    $params['body']['track_total_hits'] = true;
-                }
+                $params['body']['track_total_hits'] = true;
             }
         }
         return $this->finalizeParams($params);
+    }
+
+    /** 按最终请求清除文档展示及分页参数，保留授权条件、路由和节点偏好。 */
+    private static function withoutHitOptions(array $params): array
+    {
+        foreach ([
+            'from', 'size', 'search_after', 'sort', 'collapse', 'track_total_hits', 'track_scores',
+            '_source', '_source_includes', '_source_excludes', 'fields', 'docvalue_fields', 'stored_fields',
+            'script_fields', 'highlight', 'explain', 'version', 'seq_no_primary_term',
+        ] as $option) {
+            unset($params[$option], $params['body'][$option]);
+        }
+        return $params;
+    }
+
+    /** ES 的 post_filter 只限制命中记录。构建器的聚合和去重总数应限定在同一结果范围内。 */
+    private static function aggregationParams(array $params): array
+    {
+        $params['size'] = 0;
+        if (isset($params['body']['post_filter'])) {
+            if (isset($params['q']) || isset($params['body']['knn']) || isset($params['body']['retriever'])) {
+                throw new InvalidArgumentException('Cannot apply post_filter to this aggregation query.');
+            }
+            $bool = ['filter' => [$params['body']['post_filter']]];
+            if (isset($params['body']['query'])) {
+                $bool['must'] = [$params['body']['query']];
+            }
+            $params['body']['query'] = ['bool' => $bool];
+            unset($params['body']['post_filter']);
+        }
+        return $params;
     }
 
     private function finalizeParams(array $params): array

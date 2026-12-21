@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Lowell\EsQueryBuilder\Query\Optimization;
 
 use InvalidArgumentException;
+use Lowell\EsQueryBuilder\Support\QueryStructure;
 use stdClass;
 
 /** @internal 统计显式 DSL 节点。不会推测分词、terms lookup 或 Lucene 重写后的子句数量。 */
@@ -117,15 +118,7 @@ final class QueryComplexityAnalyzer
         if (in_array($type, ['bool', 'nested', 'term', 'terms'], true)) {
             ++$stats[$type . '_count'];
         }
-        $children = match ($type) {
-            'bool' => ['must', 'filter', 'should', 'must_not'],
-            'nested', 'has_parent', 'has_child', 'script_score', 'function_score' => ['query'],
-            'constant_score' => ['filter'],
-            'dis_max' => ['queries'],
-            'boosting' => ['positive', 'negative'],
-            'pinned' => ['organic'],
-            default => [],
-        };
+        $children = QueryStructure::childKeys($type);
         if (!$children) {
             ++$stats['leaf_count'];
         }

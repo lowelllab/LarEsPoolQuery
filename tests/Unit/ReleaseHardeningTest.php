@@ -230,9 +230,9 @@ class ReleaseHardeningTest extends TestCase
         $this->assertSame(['gt' => 5], $dsl['query']['bool']['must'][0]['range']['status']);
     }
 
-    public function test_where_array_preserves_keyed_in_lists_of_any_length(): void
+    public function test_where_array_preserves_non_empty_keyed_in_lists(): void
     {
-        foreach ([[], [0], [1, 2], [1, 2, 3], [1, 2, 3, 4]] as $values) {
+        foreach ([[0], [1, 2], [1, 2, 3], [1, 2, 3, 4]] as $values) {
             $dsl = json_decode($this->builder()->whereArray(['status' => $values], 'filter', 'in')->toSql(), true);
 
             $this->assertSame([['terms' => ['status' => $values]]], $dsl['query']['bool']['filter']);
@@ -262,6 +262,7 @@ class ReleaseHardeningTest extends TestCase
             'null value' => [[['status', '=', null]]],
             'null field value' => [['status' => null]],
             'in requires a list' => [[['status', 'in', 1]]],
+            'in requires a non-empty list' => [['status' => []], 'in'],
             'short positional triple' => [[['status', '=']], 'in'],
             'scalar positional condition' => [[1]],
             'three values for between' => [['status' => ['status', 'term', 1]], 'between'],

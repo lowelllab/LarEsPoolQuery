@@ -119,6 +119,39 @@ protected function resultCacheScope(): ?string
 
 每次读取都会重新获取标识，并结合具体类名、`cache_scope`、最终请求和数据版本生成缓存键。若还依赖用户、门店或单独的字段授权，请一并纳入标识。自定义处理器返回 `null` 或空白标识时回源。仅覆盖 `buildParams()` 的子类继续按最终请求隔离缓存。缓存标识不能代替访问控制，敏感字段应尽量在 ES 字段投影阶段排除。
 
+## 复用查询、聚合与脚本字段
+
+`where()`、`select()`、`orderBy()`、`take()`、`distinct()` 等链式配置会保留在构建器中。`first()` 的单条限制、`first($columns)` 和 `get($columns)` 的临时列选择只对本次读取生效。`aggregate()` 和 `count($field)` 不会向后续搜索写入聚合，即使请求失败也不会留下临时指标。
+
+```php
+$products = new QueryBuilder($client, 'products');
+$products->where('status', 1)->orderBy('id')->select('id as item_id', 'name');
+
+$first = $products->first(['name']);
+$stock = $products->aggregate('sum', 'stock', 'total')->first()['total']['value'];
+$page = $products->paginate(20, 1);
+// 第 1 页继续使用 item_id 和 name。total() 表示文档数，与上面的库存总和无关。
+```
+
+- `count()` 统计匹配文档，`count('stock')` 使用 `value_count` 统计字段值。多值字段可能贡献多个值，缺少该字段的文档贡献 0。`distinct('group')->count()` 和折叠分页通过 `cardinality` 近似统计不同值，不能保证高基数时精确。
+- 聚合统计完整匹配范围，忽略分页、排序、字段投影、脚本返回字段和折叠。子类 `buildParams()` 注入的路由和查询条件仍然生效。对于 `post_filter`，普通计数使用 `size=0` 和 `track_total_hits=true` 的搜索，指标和去重计数则将它作为外层过滤条件，保留原有 should 分组。当 `post_filter` 与外层 `q`、顶层 `knn` 或 `retriever` 同时出现且无法安全限定聚合范围时会拒绝执行。
+- `addScriptField()` 的返回值放入 `_fields`，保留 ES 的多值数组。只提取构建器声明的脚本字段。脚本可以和文档字段同名，若投影结果本身占用了 `_fields`，将抛出 `UnexpectedValueException` 以免覆盖。需要同时读取原文档字段时请显式 `select()`，单独请求脚本字段时 ES 可能不返回 `_source`。
+
+```php
+$row = (new QueryBuilder($client, 'products'))
+    ->select('id', 'stock')
+    ->addScriptField('double_stock', ['source' => "doc['stock'].value * 2"])
+    ->first();
+$doubleStock = $row['_fields']['double_stock'][0] ?? null;
+```
+
+### 条件与多索引映射
+
+- `text` 字段的 `=` 使用 `match`，`!=` 和 `<>` 否定同一匹配条件，可能包含缺失该字段的文档。需要精确比较时使用映射中的 `keyword` 字段。默认 `match` 交给 ES 按字段的 `search_analyzer` 解析，需要指定分析器时显式传 `['query' => $text, 'analyzer' => 'standard']`。
+- `in` 和 `not in` 根据迭代顺序取值，稀疏数组、关联键和迭代器中的重复键都不会丢失候选值。`whereIn()` 和 `whereNotIn()` 接受数组，迭代器用 `where('id', 'in', $values)` 或 `whereArray()`。空列表、非标量或非有限数会在请求前被拒绝。含 `index` 或 `path` 键的输入按原生 terms lookup 校验，须提供 `index`、`id`、`path`，可选 `routing`。`whereArray()` 中任一条件无效时不会写入整批条件。
+- 多索引别名按字段合并映射。字段类型冲突会阻止依赖类型推断的 `=`、`!=`、`<>`、`match_phrase`。开启自动选择子字段时，类型或 `.keyword` 配置冲突也会阻止 `like` 和 `not like`。其他兼容字段仍可查询。应优先统一映射，或明确指定业务需要的字段和 `term`、`match` 等操作符。显式操作符不能保证不同映射拥有相同的检索语义。
+- 管理器使映射失效后，已有对象构造新条件时会重新检查映射。已生成的条件不会自动重写，切换别名或修改映射后应重新构造查询。升级后旧缓存键不再命中，旧条目按原 TTL 过期。
+
 ## 重要行为
 
 | 配置 / 行为 | 说明 |
@@ -129,7 +162,7 @@ protected function resultCacheScope(): ?string
 | `skip_bootstrap` | 跳过 info+mapping（测试/子查询） |
 | `elasticsearch.prefix` | 容器解析 `default_index` 时自动前置；名字已带前缀则不重复拼接 |
 | `cache_ttl` | default 策略的基准：复杂查询 = 基准，简单查询 = 6 倍；`cache_strategy=custom` 时直接使用 |
-| `like_prefers_keyword_subfield`（默认 true） | `like`/`not like`/`wildcard` 落在 text 上时改打 `.keyword` 子字段；无子字段或置 false 时保持原字段。两者始终打同一字段，`not like` 与 `like` 互补 |
+| `like_prefers_keyword_subfield`（默认 true） | 给 `where()` 传入 `like` 或 `not like` 来生成 `wildcard` DSL。text 存在 `.keyword` 时优先使用该子字段，无子字段或配置为 false 时使用原字段 |
 | 非法值拦截 | 除 `in`/`not in`/`between`/`not between`（及 date 的 `=` 两元组）外，操作符收到列表值（`['a','b']`）直接抛 `InvalidArgumentException`；选项数组请用关联形态 `['query'=>..., 'operator'=>...]` |
 | 非法条件拦截 | 不支持的操作符、`between` 参数个数不对、`dis_max` 传标量、bool 子句名拼错，一律抛 `InvalidArgumentException`，不再静默丢弃条件（丢条件会让过滤失效） |
 | `query_string` 转义 | 除保留字符外，还会把大写 `AND`/`OR`/`NOT`/`TO` 降为小写。Lucene 只认大写形态，否则用户输入 `NOT 任意词` 可命中全库 |
@@ -488,6 +521,8 @@ $deleted = $docs->deleteByQuery($alias, $query, $options);
 | `AliasManager` | `add/remove/exists/get/indexesFor` 的首个参数均为别名。`indexesFor` 对缺失别名返回 `[]`。`update` 接受 ES 的 `add/remove` 动作列表，拒绝 `remove_index`。 |
 
 新索引建好、灌数并核验后，调用 `$aliases->switchTo('demo_products', 'demo_products_v2')`。管理器先读取绑定，再用一次 `_aliases` 请求移除旧关联并添加新关联，保留旧索引及已有的过滤、路由等配置。若多个旧绑定的配置冲突，需用第三个参数显式指定。宿主应串行执行同一别名的切换，并在删除旧索引前确认读写正常。
+
+继承已有 `filter` 时，管理器会沿已知查询结构恢复 `match_all: {}`、`match_none: {}` 等空查询对象，并保留 `terms` 的空列表。对于自定义插件、脚本参数等无法从 PHP 数组还原对象形状的内容，切换时请在第三个参数中明确提供完整的 `filter`，用 `(object) []` 表示空对象。
 
 ### 缓存与接入
 

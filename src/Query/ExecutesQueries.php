@@ -27,14 +27,8 @@ trait ExecutesQueries
             $params = SearchAfterPaginator::apply($params, $this->offset, $this->limit, $this->searchAfter);
         }
 
-        if (!empty($this->aggregations)) {
+        if (!$count && !empty($this->aggregations)) {
             $params['body']['aggs'] = $this->aggregations;
-        } elseif ($count && isset($params['body']['collapse'])) {
-            if (!empty($params['body']['collapse']['field'])) {
-                $params['body']['aggs'] = $this->returnSearchAggrCount($params['body']['collapse']['field']);
-                $params['body']['size'] = 0;
-            }
-            unset($params['body']['collapse']);
         }
         if (isset($this->preference)) {
             $params['preference'] = $this->preference;
@@ -72,6 +66,17 @@ trait ExecutesQueries
             }
             $source = $aliased;
         }
+        $scripts = $this->dsl['script_fields'] ?? [];
+        if ($scripts && isset($hit['fields'])) {
+            // 只返回显式请求的脚本字段，保留 ES 的多值数组和同名 _source 字段。
+            $fields = array_intersect_key($hit['fields'], $scripts);
+            if ($fields) {
+                if (array_key_exists('_fields', $source)) {
+                    throw new UnexpectedValueException('Script fields conflict with the projected _fields key.');
+                }
+                $source['_fields'] = $fields;
+            }
+        }
         $source['_id'] = $hit['_id'];
         return $source;
     }
@@ -79,13 +84,11 @@ trait ExecutesQueries
     public function get($columns = ['*'])
     {
         $this->assertResultWindow();
-        if ($columns !== ['*']) {
-            $this->select($columns);
+        $query = $columns === ['*'] ? $this : (clone $this)->select($columns);
+        if ($query->useCache) {
+            return $query->getCachedResults();
         }
-        if ($this->useCache) {
-            return $this->getCachedResults();
-        }
-        return $this->processResults($this->searchResponse($this->preparedParams()));
+        return $query->processResults($query->searchResponse($query->preparedParams()));
     }
 
     /** 在结果整形和写缓存之前检查原始响应，子类自定义 processResults 也不能绕过。 */
@@ -110,9 +113,7 @@ trait ExecutesQueries
      */
     public function first($columns = ['*'])
     {
-        $this->take(1);
-        $results = $this->get($columns);
-        return $results->first();
+        return (clone $this)->take(1)->get($columns)->first();
     }
 
     /**
@@ -208,17 +209,18 @@ trait ExecutesQueries
     {
         $params ??= $this->preparedParams(true);
 
-        // _count 不支持聚合，collapse 的去重计数通过 cardinality 返回。
-        if (isset($this->dsl['collapse']['field']) || isset($params['body']['aggs'])) {
+        // 只按当前计数请求的用途读取结果，普通搜索响应中同名的用户指标不能用作总数。
+        if (isset($params['body']['aggs'])) {
             $response = $this->client->search($params);
             ResponseGuard::assertComplete($response);
             $total = $response['aggregations']['total']['value'] ?? null;
-            if ($total === null && !isset($this->dsl['collapse']['field'])) {
-                $hits = $response['hits']['total'] ?? null;
-                $total = is_array($hits)
-                    ? (($hits['relation'] ?? 'eq') === 'eq' ? ($hits['value'] ?? null) : null)
-                    : $hits;
-            }
+        } elseif (isset($params['body']['track_total_hits'])) {
+            $response = $this->client->search($params);
+            ResponseGuard::assertComplete($response);
+            $hits = $response['hits']['total'] ?? null;
+            $total = is_array($hits)
+                ? (($hits['relation'] ?? 'eq') === 'eq' ? ($hits['value'] ?? null) : null)
+                : $hits;
         } else {
             $response = $this->client->count($params);
             ResponseGuard::assertComplete($response);
@@ -240,20 +242,13 @@ trait ExecutesQueries
                 return $this->queryTotal();
             }
 
-            // 字段计数走 value_count；aggregate 会写入 $this->aggregations，用完还原避免污染后续查询
             $alias = 'count_' . $column;
-            $previousAggregations = $this->aggregations;
-            try {
-                $aggResult = $this->aggregate('value_count', $column, $alias);
-            } finally {
-                $this->aggregations = $previousAggregations;
+            $metric = $this->executeAggregation('value_count', $column, $alias, []);
+            $total = $metric['value'] ?? null;
+            if (!is_int($total) || $total < 0) {
+                throw new UnexpectedValueException('Elasticsearch returned an invalid or incomplete field count.');
             }
-            $firstItem = $aggResult->first();
-            $value = is_array($firstItem) ? ($firstItem[$alias] ?? null) : null;
-            if (is_array($value)) {
-                return (int) ($value['value'] ?? 0);
-            }
-            return (int) ($value ?? 0);
+            return $total;
         } catch (InvalidArgumentException|UnexpectedValueException $e) {
             // 无效查询或部分响应不能降级成看似有效的零值。
             throw $e;
@@ -273,23 +268,8 @@ trait ExecutesQueries
     public function aggregate($type, $field, $alias, array $options = [])
     {
         try {
-            $this->aggregations[$alias] = [
-                $type => array_merge(['field' => $field], $options)
-            ];
-
-            $params = $this->preparedParams();
-            $params['size'] = 0; // 不需要返回文档，只需要聚合结果
-            $response = $this->client->search($params);
-            ResponseGuard::assertComplete($response);
-
-            $result = new Collection();
-            if (isset($response['aggregations'][$alias])) {
-                // 指标聚合响应形如 {"value": x}，没有以聚合类型命名的子键
-                $agg = $response['aggregations'][$alias];
-                $result->push([$alias => is_array($agg) && isset($agg[$type]) ? $agg[$type] : $agg]);
-            }
-
-            return $result;
+            $agg = $this->executeAggregation($type, $field, $alias, $options);
+            return $agg === null ? new Collection() : new Collection([[$alias => $agg]]);
         } catch (InvalidArgumentException|UnexpectedValueException $e) {
             // 不将部分聚合降级为空集合。
             throw $e;
@@ -301,6 +281,19 @@ trait ExecutesQueries
 
             return new Collection();
         }
+    }
+
+    /** 聚合只作用于当前匹配范围，临时指标及分页状态不得写回原查询。 */
+    private function executeAggregation($type, $field, $alias, array $options): mixed
+    {
+        $query = clone $this;
+        $query->skip(0)->take(0)->clearSearchAfter();
+        $query->aggregations = [$alias => [$type => array_merge(['field' => $field], $options)]];
+        $params = self::aggregationParams(self::withoutHitOptions($query->buildParams()));
+        $response = $query->client->search($query->finalizeParams($params));
+        ResponseGuard::assertComplete($response);
+        $agg = $response['aggregations'][$alias] ?? null;
+        return is_array($agg) && isset($agg[$type]) ? $agg[$type] : $agg;
     }
 
     /**

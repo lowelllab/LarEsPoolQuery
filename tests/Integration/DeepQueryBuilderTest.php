@@ -745,12 +745,14 @@ SQL);
     {
         $row = $this->qb()
             ->where('uniqid.keyword', 'GEN-0001')
+            ->select('id')
             ->addScriptField('double_id', ['source' => "doc['id'].value * 2", 'lang' => 'painless'])
             ->take(1)
             ->get()
             ->first();
 
         $this->assertNotNull($row);
+        $this->assertSame([(int) $row['id'] * 2], $row['_fields']['double_id']);
     }
 
     // ------------------------------------------------------------------

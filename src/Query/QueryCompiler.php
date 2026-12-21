@@ -22,7 +22,8 @@ final class QueryCompiler
                 return ['term' => [$field => $value]];
             case '!=':
             case '<>':
-                return self::negate(['term' => [$field => $value]]);
+                // text 的等号是 match，否定时也必须使用同一个正向条件。
+                return self::negate(self::condition($field, '=', $value, $rule));
             case '>':
             case '<':
             case '>=':
@@ -36,8 +37,7 @@ final class QueryCompiler
                 return $operator === 'like' ? $condition : self::negate($condition);
             case 'in':
             case 'not in':
-                $values = is_array($value) ? $value : iterator_to_array($value);
-                $condition = ['terms' => [$field => $values]];
+                $condition = ['terms' => [$field => QueryValidator::normalizeTerms($field, $value)]];
                 return $operator === 'in' ? $condition : self::negate($condition);
             case 'between':
             case 'not between':
@@ -46,12 +46,9 @@ final class QueryCompiler
                 return $operator === 'between' ? $condition : self::negate($condition);
             case 'term':
             case 'prefix':
-                return [$operator => [$field => $value]];
             case 'match':
-                if (!is_array($value) && $rule['default_operator'] === 'match' && isset($rule['analyzer'])) {
-                    $value = ['query' => $value, 'analyzer' => $rule['analyzer']];
-                }
-                return ['match' => [$field => $value]];
+                // 未显式指定 analyzer 时，由 ES 按字段的 search_analyzer 解析 match。
+                return [$operator => [$field => $value]];
             case 'match_phrase':
                 if (!in_array('match_phrase', $rule['supports'] ?? [], true)) {
                     throw new InvalidArgumentException(sprintf(

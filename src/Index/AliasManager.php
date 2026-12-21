@@ -7,6 +7,7 @@ namespace Lowell\EsQueryBuilder\Index;
 use InvalidArgumentException;
 use Lowell\EsQueryBuilder\Cache\WriteCacheInvalidator;
 use Lowell\EsQueryBuilder\Contracts\IndexClientInterface;
+use Lowell\EsQueryBuilder\Support\QueryStructure;
 use Lowell\EsQueryBuilder\Support\WriteGuard;
 use RuntimeException;
 use UnexpectedValueException;
@@ -80,8 +81,45 @@ final class AliasManager
             }
             $inherited = $remaining;
         }
+        if (is_array($inherited['filter'] ?? null)) {
+            // 比较完所有来源再恢复对象，避免不同 stdClass 实例被判为配置冲突。
+            $inherited['filter'] = self::restoreQueryObjects($inherited['filter']);
+        }
         $actions[] = ['add' => ['index' => $newIndex, 'alias' => $alias] + $options + ($inherited ?? [])];
         return $this->update($actions);
+    }
+
+    /**
+     * SDK 将 {} 和 [] 都解码为空数组。只沿查询子句恢复对象，不能改写 terms
+     * 的候选列表、脚本参数等业务值，即使字段名恰好是 match_all 或 bool。
+     */
+    private static function restoreQueryObjects(array $query): array
+    {
+        if (array_is_list($query)) {
+            return array_map(static fn ($child) => is_array($child) ? self::restoreQueryObjects($child) : $child, $query);
+        }
+        $type = array_key_first($query);
+        $body = $query[$type];
+        if (count($query) !== 1 || !is_array($body)) {
+            return $query;
+        }
+        if ($body === []) {
+            return [$type => (object) []];
+        }
+
+        foreach (QueryStructure::childKeys($type) as $key) {
+            if (is_array($body[$key] ?? null)) {
+                $body[$key] = self::restoreQueryObjects($body[$key]);
+            }
+        }
+        if ($type === 'function_score' && is_array($body['functions'] ?? null)) {
+            foreach ($body['functions'] as $i => $function) {
+                if (is_array($function) && is_array($function['filter'] ?? null)) {
+                    $body['functions'][$i]['filter'] = self::restoreQueryObjects($function['filter']);
+                }
+            }
+        }
+        return [$type => $body];
     }
 
     /**

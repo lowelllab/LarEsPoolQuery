@@ -124,6 +124,43 @@ final class QueryValidator
         ));
     }
 
+    /** 候选列表按值重建，避免稀疏键生成 JSON 对象、迭代器重复键覆盖候选项。 */
+    public static function normalizeTerms(string $field, mixed $values): array
+    {
+        if (!is_iterable($values)) {
+            throw new InvalidArgumentException("Terms on field \"{$field}\" require an iterable.");
+        }
+
+        $terms = [];
+        $lookup = [];
+        foreach ($values as $key => $value) {
+            if (!is_scalar($value) || (is_float($value) && !is_finite($value))) {
+                throw new InvalidArgumentException("Terms on field \"{$field}\" require finite scalar values.");
+            }
+            $terms[] = $value;
+            if (is_string($key) && in_array($key, ['index', 'id', 'path', 'routing'], true)) {
+                $lookup[$key] = $value;
+            }
+        }
+        if (!$terms) {
+            throw new InvalidArgumentException("Terms on field \"{$field}\" require at least one value.");
+        }
+
+        // 保留原生 terms lookup 的对象结构，不能把索引名、文档 ID 等误用为候选值。
+        if (!isset($lookup['index']) && !isset($lookup['path'])) {
+            return $terms;
+        }
+        $identifier = static fn (mixed $id): bool => is_int($id) || (is_string($id) && trim($id) !== '');
+        if (count($lookup) !== count($terms)
+            || !is_string($lookup['index'] ?? null) || trim($lookup['index']) === ''
+            || !is_string($lookup['path'] ?? null) || trim($lookup['path']) === ''
+            || !$identifier($lookup['id'] ?? null)
+            || (isset($lookup['routing']) && !$identifier($lookup['routing']))) {
+            throw new InvalidArgumentException("Invalid terms lookup for field \"{$field}\".");
+        }
+        return $lookup;
+    }
+
     public static function assertRange(string $field, string $operator, mixed $value): void
     {
         if (!is_array($value) || !array_is_list($value) || count($value) !== 2) {

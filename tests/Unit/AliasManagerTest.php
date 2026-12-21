@@ -81,6 +81,32 @@ final class AliasManagerTest extends TestCase
         (new AliasManager($client))->switchTo('catalog', 'v3');
     }
 
+    #[TestWith(['{"match_all":{}}'])]
+    #[TestWith(['{"bool":{"must":[{"match_all":{}},{"bool":{}}],"must_not":{"match_none":{}},"should":[]}}'])]
+    #[TestWith(['{"nested":{"path":"items","query":{"constant_score":{"filter":{"match_all":{}}}}}}'])]
+    #[TestWith(['{"bool":{"filter":[{"terms":{"match_all":[]}},{"terms":{"bool":[]}}],"must_not":[]}}'])]
+    #[TestWith(['{"function_score":{"functions":[{"filter":{"match_all":{}},"weight":1}]}}'])]
+    #[TestWith(['{"script_score":{"query":{"match_all":{}},"script":{"source":"1","params":{"bool":[]}}}}'])]
+    public function test_switch_restores_query_objects_without_converting_empty_lists(string $json): void
+    {
+        $client = $this->createMock(IndexClientInterface::class);
+        $client->method('aliasExists')->willReturn(true);
+        // 官方 SDK 将 JSON 的空对象、空列表都解码为 PHP 空数组。
+        $options = ['filter' => json_decode($json, true, 512, JSON_THROW_ON_ERROR), 'search_routing' => 'a'];
+        $client->method('getAlias')->willReturn([
+            'v1' => ['aliases' => ['catalog' => $options]],
+            'v2' => ['aliases' => ['catalog' => $options]],
+        ]);
+        $client->expects($this->once())->method('updateAliases')->willReturnCallback(function ($params) use ($json) {
+            $add = $params['body']['actions'][2]['add'];
+            $this->assertSame($json, json_encode($add['filter'], JSON_THROW_ON_ERROR));
+            $this->assertSame('a', $add['search_routing']);
+            return ['acknowledged' => true];
+        });
+
+        (new AliasManager($client))->switchTo('catalog', 'v3');
+    }
+
     public function test_lookup_failures_are_not_mistaken_for_an_unbound_alias(): void
     {
         $client = $this->createMock(IndexClientInterface::class);

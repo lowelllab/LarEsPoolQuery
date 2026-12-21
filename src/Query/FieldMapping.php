@@ -19,13 +19,26 @@ trait FieldMapping
     protected $fieldAnalyzers = [];
     /** @var list<string> 通过别名查询时，记录 getMapping 返回的物理索引。 */
     private array $mappingSources = [];
+    /** @var array<string, array{type?:true, keyword?:true}> 仅记录影响字段推断的差异。 */
+    private array $mappingConflicts = [];
 
     /**
      * 客户端释放时一并释放 mapping，避免常驻进程积累临时客户端的映射。
      *
-     * @var WeakMap<object, array<string, array{index: string, mappings: array, analyzers: array, sources: list<string>}>>|null
+     * @var WeakMap<object, array<string, array{index: string, mappings: array, analyzers: array, sources: list<string>, conflicts: array}>>|null
      */
     protected static $mappingCache = null;
+    private static int $mappingRevision = 0;
+    private ?int $loadedMappingRevision = null;
+
+    /** 旧实例按需重新访问共享缓存，未失效的条目不会重新请求 ES。 */
+    private function refreshInvalidatedMapping(): void
+    {
+        if (!$this->config['skip_bootstrap'] && $this->loadedMappingRevision !== null
+            && $this->loadedMappingRevision !== self::$mappingRevision) {
+            $this->bootstrapFieldMapping();
+        }
+    }
 
     /**
      * 加载并缓存 index mapping（进程内）。
@@ -39,16 +52,20 @@ trait FieldMapping
             $this->esFieldMapping = $entry['mappings'];
             $this->fieldAnalyzers = $entry['analyzers'];
             $this->mappingSources = $entry['sources'];
+            $this->mappingConflicts = $entry['conflicts'];
+            $this->loadedMappingRevision = self::$mappingRevision;
             return;
         }
 
         $this->loadFieldMapping($this->client->getMapping(['index' => $this->index]));
+        $this->loadedMappingRevision = self::$mappingRevision;
         self::$mappingCache[$this->client] ??= [];
         self::$mappingCache[$this->client][$key] = [
             'index' => $this->index,
             'mappings' => $this->esFieldMapping,
             'analyzers' => $this->fieldAnalyzers,
             'sources' => $this->mappingSources,
+            'conflicts' => $this->mappingConflicts,
         ];
     }
 
@@ -57,6 +74,7 @@ trait FieldMapping
      */
     public static function clearMappingCache(?string $index = null): void
     {
+        ++self::$mappingRevision;
         if ($index === null) {
             self::$mappingCache = null;
             return;
@@ -74,9 +92,11 @@ trait FieldMapping
      */
     protected function reloadFieldMapping(): void
     {
+        $this->loadedMappingRevision = null;
         $this->esFieldMapping = [];
         $this->fieldAnalyzers = [];
         $this->mappingSources = [];
+        $this->mappingConflicts = [];
         if (!empty($this->config['skip_bootstrap'])) {
             return;
         }
@@ -351,20 +371,76 @@ trait FieldMapping
      */
     public function loadFieldMapping(array $mapping): self
     {
+        $this->loadedMappingRevision = null;
+        // ES 没有保证响应顺序。同一字段以稳定顺序记录元数据，再合并各索引独有的字段。
+        ksort($mapping, SORT_STRING);
         $this->mappingSources = array_values(array_diff(array_map('strval', array_keys($mapping)), [$this->index]));
-        sort($this->mappingSources, SORT_STRING);
-        $firstKey = array_key_first($mapping);
-        $mapping = $mapping[$firstKey];
-        $this->esFieldMapping = $mapping['mappings'];
-        $this->fieldAnalyzers = [];
-        if (isset($mapping['mappings']['properties'])) {
-            $this->flattenFieldMapping('', $mapping['mappings']['properties']);
-        } elseif (isset($mapping['properties'])) {
-            $this->flattenFieldMapping('', $mapping['properties']);
-        } else {
-            $this->flattenFieldMapping('', $mapping);
+        $this->mappingConflicts = [];
+        $first = array_shift($mapping);
+        $this->esFieldMapping = $first['mappings'] ?? [];
+        foreach ($mapping as $index) {
+            $this->esFieldMapping['properties'] ??= [];
+            $this->mergeMappedFields($this->esFieldMapping['properties'], $index['mappings']['properties'] ?? []);
         }
+        $this->fieldAnalyzers = [];
+        $this->flattenFieldMapping('', $this->esFieldMapping['properties'] ?? []);
         return $this;
+    }
+
+    /** 某索引未映射该字段时，按其余索引的定义推断。分析器由 ES 按索引选择。 */
+    private function mergeMappedFields(array &$fields, array $additional, string $prefix = ''): void
+    {
+        foreach ($additional as $name => $definition) {
+            if (!isset($fields[$name])) {
+                $fields[$name] = $definition;
+                continue;
+            }
+            $field = $prefix . $name;
+            $current = $fields[$name];
+            if (self::mappingFamily($current) !== self::mappingFamily($definition)) {
+                $this->mappingConflicts[$field]['type'] = true;
+            }
+            if (($current['type'] ?? null) === 'text'
+                && ($current['fields']['keyword']['type'] ?? null) !== ($definition['fields']['keyword']['type'] ?? null)) {
+                $this->mappingConflicts[$field]['keyword'] = true;
+            }
+            foreach (['properties', 'fields'] as $key) {
+                if (isset($definition[$key])) {
+                    $fields[$name][$key] ??= [];
+                    $this->mergeMappedFields($fields[$name][$key], $definition[$key], $field . '.');
+                }
+            }
+        }
+    }
+
+    private static function mappingFamily(array $definition): string
+    {
+        $type = $definition['type'] ?? 'object';
+        return match ($type) {
+            'byte', 'short', 'integer', 'long', 'float', 'double' => 'numeric',
+            default => $type,
+        };
+    }
+
+    /** 只阻止无法唯一推断的操作，显式 term / match 和其他无关字段仍可使用。 */
+    private function assertCompatibleMapping(string $field, string $operator): void
+    {
+        $this->refreshInvalidatedMapping();
+        $conflict = $this->mappingConflicts[$field] ?? null;
+        if ($conflict === null) {
+            return;
+        }
+        $ambiguous = match ($operator) {
+            '=', '!=', '<>', 'match_phrase' => isset($conflict['type']),
+            'like', 'not like' => $this->config['like_prefers_keyword_subfield'],
+            default => false,
+        };
+        if ($ambiguous) {
+            throw new InvalidArgumentException(sprintf(
+                'Conflicting mappings for field "%s" across indices. Use a compatible field or an explicit operator such as term or match.',
+                $field
+            ));
+        }
     }
 
     /**

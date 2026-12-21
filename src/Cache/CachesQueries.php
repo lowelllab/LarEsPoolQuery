@@ -236,8 +236,8 @@ trait CachesQueries
     private function cacheKeyData(array $requests, ?string $identity = null): array
     {
         $data = [
-            // 旧条目未区分结果处理策略，不能复用。
-            'schema' => 3,
+            // 旧条目可能缺少脚本字段或包含被用户聚合污染的分页总数。
+            'schema' => 4,
             'result_policy' => $identity ?? $this->resultCacheIdentity(),
             'scope' => $this->cacheScopeKey(),
             'index' => $this->index,
