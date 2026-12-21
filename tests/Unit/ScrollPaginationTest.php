@@ -33,7 +33,7 @@ final class ScrollPaginationTest extends TestCase
         $this->assertSame(['body' => ['scroll_id' => $id, 'scroll' => '1m']], $sdk->calls[2]['params']);
     }
 
-    private function query(FakeEsClient $client, string $scope = 'shop'): QueryBuilder
+    private function esQuery(FakeEsClient $client, string $scope = 'shop'): QueryBuilder
     {
         return new QueryBuilder($client, 'products', [
             'skip_bootstrap' => true, 'cache_scope' => $scope, 'throw_exceptions' => false,
@@ -65,8 +65,8 @@ final class ScrollPaginationTest extends TestCase
     public function test_interleaved_queries_do_not_share_scroll_ids_even_for_legacy_page_only_requests(): void
     {
         $client = $this->client();
-        $a = $this->query($client)->where('group', 1);
-        $b = $this->query($client)->where('group', 2);
+        $a = $this->esQuery($client)->where('group', 1);
+        $b = $this->esQuery($client)->where('group', 2);
         $first = $a->scrollPaginate(1);
         $other = $b->scrollPaginate(1);
         $this->assertNotSame($first->scroll_token, $other->scroll_token);
@@ -82,7 +82,7 @@ final class ScrollPaginationTest extends TestCase
     public function test_identical_queries_in_different_tabs_require_distinct_tokens_and_return_only_next_links(): void
     {
         $client = $this->client();
-        $query = $this->query($client);
+        $query = $this->esQuery($client);
         request()->merge(['page' => 1, 'category' => 'chair', 'last_sort' => '[7]']);
         $a = $query->scrollPaginate(1);
         $b = $query->scrollPaginate(1);
@@ -114,11 +114,11 @@ final class ScrollPaginationTest extends TestCase
     public function test_scope_request_alias_user_and_window_must_match_before_consuming_a_token(): void
     {
         $client = $this->client();
-        $query = $this->query($client)->select('price as amount');
+        $query = $this->esQuery($client)->select('price as amount');
         $first = $query->scrollPaginate(1);
         request()->merge(['page' => 2, 'scroll_token' => $first->scroll_token]);
-        $this->reject(fn () => $this->query($client, 'other')->select('price as amount')->scrollPaginate(1));
-        $this->reject(fn () => $this->query($client)->select('price as cost')->scrollPaginate(1));
+        $this->reject(fn () => $this->esQuery($client, 'other')->select('price as amount')->scrollPaginate(1));
+        $this->reject(fn () => $this->esQuery($client)->select('price as cost')->scrollPaginate(1));
         $this->reject(fn () => (clone $query)->where('type', 1)->scrollPaginate(1));
         $this->reject(fn () => $query->scrollPaginate(2));
         request()->setUserResolver(fn () => new class {
@@ -142,7 +142,7 @@ final class ScrollPaginationTest extends TestCase
     public function test_expired_token_does_not_restart_or_send_the_id(): void
     {
         $client = $this->client();
-        $query = $this->query($client);
+        $query = $this->esQuery($client);
         $first = $query->scrollPaginate(1, '1s');
         $this->travel(2)->seconds();
         request()->merge(['page' => 2, 'scroll_token' => $first->scroll_token]);
@@ -159,7 +159,7 @@ final class ScrollPaginationTest extends TestCase
     {
         $client = new FakeEsClient([], $partial + ['_scroll_id' => 'latest']);
         try {
-            $this->query($client)->scrollPaginate(1);
+            $this->esQuery($client)->scrollPaginate(1);
             $this->fail('Incomplete scroll response accepted.');
         } catch (RuntimeException $e) {
             $this->assertInstanceOf(UnexpectedValueException::class, $e->getPrevious());
@@ -185,7 +185,7 @@ final class ScrollPaginationTest extends TestCase
             }
         };
         $client->lost = $lost;
-        $query = $this->query($client);
+        $query = $this->esQuery($client);
         $first = $query->scrollPaginate(1);
         request()->merge(['page' => 2, 'scroll_token' => $first->scroll_token]);
         $this->reject(fn () => $query->scrollPaginate(1));
@@ -202,7 +202,7 @@ final class ScrollPaginationTest extends TestCase
     {
         $client = $this->client();
         try {
-            $this->query($client)->skip($offset)->scrollPaginate($size, $keepAlive);
+            $this->esQuery($client)->skip($offset)->scrollPaginate($size, $keepAlive);
             $this->fail('Invalid window accepted.');
         } catch (InvalidArgumentException) {
             $this->assertSame([], $client->calls);

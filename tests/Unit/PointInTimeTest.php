@@ -21,16 +21,14 @@ use UnexpectedValueException;
 final class PointInTimeTest extends TestCase
 {
     private EsClientInterface&PointInTimeClientInterface&MockObject $client;
-    private CapabilitiesInterface&MockObject $capabilities;
     private PointInTime $pit;
 
-    protected function setUp(): void
+    private function preparePit(?CapabilitiesInterface $capabilities = null): void
     {
         $this->client = $this->createMockForIntersectionOfInterfaces([
             EsClientInterface::class, PointInTimeClientInterface::class,
         ]);
-        $this->capabilities = $this->createMock(CapabilitiesInterface::class);
-        $this->pit = new PointInTime($this->client, $this->capabilities);
+        $this->pit = new PointInTime($this->client, $capabilities ?? $this->createStub(CapabilitiesInterface::class));
     }
 
     public function test_pages_keep_the_query_and_use_the_latest_pit_and_full_sort_cursor(): void
@@ -41,7 +39,9 @@ final class PointInTimeTest extends TestCase
             ['_id' => 'b', '_source' => ['price' => 9], 'sort' => [9, 1]],
             ['_id' => 'c', '_source' => ['price' => 9], 'sort' => [9, 2]],
         ];
-        $this->capabilities->expects($this->once())->method('assertSupports')->with(EsFeature::POINT_IN_TIME);
+        $capabilities = $this->createMock(CapabilitiesInterface::class);
+        $capabilities->expects($this->once())->method('assertSupports')->with(EsFeature::POINT_IN_TIME);
+        $this->preparePit($capabilities);
         $this->client->expects($this->once())->method('openPointInTime')
             ->with(['index' => 'products', 'keep_alive' => '90s'])->willReturn(['id' => 'first']);
         $requests = [];
@@ -72,6 +72,7 @@ final class PointInTimeTest extends TestCase
     #[TestWith([['sort' => 'price'], ['price', ['_shard_doc' => 'asc']]])]
     public function test_empty_page_closes_the_new_id_and_sort_has_one_tiebreaker(array $body, array $sort): void
     {
+        $this->preparePit();
         $this->client->method('openPointInTime')->willReturn(['id' => 'first']);
         $this->client->expects($this->once())->method('search')->willReturnCallback(
             function (array $params) use ($sort): array {
@@ -85,6 +86,7 @@ final class PointInTimeTest extends TestCase
 
     public function test_early_exit_releases_the_latest_pit_without_fetching_more_hits(): void
     {
+        $this->preparePit();
         $this->client->method('openPointInTime')->willReturn(['id' => 'first']);
         $this->client->expects($this->once())->method('search')
             ->willReturn(['pit_id' => 'second', 'hits' => ['hits' => [['_id' => 'a', 'sort' => [0]]]]]);
@@ -97,7 +99,9 @@ final class PointInTimeTest extends TestCase
 
     public function test_unconsumed_generator_performs_no_requests(): void
     {
-        $this->capabilities->expects($this->never())->method('assertSupports');
+        $capabilities = $this->createMock(CapabilitiesInterface::class);
+        $capabilities->expects($this->never())->method('assertSupports');
+        $this->preparePit($capabilities);
         $this->client->expects($this->never())->method('openPointInTime');
         $this->client->expects($this->never())->method('closePointInTime');
         $this->pit->iterate('products');
@@ -123,6 +127,7 @@ final class PointInTimeTest extends TestCase
         int $pageSize = 2,
         string $keepAlive = '1m',
     ): void {
+        $this->preparePit();
         $this->client->expects($this->never())->method('openPointInTime');
         $this->expectException(InvalidArgumentException::class);
         iterator_to_array($this->pit->iterate($index, $body, $pageSize, $keepAlive));
@@ -130,14 +135,17 @@ final class PointInTimeTest extends TestCase
 
     public function test_missing_client_extension_fails_explicitly(): void
     {
+        $pit = new PointInTime(new FakeEsClient(), $this->createStub(CapabilitiesInterface::class));
         $this->expectException(LogicException::class);
         $this->expectExceptionMessage('PointInTimeClientInterface');
-        iterator_to_array((new PointInTime(new FakeEsClient(), $this->capabilities))->iterate('products'));
+        iterator_to_array($pit->iterate('products'));
     }
 
     public function test_unsupported_cluster_never_opens_a_pit(): void
     {
-        $this->capabilities->method('assertSupports')->willThrowException(new RuntimeException('Unsupported PIT'));
+        $capabilities = $this->createStub(CapabilitiesInterface::class);
+        $capabilities->method('assertSupports')->willThrowException(new RuntimeException('Unsupported PIT'));
+        $this->preparePit($capabilities);
         $this->client->expects($this->never())->method('openPointInTime');
         $this->expectException(RuntimeException::class);
         $this->expectExceptionMessage('Unsupported PIT');
@@ -146,6 +154,7 @@ final class PointInTimeTest extends TestCase
 
     public function test_missing_open_id_does_not_send_further_requests(): void
     {
+        $this->preparePit();
         $this->client->method('openPointInTime')->willReturn(['id' => '']);
         $this->client->expects($this->never())->method('search');
         $this->client->expects($this->never())->method('closePointInTime');
@@ -155,6 +164,7 @@ final class PointInTimeTest extends TestCase
 
     public function test_partially_opened_pit_is_closed_before_any_search(): void
     {
+        $this->preparePit();
         $this->client->method('openPointInTime')->willReturn(['id' => 'first', '_shards' => ['failed' => 1]]);
         $this->client->expects($this->never())->method('search');
         $this->expectClose('first');
@@ -169,6 +179,7 @@ final class PointInTimeTest extends TestCase
     #[TestWith([['hits' => ['hits' => [['sort' => [1]], ['_id' => 'missing-sort']]]]])]
     public function test_incomplete_page_throws_before_yielding_and_closes_the_latest_id(array $failure): void
     {
+        $this->preparePit();
         $this->client->method('openPointInTime')->willReturn(['id' => 'first']);
         $this->client->method('search')->willReturn($failure + [
             'pit_id' => 'last', 'hits' => ['hits' => [['sort' => [1]]]],
@@ -182,6 +193,7 @@ final class PointInTimeTest extends TestCase
     #[TestWith([[['sort' => [0]], ['sort' => [1]]]])]
     public function test_stalled_cursor_throws_instead_of_looping(array $hits): void
     {
+        $this->preparePit();
         $this->client->method('openPointInTime')->willReturn(['id' => 'first']);
         $this->client->expects($this->exactly(2))->method('search')->willReturn(['hits' => ['hits' => $hits]]);
         $this->expectClose('first');
@@ -191,6 +203,7 @@ final class PointInTimeTest extends TestCase
 
     public function test_search_error_is_preserved_even_if_close_fails(): void
     {
+        $this->preparePit();
         $this->client->method('openPointInTime')->willReturn(['id' => 'first']);
         $this->client->method('search')->willThrowException(new RuntimeException('PIT expired'));
         $this->client->expects($this->once())->method('closePointInTime')->with(['body' => ['id' => 'first']])
@@ -202,9 +215,11 @@ final class PointInTimeTest extends TestCase
 
     public function test_normal_completion_reports_failure_to_close(): void
     {
+        $this->preparePit();
         $this->client->method('openPointInTime')->willReturn(['id' => 'first']);
         $this->client->method('search')->willReturn(['hits' => ['hits' => []]]);
-        $this->client->method('closePointInTime')->willReturn(['succeeded' => false]);
+        $this->client->expects($this->once())->method('closePointInTime')
+            ->with(['body' => ['id' => 'first']])->willReturn(['succeeded' => false]);
         $this->expectException(RuntimeException::class);
         $this->expectExceptionMessage('failed to close');
         iterator_to_array($this->pit->iterate('products'));

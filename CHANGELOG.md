@@ -2,6 +2,9 @@
 
 ## 未发布
 
+- 增加 Illuminate 13、Testbench 11 和 PHPUnit 12 支持，保留 PHP 8.2 与 Illuminate 11、12 的运行约束。扩展 PHP 8.5 与三代 Elasticsearch 的 CI 覆盖。
+- 第 8 版结果缓存以数组保存集合和分页状态，兼容 Laravel 13 禁止反序列化类的缓存配置。自定义集合及含对象、资源或引用的结果跳过写入，旧键按 TTL 到期。
+- 新增独立 Laravel 宿主及 GitHub 标签安装检查，覆盖服务发现、配置缓存、真实读写和缓存失效。新增可选百万文档 PIT 遍历，逐条核对 ID 与排序值。
 - 服务端信息与 Mapping 按客户端和作用域使用有容量上限的 LRU 缓存，支持独立 TTL 和 `QueryBuilder::metadataCacheStats()`。过期、主动失效与并发慢请求不会重新发布先前的条目。
 - 可选 `ES_DSL_METRICS` 为搜索和计数请求增加嵌套规模指标，复杂度超限时报告告警或拦截。
 - 增加元数据容量和真实 Laravel Redis 队列回归。三节点 TLS 演练使用同一客户端验证停机、读重试、节点重新加入和文档 ID。

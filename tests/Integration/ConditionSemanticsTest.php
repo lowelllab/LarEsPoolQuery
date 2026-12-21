@@ -50,7 +50,7 @@ final class ConditionSemanticsTest extends TestCase
         }
     }
 
-    private function query(): QueryBuilder
+    private function esQuery(): QueryBuilder
     {
         return new QueryBuilder($this->app->make(EsClientInterface::class), $this->index);
     }
@@ -62,30 +62,30 @@ final class ConditionSemanticsTest extends TestCase
 
     public function test_analyzed_text_comparisons_and_explicit_search_analyzer(): void
     {
-        $this->assertSame([1, 3], $this->ids($this->query()->where('name', 'Blue Chair')));
+        $this->assertSame([1, 3], $this->ids($this->esQuery()->where('name', 'Blue Chair')));
         foreach (['!=', '<>'] as $operator) {
-            $this->assertSame([2], $this->ids($this->query()->where('name', $operator, 'Blue Chair')));
+            $this->assertSame([2], $this->ids($this->esQuery()->where('name', $operator, 'Blue Chair')));
         }
-        $this->assertSame([], $this->ids($this->query()->where('title', 'blue chair')));
-        $this->assertSame([], $this->ids($this->query()->whereMatch('title', 'blue chair')));
-        $this->assertSame([], $this->ids($this->query()->where('title', 'match', 'blue chair')));
-        $this->assertSame([1], $this->ids($this->query()->where('title', 'match', [
+        $this->assertSame([], $this->ids($this->esQuery()->where('title', 'blue chair')));
+        $this->assertSame([], $this->ids($this->esQuery()->whereMatch('title', 'blue chair')));
+        $this->assertSame([], $this->ids($this->esQuery()->where('title', 'match', 'blue chair')));
+        $this->assertSame([1], $this->ids($this->esQuery()->where('title', 'match', [
             'query' => 'blue chair', 'analyzer' => 'standard',
         ])));
     }
 
     public function test_sparse_and_repeated_keys_and_native_terms_lookup(): void
     {
-        $this->assertSame([1, 2], $this->ids($this->query()->whereIn('id', array_filter([0, 1, 2]))));
-        $this->assertSame([3], $this->ids($this->query()->whereNotIn('id', [2 => 1, 8 => 2])));
+        $this->assertSame([1, 2], $this->ids($this->esQuery()->whereIn('id', array_filter([0, 1, 2]))));
+        $this->assertSame([3], $this->ids($this->esQuery()->whereNotIn('id', [2 => 1, 8 => 2])));
         $values = (static function () {
             yield 0 => 1;
             yield 0 => 2;
         })();
-        $query = $this->query()->whereArray(['id' => $values], 'filter', 'not in');
+        $query = $this->esQuery()->whereArray(['id' => $values], 'filter', 'not in');
         $this->assertSame(2, $query->queryStats()['terms_values']);
         $this->assertSame([3], $this->ids($query));
-        $this->assertSame([1, 3], $this->ids($this->query()->whereIn('id', [
+        $this->assertSame([1, 3], $this->ids($this->esQuery()->whereIn('id', [
             'index' => $this->index, 'id' => '1', 'path' => 'related',
         ])));
     }

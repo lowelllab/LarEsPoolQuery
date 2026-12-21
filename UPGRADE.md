@@ -3,7 +3,7 @@
 ## 从 1.0.0 升级到当前开发版
 
 1. 如果已发布 Laravel 配置，将 `'visibility' => env('ES_WRITE_VISIBILITY', 'eventual')` 合并到 `elasticsearch.write`。需写后可搜时设为 `searchable`，删除与之冲突的 `refresh=false` 配置和调用，关闭自动刷新的索引使用 `ES_WRITE_REFRESH=true`。重建配置缓存并重启常驻进程。
-2. 结果键升级到第 7 版，第 5、6 版条目自然到期。分批部署时先更新所有写入端，完成前暂停依赖别名和外部名单的结果缓存。所有读写端使用同一 Redis 仓库及前缀，重新构造依赖旧映射的查询。回滚前清理受影响目标的版本，避免恢复读取旧结果。
+2. 结果键升级到第 8 版，第 5–7 版条目自然到期。分批部署时先更新所有写入端，完成前暂停依赖别名和外部名单的结果缓存。所有读写端使用同一 Redis 仓库及前缀，重新构造依赖旧映射的查询。回滚前清理受影响目标的版本，避免恢复读取旧结果。
 3. 动态索引、相对日期等查询会直接回源，请关注 `cache.get` 和 `cache.paginate` 的 `bypass` 事件。多进程部署参照 [失效补偿](README.md#缓存失效失败与补偿) 接入独立持久化回调，确保重试只更新缓存。
 4. 检查子类 `buildParams()` 内的 `query` 和 `post_filter`。同组混用 `must/filter` 和 `should` 时显式指定 `minimum_should_match`，仅用作评分时填 `0`。移除条件值及范围中的 `null`，改用单边比较或 `whereNull()`。条件更新同时传入 `if_seq_no` 和 `if_primary_term` 时，删除正数 `retry_on_conflict`。
 5. 检查 `select()` 的别名。点路径别名会生成顶层字段，重复输出名称、同一路径多个名称、覆盖 `_id` 或 `_sort` 的别名会报错。带别名的旧查询结果会自动换键。
@@ -13,6 +13,8 @@
 9. JSON 中超出 PHP 整数范围的整数现在以十进制字符串交付。保留字符串类型，丢弃旧版本中已经舍入的浮点游标并重新开始遍历。自行包装 SDK 7 时，请在构建客户端之前设置 `->setSerializer(new \Lowell\EsQueryBuilder\Client\Elasticsearch7Serializer())`。详见[超大整数排序](README.md#超大整数排序)。
 10. 服务端信息默认从单个作用域改为每客户端最多 32 项，Mapping 默认最多 64 项并在 300 秒后按需刷新。已发布配置可按[元数据配置表](README.md#复用服务端信息)合并三项新配置。需要原有单作用域行为时设 `ES_SERVER_INFO_CACHE_MAX_ENTRIES=1`。按访问量和映射宽度评估额外探测，保留每个租户独立的 `cache_scope`。
 11. 如需上报嵌套规模，在 `elasticsearch.client.observability` 中加入 `'dsl_metrics' => env('ES_DSL_METRICS', false)`，并启用观测。升级后请重建配置缓存并重启常驻进程。
+12. 升级到 Laravel 13 时先确认 PHP ≥ 8.3，并选择包含 Illuminate 13 支持的本包版本。核对 `CACHE_PREFIX` 和 `REDIS_PREFIX` 在所有读写进程上的实际取值。保留 [Laravel 的缓存反序列化限制](https://laravel.com/php/docs/13.x/upgrade#cache-serializable_classes-configuration)，无需将集合类加入允许列表。自定义 `processResults()` 若需要复用缓存，请返回标准集合，行内只使用数组、标量和 `null`，并按原有要求隔离结果策略。
+13. 在独立测试集群中按[兼容范围](README.md#兼容范围与上游维护期限)核对框架、PHP 和 SDK，使用 `sh scripts/check-laravel.sh '9.6.*' 13 local --live` 验证开发版，替换为实际 SDK、框架主版本和已发布标签后可复验安装。发布前更新并检查宿主的锁文件，执行 `composer audit`，重新生成配置缓存并重启队列进程。
 
 ## 升级到 1.0.0
 

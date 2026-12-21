@@ -80,7 +80,7 @@ final class QueryOptimizationTest extends TestCase
         }
     }
 
-    private function query(bool $merge = false): QueryBuilder
+    private function esQuery(bool $merge = false): QueryBuilder
     {
         return new EsQueryBuilderIntegrated($this->client, $this->index, [
             'optimization' => ['merge_exact_terms' => $merge],
@@ -102,20 +102,20 @@ final class QueryOptimizationTest extends TestCase
             }
         }]);
         try {
-            $query = $this->query();
+            $query = $this->esQuery();
             $this->assertSame([1, 2, 3, 4, 5], $this->ids($query->withCache()));
             $this->assertSame(['info', 'getMapping', 'search'], $calls);
             $calls = [];
-            $this->assertSame([1, 2, 3, 4, 5], $this->ids($this->query()->withCache()));
+            $this->assertSame([1, 2, 3, 4, 5], $this->ids($this->esQuery()->withCache()));
             $this->assertSame([], $calls);
-            $this->assertSame(5, $this->query()->paginate(2, 1)->total());
+            $this->assertSame(5, $this->esQuery()->paginate(2, 1)->total());
             $this->assertSame(['count', 'search'], $calls);
             $calls = [];
             $this->assertTrue($query->checkESHealth());
-            $this->assertTrue($this->query()->getHealth());
+            $this->assertTrue($this->esQuery()->getHealth());
             $this->assertSame(['info'], $calls);
             $calls = [];
-            $this->assertSame([1, 2], array_column($this->query()->orderBy('id')->simplePaginate(2)->items(), 'id'));
+            $this->assertSame([1, 2], array_column($this->esQuery()->orderBy('id')->simplePaginate(2)->items(), 'id'));
             $this->assertSame(['search'], $calls);
         } finally {
             Telemetry::register($this->client, $previous);
@@ -124,7 +124,7 @@ final class QueryOptimizationTest extends TestCase
 
     public function test_nested_metrics_match_the_executed_search_count_and_each_pit_page(): void
     {
-        $query = $this->query()->whereAttributes(['color' => ['v001', 'v002'], 'material' => ['wood']])
+        $query = $this->esQuery()->whereAttributes(['color' => ['v001', 'v002'], 'material' => ['wood']])
             ->orderBy('id')->withCache();
         $previous = Telemetry::forClient($this->client);
         $events = [];
@@ -172,14 +172,14 @@ final class QueryOptimizationTest extends TestCase
     public function test_one_hundred_possible_values_use_one_nested_clause_and_keep_the_same_hits(): void
     {
         $values = array_map(static fn ($n) => sprintf('v%03d', $n), range(1, 100));
-        $original = $this->query()->optimizeDsl(false);
+        $original = $this->esQuery()->optimizeDsl(false);
         foreach ($values as $value) {
             $original->whereNested('product_param', static fn ($q) => $q
                 ->where('name_cn.keyword', 'term', 'color', 'filter')
                 ->where('value_cn.keyword', 'term', $value, 'filter'), 'should');
         }
         $original->minimumShouldMatch(1);
-        $compact = $this->query()->whereAttributes(['color' => $values]);
+        $compact = $this->esQuery()->whereAttributes(['color' => $values]);
         $before = $original->queryStats();
         $after = $compact->queryStats();
         $this->assertSame(100, $before['nested_count']);
@@ -194,7 +194,7 @@ final class QueryOptimizationTest extends TestCase
 
     public function test_attribute_pairing_negation_and_multi_level_nested_queries(): void
     {
-        $both = $this->query()->whereAttributes(['color' => ['v001', 'v002'], 'material' => ['wood']]);
+        $both = $this->esQuery()->whereAttributes(['color' => ['v001', 'v002'], 'material' => ['wood']]);
         $this->assertSame(2, $both->queryStats()['nested_count']);
         $this->assertSame([1, 4], $this->ids($both));
         $this->assertSame([1, 4], $this->ids((clone $both)->optimizeDsl(false)));
@@ -202,27 +202,27 @@ final class QueryOptimizationTest extends TestCase
         $this->assertNull($both->find(3));
         $this->assertSame(4, $both->find(4)['id']);
 
-        $exclude = $this->query()->whereNestedIn(
+        $exclude = $this->esQuery()->whereNestedIn(
             'product_param', ['name_cn.keyword' => 'color'], 'value_cn.keyword', ['v002'], 'must_not'
         );
         $this->assertSame([1, 3, 5], $this->ids($exclude));
         foreach (['specs', 'variants.specs'] as $path) {
-            $query = $this->query()->whereNested('variants', static fn ($q) => $q
+            $query = $this->esQuery()->whereNested('variants', static fn ($q) => $q
                 ->where('sku', 'term', 'A', 'filter')
                 ->whereAttributes(['size' => ['L']], $path, 'key', 'val'), 'filter');
             $this->assertSame([1], $this->ids($query));
         }
-        $this->assertSame([1, 3, 4, 5], $this->ids($this->query()->whereNested(
+        $this->assertSame([1, 3, 4, 5], $this->ids($this->esQuery()->whereNested(
             'product_param', static fn ($q) => $q->whereMultiMatch('wood', ['value_cn^2'])
         )));
-        $this->assertSame([1, 3, 4, 5], $this->ids($this->query()->whereNested(
+        $this->assertSame([1, 3, 4, 5], $this->ids($this->esQuery()->whereNested(
             'product_param', static fn ($q) => $q->whereQueryString('wood', ['product_param.value_cn'])
         )));
     }
 
     public function test_filter_rewrites_preserve_scoring_sort_order_and_aggregations(): void
     {
-        $query = $this->query(true)
+        $query = $this->esQuery(true)
             ->where(fn ($g) => $g->where(fn ($q) => $q->where('title', 'match', 'chair')))
             ->where('status', 'term', 1, 'filter')
             ->where('status', 'term', 1, 'filter')

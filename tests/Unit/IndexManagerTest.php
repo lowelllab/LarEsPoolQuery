@@ -130,7 +130,7 @@ final class IndexManagerTest extends TestCase
     #[TestWith([['acknowledged' => true, 'shards_acknowledged' => false]])]
     public function test_unconfirmed_creation_is_not_treated_as_success(array $response): void
     {
-        $client = $this->createMock(IndexClientInterface::class);
+        $client = $this->createStub(IndexClientInterface::class);
         $client->method('createIndex')->willReturn($response);
         $this->expectException(RuntimeException::class);
         (new IndexManager($client))->create('products');
@@ -138,7 +138,7 @@ final class IndexManagerTest extends TestCase
 
     public function test_refresh_surfaces_failed_shards(): void
     {
-        $client = $this->createMock(IndexClientInterface::class);
+        $client = $this->createStub(IndexClientInterface::class);
         $client->method('refreshIndex')->willReturn(['_shards' => ['failed' => 1]]);
         $this->expectException(RuntimeException::class);
         (new IndexManager($client))->refresh('products');

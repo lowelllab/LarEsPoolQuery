@@ -253,7 +253,7 @@ trait CachesQueries
         $lookupIndices ??= QueryDependencies::analyze($requests)['indices'];
         $data = [
             // 不同有效期不能共享同一条目，避免短时策略读到尚未过期的长时缓存。
-            'schema' => 7,
+            'schema' => 8,
             'ttl' => $this->determineCacheTTL(),
             'result_policy' => $identity ?? $this->resultCacheIdentity(),
             'scope' => $this->cacheScopeKey(),

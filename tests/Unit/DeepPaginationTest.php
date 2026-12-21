@@ -20,7 +20,7 @@ use RuntimeException;
 
 final class DeepPaginationTest extends TestCase
 {
-    private function query(FakeEsClient $client, array $options = []): QueryBuilder
+    private function esQuery(FakeEsClient $client, array $options = []): QueryBuilder
     {
         return new QueryBuilder($client, 'items', $options + ['skip_bootstrap' => true]);
     }
@@ -47,7 +47,7 @@ final class DeepPaginationTest extends TestCase
     public function test_skip_without_limit_respects_the_default_window_from_cache_and_es(bool $cached): void
     {
         $client = $this->client();
-        $query = $this->query($client)->orderBy('id')->withCache($cached);
+        $query = $this->esQuery($client)->orderBy('id')->withCache($cached);
         if ($cached) {
             (clone $query)->take(16)->cacheFullResult()->get();
         }
@@ -63,7 +63,7 @@ final class DeepPaginationTest extends TestCase
     public function test_page_numbers_do_not_carry_a_cursor_or_change_the_builder(): void
     {
         $client = $this->client();
-        $query = $this->query($client)->orderBy('id')->select('label')->take(5);
+        $query = $this->esQuery($client)->orderBy('id')->select('label')->take(5);
         request()->merge(['category' => 'chair', 'page' => '2']);
         $second = $query->paginate(2, null, ['title as name']);
         $this->assertSame([4], $second->last_sort);
@@ -84,7 +84,7 @@ final class DeepPaginationTest extends TestCase
     public function test_only_reachable_offset_pages_are_linked(bool $strict, int $last, array $ids): void
     {
         $client = $this->client();
-        $query = $this->query($client, ['max_result_window' => 5, 'throw_exceptions' => $strict])->withCache();
+        $query = $this->esQuery($client, ['max_result_window' => 5, 'throw_exceptions' => $strict])->withCache();
         $page = $query->paginate(2, $last);
         $this->assertSame(16, $page->total());
         $this->assertSame($last, $page->lastPage());
@@ -105,7 +105,7 @@ final class DeepPaginationTest extends TestCase
 
     public function test_offset_pages_fully_beyond_the_window_do_not_load_or_repeat_hits(): void
     {
-        $query = $this->query($client = $this->client(), ['max_result_window' => 2, 'throw_exceptions' => false]);
+        $query = $this->esQuery($client = $this->client(), ['max_result_window' => 2, 'throw_exceptions' => false]);
         $this->assertNull($query->paginate(1, 2)->nextPageUrl());
         $client->calls = [];
         foreach ([3, PHP_INT_MAX] as $number) {
@@ -128,7 +128,7 @@ final class DeepPaginationTest extends TestCase
     public function test_simple_pagination_uses_one_search_per_page_even_when_cache_is_enabled(): void
     {
         $context = new PaginationContext('/products', ['tag' => 'x', 'last_sort' => '[1]'], ['page' => '2']);
-        $query = $this->query($client = $this->client(), ['pagination_context' => $context])
+        $query = $this->esQuery($client = $this->client(), ['pagination_context' => $context])
             ->withCache()->orderBy('id')->skip(1)->take(2)->select('label');
         $query->paginate(3, 2);
         $client->calls = [];
@@ -163,7 +163,7 @@ final class DeepPaginationTest extends TestCase
             fn ($q) => $q->simplePaginate(2, ['bad']),
         ] as $read) {
             try {
-                $read($this->query($client, ['throw_exceptions' => false]));
+                $read($this->esQuery($client, ['throw_exceptions' => false]));
                 $this->fail('Invalid simple pagination input accepted.');
             } catch (InvalidArgumentException) {
                 $this->assertSame([], $client->calls);
@@ -172,7 +172,7 @@ final class DeepPaginationTest extends TestCase
         foreach (['last_sort', 'scroll_token'] as $param) {
             request()->replace([$param => '[1]']);
             try {
-                $this->query($client)->simplePaginate(2);
+                $this->esQuery($client)->simplePaginate(2);
                 $this->fail('Unexpected request cursor accepted.');
             } catch (InvalidArgumentException) {
                 $this->assertSame([], $client->calls);
@@ -238,7 +238,7 @@ final class DeepPaginationTest extends TestCase
                 return parent::count($params);
             }
         };
-        $query = $this->query($client)->withCache()->select('num as original')->take(7);
+        $query = $this->esQuery($client)->withCache()->select('num as original')->take(7);
         $first = new Fiber(fn () => $query->paginate(2, 1, ['num as first']));
         $second = new Fiber(fn () => $query->paginate(3, 1, ['num as second']));
         $first->start();
@@ -256,7 +256,7 @@ final class DeepPaginationTest extends TestCase
         $client = new FakeEsClient(searchResponse: ['timed_out' => true, 'hits' => ['hits' => []]]);
         $this->expectException(RuntimeException::class);
         $this->expectExceptionMessage('incomplete');
-        $this->query($client, ['throw_exceptions' => false])->simplePaginate(2);
+        $this->esQuery($client, ['throw_exceptions' => false])->simplePaginate(2);
     }
 
     #[TestWith([2])]
@@ -264,7 +264,7 @@ final class DeepPaginationTest extends TestCase
     public function test_cursor_navigation_depends_on_the_lookahead_row_not_the_display_page(int $window): void
     {
         $client = $this->client();
-        $query = $this->query($client, ['max_result_window' => $window])->withCache()->orderBy('id');
+        $query = $this->esQuery($client, ['max_result_window' => $window])->withCache()->orderBy('id');
         request()->merge(['page' => '10001', 'last_sort' => '[12]', 'tag' => 'x']);
         $page = $query->paginate(2);
         $page->appends(['last_sort' => '[1]', 'scroll_token' => 'old']);
@@ -300,7 +300,7 @@ final class DeepPaginationTest extends TestCase
     public function test_bad_request_cursors_never_restart_the_first_page(mixed $value): void
     {
         $client = $this->client();
-        $query = $this->query($client, ['throw_exceptions' => false])->orderBy('id')->take(5);
+        $query = $this->esQuery($client, ['throw_exceptions' => false])->orderBy('id')->take(5);
         request()->merge(['last_sort' => $value]);
         try {
             $query->autoPaginate(2);
@@ -313,7 +313,7 @@ final class DeepPaginationTest extends TestCase
 
     public function test_cursor_preserves_null_zero_and_false_sort_values(): void
     {
-        $query = $this->query($client = new FakeEsClient())->orderBy('rank')->orderBy('active')->orderBy('id');
+        $query = $this->esQuery($client = new FakeEsClient())->orderBy('rank')->orderBy('active')->orderBy('id');
         request()->merge(['last_sort' => '[null,false,0]']);
         $query->paginate(2);
         $this->assertSame([null, false, 0], $client->calls[1]['params']['body']['search_after']);
@@ -322,7 +322,7 @@ final class DeepPaginationTest extends TestCase
     public function test_cursor_paginate_starts_on_page_one_and_tracks_forward_without_offset(): void
     {
         $client = $this->client();
-        $query = $this->query($client, ['max_result_window' => 5])->orderBy('id')->withCache();
+        $query = $this->esQuery($client, ['max_result_window' => 5])->orderBy('id')->withCache();
         $page = $query->cursorPaginate(4);
         $this->assertSame(16, $page->total());
         $this->assertNull($page->previousPageUrl());
@@ -347,7 +347,7 @@ final class DeepPaginationTest extends TestCase
     public function test_incomplete_cursor_page_cannot_produce_an_empty_page_or_pollute_the_builder(): void
     {
         $client = new FakeEsClient([], ['timed_out' => true, 'hits' => ['hits' => []]]);
-        $query = $this->query($client, ['throw_exceptions' => false])->orderBy('id')->withCache()->take(3);
+        $query = $this->esQuery($client, ['throw_exceptions' => false])->orderBy('id')->withCache()->take(3);
         for ($i = 0; $i < 2; ++$i) {
             try {
                 $query->cursorPaginate(1);
@@ -363,7 +363,7 @@ final class DeepPaginationTest extends TestCase
     public function test_invalid_windows_fail_before_sending_requests(): void
     {
         $client = $this->client();
-        $query = $this->query($client, ['throw_exceptions' => false])->orderBy('id');
+        $query = $this->esQuery($client, ['throw_exceptions' => false])->orderBy('id');
         foreach ([
             fn ($q) => $q->take(-1)->get(),
             fn ($q) => $q->skip(-1)->get(),
@@ -373,8 +373,8 @@ final class DeepPaginationTest extends TestCase
             fn ($q) => $q->paginate(1, [1]),
             fn ($q) => $q->cursorPaginate(1, 2),
             fn ($q) => $q->skip(1)->cursorPaginate(1),
-            fn ($q) => $this->query($client)->cursorPaginate(1),
-            fn ($q) => $this->query($client, ['max_result_window' => 1])->orderBy('id')->cursorPaginate(1),
+            fn ($q) => $this->esQuery($client)->cursorPaginate(1),
+            fn ($q) => $this->esQuery($client, ['max_result_window' => 1])->orderBy('id')->cursorPaginate(1),
             fn ($q) => $q->skip(1)->searchAfter([1])->paginate(2),
             fn ($q) => $q->searchAfter([])->get(),
             fn ($q) => $q->searchAfter([NAN])->get(),
@@ -391,7 +391,7 @@ final class DeepPaginationTest extends TestCase
 
     public function test_auto_pagination_does_not_count_twice_on_an_uncached_request(): void
     {
-        $query = $this->query($client = $this->client())->orderBy('id');
+        $query = $this->esQuery($client = $this->client())->orderBy('id');
         $this->assertSame(16, $query->autoPaginate(4)->total());
         $this->assertSame(['count', 'search'], array_column($client->calls, 'method'));
     }
@@ -403,7 +403,7 @@ final class DeepPaginationTest extends TestCase
         $client = new FakeEsClient([], ['hits' => ['hits' => [
             ['_id' => '1', 'sort' => [1]], ['_id' => '2', 'sort' => [2]], ['_id' => '3', 'sort' => [2]],
         ]]], 16);
-        $query = $this->query($client, ['throw_exceptions' => false])->orderBy('region')->take(2);
+        $query = $this->esQuery($client, ['throw_exceptions' => false])->orderBy('region')->take(2);
         $this->expectException(InvalidArgumentException::class);
         $this->expectExceptionMessage('unique sortable field');
         if ($iterator) {
@@ -418,7 +418,7 @@ final class DeepPaginationTest extends TestCase
     public function test_iterator_rewinds_and_does_not_probe_past_the_final_page(int $window): void
     {
         $client = $this->client();
-        $query = $this->query($client, ['max_result_window' => $window])->orderBy('id')->take(2)->withCache();
+        $query = $this->esQuery($client, ['max_result_window' => $window])->orderBy('id')->take(2)->withCache();
         $iterator = new SearchAfterIterator($query->searchAfter([8]));
         for ($round = 0; $round < 2; ++$round) {
             $client->calls = [];
@@ -441,7 +441,7 @@ final class DeepPaginationTest extends TestCase
         $client = new FakeEsClient([], ['hits' => ['hits' => [
             ['_id' => '1', 'sort' => $sort], ['_id' => '2', 'sort' => [2]],
         ]]]);
-        $iterator = new SearchAfterIterator($this->query($client)->orderBy('id')->take(1));
+        $iterator = new SearchAfterIterator($this->esQuery($client)->orderBy('id')->take(1));
         $this->expectException(RuntimeException::class);
         $this->expectExceptionMessage('sort values');
         $iterator->rewind();
@@ -460,7 +460,7 @@ final class DeepPaginationTest extends TestCase
         $client->expects($this->once())->method('closePointInTime')->willReturn(['succeeded' => true]);
         $query = new QueryBuilder($client, 'items', [
             'skip_bootstrap' => true, 'max_result_window' => 2,
-            'capabilities' => $this->createMock(CapabilitiesInterface::class),
+            'capabilities' => $this->createStub(CapabilitiesInterface::class),
         ]);
         $this->assertSame(['1', '2', '3'], array_column(iterator_to_array($query->take(3)->pitIterator()), '_id'));
     }

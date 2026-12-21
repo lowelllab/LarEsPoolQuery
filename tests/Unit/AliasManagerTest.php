@@ -171,7 +171,7 @@ final class AliasManagerTest extends TestCase
     public function test_failed_or_unacknowledged_actions_invalidate_caches_before_reporting_failure(array $response): void
     {
         $this->seedIndexVersions('catalog', 'v1');
-        $client = $this->createMock(IndexClientInterface::class);
+        $client = $this->createStub(IndexClientInterface::class);
         $client->method('updateAliases')->willReturn($response);
         $this->expectException(RuntimeException::class);
         try {

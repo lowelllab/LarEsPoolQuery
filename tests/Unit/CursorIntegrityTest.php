@@ -35,7 +35,7 @@ final class CursorIntegrityTest extends TestCase
         };
     }
 
-    private function query(EsClientInterface $client, array $options = []): QueryBuilder
+    private function esQuery(EsClientInterface $client, array $options = []): QueryBuilder
     {
         return new class($client, 'items', $options + [
             'skip_bootstrap' => true, 'throw_exceptions' => false,
@@ -75,7 +75,7 @@ final class CursorIntegrityTest extends TestCase
     #[TestWith([3, 10])]
     public function test_each_visibility_pattern_returns_the_same_rows_in_order(int $size, int $window): void
     {
-        $query = $this->query($this->client(), ['max_result_window' => $window])->orderBy('id')->take($size);
+        $query = $this->esQuery($this->client(), ['max_result_window' => $window])->orderBy('id')->take($size);
         // 穷举 6 条文档的 64 种保留组合，包含整批为空、过滤尾部和恰好整页。
         for ($mask = 0; $mask < 64; ++$mask) {
             $expected = [];
@@ -99,7 +99,7 @@ final class CursorIntegrityTest extends TestCase
     public function test_cached_cursor_keeps_visible_sort_and_continues_past_filtered_batches(): void
     {
         $client = $this->client();
-        $query = $this->query($client, ['max_result_window' => 2])->orderBy('id')->withCache();
+        $query = $this->esQuery($client, ['max_result_window' => 2])->orderBy('id')->withCache();
         $query->allowed = ['1', '2', '6'];
         $page = $query->cursorPaginate(2);
         $this->assertSame(['1', '2'], array_column($page->items(), '_id'));
@@ -126,7 +126,7 @@ final class CursorIntegrityTest extends TestCase
     public function test_exhausting_the_scan_budget_never_returns_or_caches_partial_pages(bool $iterator): void
     {
         $client = $this->client();
-        $query = $this->query($client, ['cursor_max_requests' => '2', 'max_result_window' => 2])
+        $query = $this->esQuery($client, ['cursor_max_requests' => '2', 'max_result_window' => 2])
             ->orderBy('id')->withCache()->take(2);
         $query->allowed = ['1', '6'];
         for ($attempt = 1; $attempt <= 2; ++$attempt) {
@@ -146,7 +146,7 @@ final class CursorIntegrityTest extends TestCase
     public function test_invalid_scan_budgets_are_rejected(mixed $value): void
     {
         $this->expectException(InvalidArgumentException::class);
-        $this->query($this->client(), ['cursor_max_requests' => $value]);
+        $this->esQuery($this->client(), ['cursor_max_requests' => $value]);
     }
 
     #[TestWith(['reverse'])]
@@ -154,7 +154,7 @@ final class CursorIntegrityTest extends TestCase
     #[TestWith(['change'])]
     public function test_a_processor_cannot_reorder_duplicate_or_rewrite_cursors(string $mode): void
     {
-        $query = $this->query($this->client())->orderBy('id');
+        $query = $this->esQuery($this->client())->orderBy('id');
         $query->mode = $mode;
         $this->expectException(RuntimeException::class);
         $this->expectExceptionMessage('preserve hit order');
@@ -166,7 +166,7 @@ final class CursorIntegrityTest extends TestCase
         $client = new FakeEsClient([], ['hits' => ['hits' => [
             ['_id' => '1', 'sort' => [1]], ['_id' => '2', 'sort' => [2]], ['_id' => '3', 'sort' => [2]],
         ]]]);
-        $query = $this->query($client)->orderBy('rank');
+        $query = $this->esQuery($client)->orderBy('rank');
         $query->allowed = ['1', '2'];
         $this->expectException(InvalidArgumentException::class);
         $this->expectExceptionMessage('unique sortable field');
@@ -176,7 +176,7 @@ final class CursorIntegrityTest extends TestCase
     public function test_incompatible_group_cursors_are_rejected_before_the_first_request(): void
     {
         $client = $this->client();
-        $query = $this->query($client)->distinct('group');
+        $query = $this->esQuery($client)->distinct('group');
         foreach ([
             fn () => (clone $query)->orderBy('id')->cursorPaginate(1),
             fn () => (new SearchAfterIterator((clone $query)->orderBy('group')->orderBy('id')))->rewind(),
@@ -200,7 +200,7 @@ final class CursorIntegrityTest extends TestCase
         ]]]);
         $this->expectException(InvalidArgumentException::class);
         $this->expectExceptionMessage('decimal strings');
-        $this->query($client)->orderBy('rank')->cursorPaginate(2);
+        $this->esQuery($client)->orderBy('rank')->cursorPaginate(2);
     }
 
     #[TestWith(['duplicate', 1, UnexpectedValueException::class])]
@@ -215,7 +215,7 @@ final class CursorIntegrityTest extends TestCase
         ]);
         $client->expects($this->once())->method('closePointInTime')
             ->with(['body' => ['id' => 'latest']])->willReturn(['succeeded' => true]);
-        $query = $this->query($client, ['capabilities' => $this->createMock(CapabilitiesInterface::class)]);
+        $query = $this->esQuery($client, ['capabilities' => $this->createStub(CapabilitiesInterface::class)]);
         $query->mode = $mode;
         $this->expectException($exception);
         iterator_to_array($query->pitIterator(2));

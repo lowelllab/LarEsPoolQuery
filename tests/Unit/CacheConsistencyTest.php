@@ -17,7 +17,7 @@ use UnexpectedValueException;
 
 final class CacheConsistencyTest extends TestCase
 {
-    private function query(FakeEsClient $client): QueryBuilder
+    private function esQuery(FakeEsClient $client): QueryBuilder
     {
         return (new class($client, 'catalog', [
             'skip_bootstrap' => true, 'cache_enabled' => true, 'cache_retry_max' => 1, 'cache_retry_delay' => 1,
@@ -64,7 +64,7 @@ final class CacheConsistencyTest extends TestCase
     {
         $client = $this->source();
         $client->flags = $flags;
-        $query = $this->query($client)->cacheFullResult();
+        $query = $this->esQuery($client)->cacheFullResult();
         foreach ([fn () => (clone $query)->withCache(false)->get(), fn () => $query->get(),
             fn () => $query->paginate(5, 1)] as $read) {
             try {
@@ -85,7 +85,7 @@ final class CacheConsistencyTest extends TestCase
     public function test_partial_counts_cannot_poison_pagination_or_aggregations(): void
     {
         $client = $this->source();
-        $query = $this->query($client);
+        $query = $this->esQuery($client);
         $client->countFlags = $client->flags = ['_shards' => ['failed' => 1]];
         foreach ([fn () => $query->count(), fn () => $query->paginate(5, 1),
             fn () => (clone $query)->distinct('sku')->count(), fn () => (clone $query)->count('sku')] as $read) {
@@ -124,7 +124,7 @@ final class CacheConsistencyTest extends TestCase
     public function test_lock_timeout_reads_es_without_filling_or_releasing_the_owners_entry(bool $page): void
     {
         $client = $this->source();
-        $query = $this->query($client);
+        $query = $this->esQuery($client);
         $key = $query->key($page);
         $owner = Cache::lock('lock:' . $key, 30);
         $this->assertTrue($owner->get());
@@ -150,7 +150,7 @@ final class CacheConsistencyTest extends TestCase
     public function test_in_flight_query_cannot_repopulate_a_new_version(bool $page): void
     {
         $client = $this->source();
-        $query = $this->query($client);
+        $query = $this->esQuery($client);
         $client->invalidate = true;
         $read = fn () => $page ? $query->paginate(5, 1)->items()[0] : $query->get()->first();
         $this->assertSame('1', $read()['_id']);
@@ -163,7 +163,7 @@ final class CacheConsistencyTest extends TestCase
 
     public function test_mutating_a_returned_collection_does_not_modify_cached_results(): void
     {
-        $query = $this->query($client = $this->source());
+        $query = $this->esQuery($client = $this->source());
         for ($i = 0; $i < 3; $i++) {
             $this->assertSame('1', $query->get()->pop()['_id']);
             $this->assertSame('1', $query->paginate(5, 1)->getCollection()->pop()['_id']);
@@ -175,7 +175,7 @@ final class CacheConsistencyTest extends TestCase
     #[TestWith([true])]
     public function test_version_eviction_does_not_revive_results_even_if_a_write_arrives_first(bool $writeFirst): void
     {
-        $query = $this->query($client = $this->source());
+        $query = $this->esQuery($client = $this->source());
         $version = 'es_index_cache_version:catalog';
         if ($writeFirst) {
             QueryBuilder::clearIndexCache('catalog');
@@ -212,7 +212,7 @@ final class CacheConsistencyTest extends TestCase
             }
         };
         Cache::swap(new Repository($store));
-        $query = $this->query($this->source());
+        $query = $this->esQuery($this->source());
         $first = $query->key();
         $this->assertSame(123, Cache::get('es_index_cache_version:catalog'));
         $this->assertSame($first, $query->key());
@@ -240,7 +240,7 @@ final class CacheConsistencyTest extends TestCase
         } elseif ($fault === 'corrupt') {
             Cache::forever($key, 'bad-version');
         }
-        $query = $this->query($client = $this->source());
+        $query = $this->esQuery($client = $this->source());
         foreach (['1', '2'] as $id) {
             $client->id = $id;
             $this->assertSame($id, $query->get()->first()['_id']);
@@ -261,7 +261,7 @@ final class CacheConsistencyTest extends TestCase
         $start = Carbon::now()->startOfSecond();
         Carbon::setTestNow($start);
         try {
-            $query = $this->query($client = $this->source())->cacheTTL($base)->cacheStrategy($strategy);
+            $query = $this->esQuery($client = $this->source())->cacheTTL($base)->cacheStrategy($strategy);
             $read = fn () => [$query->get()->first()['_id'], $query->paginate(5, 1)->items()[0]['_id']];
             $this->assertSame(['1', '1'], $read());
             $client->id = '2';
@@ -276,7 +276,7 @@ final class CacheConsistencyTest extends TestCase
 
     public function test_switching_to_short_ttl_cannot_reuse_long_lived_rows(): void
     {
-        $query = $this->query($client = $this->source())->cacheStrategy('long');
+        $query = $this->esQuery($client = $this->source())->cacheStrategy('long');
         $read = fn () => [$query->get()->first()['_id'], $query->paginate(5, 1)->items()[0]['_id']];
         $this->assertSame(['1', '1'], $read());
         $client->id = '2';
@@ -291,13 +291,13 @@ final class CacheConsistencyTest extends TestCase
             {
                 // 前一个持有者在当前请求首次读空之后已经完成回填。
                 if (!str_starts_with($name, 'lock:es_index_cache_version:')) {
-                    $this->put(substr($name, strlen('lock:')), collect([['_id' => 'new']]), 60);
+                    $this->put(substr($name, strlen('lock:')), ['items' => [['_id' => 'new']]], 60);
                 }
                 return parent::lock($name, $seconds, $owner);
             }
         };
         Cache::swap(new Repository($store));
-        $query = $this->query($client = $this->source());
+        $query = $this->esQuery($client = $this->source());
         $this->assertSame('new', $query->get()->first()['_id']);
         $this->assertSame([], $client->calls);
     }
@@ -336,7 +336,7 @@ final class CacheConsistencyTest extends TestCase
             }
         };
         Cache::swap(new Repository($store));
-        $query = $this->query($client = $this->source());
+        $query = $this->esQuery($client = $this->source());
         $query->get();
         $query->paginate(5, 1);
         QueryBuilder::clearIndexCache('catalog');

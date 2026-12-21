@@ -23,24 +23,23 @@ use UnexpectedValueException;
 final class QueryLanguagesTest extends TestCase
 {
     private EsClientInterface&SqlClientInterface&EsqlClientInterface&MockObject $client;
-    private CapabilitiesInterface&MockObject $capabilities;
     private QueryLanguages $languages;
 
-    protected function setUp(): void
+    private function prepareLanguages(?CapabilitiesInterface $capabilities = null): void
     {
-        parent::setUp();
         $this->client = $this->createMockForIntersectionOfInterfaces([
             EsClientInterface::class, SqlClientInterface::class, EsqlClientInterface::class,
         ]);
-        $this->capabilities = $this->createMock(CapabilitiesInterface::class);
-        $this->languages = new QueryLanguages($this->client, $this->capabilities);
+        $this->languages = new QueryLanguages($this->client, $capabilities ?? $this->createStub(CapabilitiesInterface::class));
     }
 
     public function test_sql_returns_the_first_page_and_transfers_cursor_ownership(): void
     {
         $page = ['columns' => [['name' => 'id']], 'rows' => [[42]], 'cursor' => 'more'];
         $query = 'SELECT id FROM books WHERE price > ?';
-        $this->capabilities->expects($this->exactly(2))->method('assertSupports')->with(EsFeature::ES_SQL);
+        $capabilities = $this->createMock(CapabilitiesInterface::class);
+        $capabilities->expects($this->exactly(2))->method('assertSupports')->with(EsFeature::ES_SQL);
+        $this->prepareLanguages($capabilities);
         $this->client->expects($this->once())->method('sqlQuery')->with([
             'format' => 'json', 'body' => ['query' => $query, 'params' => [1], 'fetch_size' => 1000],
         ])->willReturn($page);
@@ -61,7 +60,9 @@ final class QueryLanguagesTest extends TestCase
             ['cursor' => 'next', 'rows' => []],
             ['rows' => [[3, 'z']]],
         ];
-        $this->capabilities->expects($this->once())->method('assertSupports')->with(EsFeature::ES_SQL);
+        $capabilities = $this->createMock(CapabilitiesInterface::class);
+        $capabilities->expects($this->once())->method('assertSupports')->with(EsFeature::ES_SQL);
+        $this->prepareLanguages($capabilities);
         $this->client->expects($this->exactly(3))->method('sqlQuery')
             ->willReturnCallback(function (array $request) use (&$requests, $pages) {
                 $requests[] = $request;
@@ -81,6 +82,7 @@ final class QueryLanguagesTest extends TestCase
 
     public function test_abandoning_the_generator_clears_the_latest_cursor_without_reading_ahead(): void
     {
+        $this->prepareLanguages();
         $cleared = [];
         $this->client->expects($this->exactly(2))->method('sqlQuery')->willReturn(
             ['cursor' => 'first', 'rows' => [[1]]],
@@ -104,6 +106,7 @@ final class QueryLanguagesTest extends TestCase
     #[TestWith([['cursor' => false, 'rows' => [[2]]], 'open'])]
     public function test_invalid_next_page_fails_without_yielding_partial_rows(array $page, string $expected): void
     {
+        $this->prepareLanguages();
         $this->client->method('sqlQuery')->willReturn(['cursor' => 'open', 'rows' => [[1]]], $page);
         $this->client->expects($this->once())->method('sqlClearCursor')
             ->with(['body' => ['cursor' => $expected]])->willReturn(['succeeded' => true]);
@@ -115,6 +118,7 @@ final class QueryLanguagesTest extends TestCase
 
     public function test_failed_cleanup_does_not_hide_a_pagination_error(): void
     {
+        $this->prepareLanguages();
         $this->client->expects($this->exactly(2))->method('sqlQuery')
             ->willReturnCallback(static function (array $request): array {
                 if (isset($request['body']['cursor'])) {
@@ -135,6 +139,7 @@ final class QueryLanguagesTest extends TestCase
     #[TestWith([[]])]
     public function test_invalid_sql_pages_release_their_cursor(array $page): void
     {
+        $this->prepareLanguages();
         $this->client->method('sqlQuery')->willReturn($page + ['cursor' => 'bad-page']);
         $this->client->expects($this->once())->method('sqlClearCursor')
             ->with(['body' => ['cursor' => 'bad-page']])->willReturn(['succeeded' => true]);
@@ -144,7 +149,9 @@ final class QueryLanguagesTest extends TestCase
 
     public function test_explicit_cleanup_requires_acknowledgement(): void
     {
-        $this->client->method('sqlClearCursor')->willReturn(['succeeded' => false]);
+        $this->prepareLanguages();
+        $this->client->expects($this->once())->method('sqlClearCursor')
+            ->with(['body' => ['cursor' => 'expired']])->willReturn(['succeeded' => false]);
         $this->expectException(UnexpectedValueException::class);
         $this->languages->closeSqlCursor('expired');
     }
@@ -152,7 +159,9 @@ final class QueryLanguagesTest extends TestCase
     public function test_esql_uses_the_common_request_shape_and_returns_all_response_fields(): void
     {
         $result = ['columns' => [['name' => 'x']], 'values' => [[7]], 'took' => 1];
-        $this->capabilities->expects($this->once())->method('assertSupports')->with(EsFeature::ESQL);
+        $capabilities = $this->createMock(CapabilitiesInterface::class);
+        $capabilities->expects($this->once())->method('assertSupports')->with(EsFeature::ESQL);
+        $this->prepareLanguages($capabilities);
         $this->client->expects($this->once())->method('esqlQuery')
             ->with(['format' => 'json', 'body' => ['query' => 'ROW x = 7']])->willReturn($result);
         $this->assertSame($result, $this->languages->esql('ROW x = 7'));
@@ -166,13 +175,15 @@ final class QueryLanguagesTest extends TestCase
     #[TestWith([['values' => null]])]
     public function test_esql_rejects_partial_or_malformed_results(array $response): void
     {
-        $this->client->method('esqlQuery')->willReturn($response + ['values' => [[1]]]);
+        $this->prepareLanguages();
+        $this->client->expects($this->once())->method('esqlQuery')->willReturn($response + ['values' => [[1]]]);
         $this->expectException(UnexpectedValueException::class);
         $this->languages->esql('ROW x = 1');
     }
 
     public function test_fork_quotes_the_index_and_passes_values_as_parameters(): void
     {
+        $this->prepareLanguages();
         $branches = ['WHERE price > ? | LIMIT 2', 'WHERE price <= ? | LIMIT 1'];
         $this->client->expects($this->once())->method('esqlQuery')->with([
             'format' => 'json',
@@ -187,8 +198,10 @@ final class QueryLanguagesTest extends TestCase
 
     public function test_fork_requires_its_own_feature_before_dispatching_esql(): void
     {
-        $this->capabilities->expects($this->once())->method('assertSupports')
+        $capabilities = $this->createMock(CapabilitiesInterface::class);
+        $capabilities->expects($this->once())->method('assertSupports')
             ->with(EsFeature::ESQL_FORK)->willThrowException(new UnsupportedFeatureException());
+        $this->prepareLanguages($capabilities);
         $this->client->expects($this->never())->method('esqlQuery');
         $this->expectException(UnsupportedFeatureException::class);
         $this->languages->esqlFork('books', ['LIMIT 1', 'LIMIT 2']);
@@ -206,7 +219,12 @@ final class QueryLanguagesTest extends TestCase
     #[TestWith(['esqlFork', ['books', ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i']]])]
     public function test_invalid_input_fails_before_capability_detection(string $method, array $arguments): void
     {
-        $this->capabilities->expects($this->never())->method('assertSupports');
+        $capabilities = $this->createMock(CapabilitiesInterface::class);
+        $capabilities->expects($this->never())->method('assertSupports');
+        $this->prepareLanguages($capabilities);
+        $this->client->expects($this->never())->method('sqlQuery');
+        $this->client->expects($this->never())->method('sqlClearCursor');
+        $this->client->expects($this->never())->method('esqlQuery');
         $this->expectException(InvalidArgumentException::class);
         $this->languages->{$method}(...$arguments);
     }
@@ -215,7 +233,7 @@ final class QueryLanguagesTest extends TestCase
     #[TestWith(['esql', 'ROW x = 1', 'EsqlClientInterface'])]
     public function test_query_only_adapters_report_the_missing_interface(string $method, string $query, string $interface): void
     {
-        $languages = new QueryLanguages(new FakeEsClient(), $this->capabilities);
+        $languages = new QueryLanguages(new FakeEsClient(), $this->createStub(CapabilitiesInterface::class));
         $this->expectException(LogicException::class);
         $this->expectExceptionMessage($interface);
         $languages->{$method}($query);

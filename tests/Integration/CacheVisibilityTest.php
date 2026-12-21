@@ -63,7 +63,7 @@ final class CacheVisibilityTest extends TestCase
         }
     }
 
-    private function query(): QueryBuilder
+    private function esQuery(): QueryBuilder
     {
         return (new QueryBuilder($this->client, $this->index, ['cache_enabled' => true]))
             ->orderBy('num')->cacheFullResult()->take(10);
@@ -82,7 +82,7 @@ final class CacheVisibilityTest extends TestCase
 
     public function test_searchable_writes_are_visible_in_all_cached_windows_after_each_acknowledgement(): void
     {
-        $query = $this->query();
+        $query = $this->esQuery();
         $this->assertWindows($query, []);
         $this->docs->index($this->index, 1, ['num' => 1]);
         $this->assertWindows($query, [1]);
@@ -119,7 +119,7 @@ final class CacheVisibilityTest extends TestCase
         $this->docs->index($other, 1, ['allowed' => [2]]);
         $this->docs->index($this->index, 1, ['num' => 1]);
         $this->docs->index($this->index, 2, ['num' => 2]);
-        $query = $this->query()->whereIn('num', ['index' => $alias, 'id' => '1', 'path' => 'allowed']);
+        $query = $this->esQuery()->whereIn('num', ['index' => $alias, 'id' => '1', 'path' => 'allowed']);
         $this->assertWindows($query, [1]);
         $this->events = [];
         $this->assertWindows($query, [1]);
@@ -135,7 +135,7 @@ final class CacheVisibilityTest extends TestCase
     public function test_relative_dates_never_reuse_cached_windows(): void
     {
         $this->docs->index($this->index, '1', ['num' => 1, 'until' => '2099-01-01']);
-        $query = $this->query()->where('until', '>=', 'now');
+        $query = $this->esQuery()->where('until', '>=', 'now');
         $this->events = [];
         $this->assertWindows($query, [1]);
         $this->assertWindows($query, [1]);
@@ -172,7 +172,7 @@ final class CacheVisibilityTest extends TestCase
             throw new RuntimeException('Failed compensation handler');
         });
         $this->docs->index($this->index, 1, ['num' => 1]);
-        $query = $this->query();
+        $query = $this->esQuery();
         $this->assertWindows($query, [1]);
         $this->events = [];
         $store->offline = true;

@@ -135,7 +135,7 @@ final class CapabilitiesTest extends TestCase
 
     public function test_both_query_entry_points_respect_the_host_capability_policy(): void
     {
-        $policy = $this->createMock(CapabilitiesInterface::class);
+        $policy = $this->createStub(CapabilitiesInterface::class);
         $this->app->instance(CapabilitiesInterface::class, $policy);
         $this->app->instance(EsClientInterface::class, new FakeEsClient());
         foreach ([QueryBuilder::class, EsQueryBuilderIntegrated::class] as $builder) {

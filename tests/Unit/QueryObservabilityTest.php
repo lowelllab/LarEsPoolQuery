@@ -228,7 +228,7 @@ final class QueryObservabilityTest extends TestCase
         };
         $store->key = $query->take(5)->key($page);
         if ($hit) {
-            $store->payload = $page ? [collect(), 0, null, null] : collect();
+            $store->payload = $page ? ['items' => [], 'page' => [0, null, null]] : ['items' => []];
         }
         $owner = Cache::lock('lock:' . $store->key, 30);
         $this->assertTrue($owner->get());

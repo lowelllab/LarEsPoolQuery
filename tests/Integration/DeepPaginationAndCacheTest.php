@@ -62,7 +62,7 @@ final class DeepPaginationAndCacheTest extends TestCase
         $this->indices->refresh($index);
     }
 
-    private function query(array $config = []): QueryBuilder
+    private function esQuery(array $config = []): QueryBuilder
     {
         return new QueryBuilder($this->app->make(EsClientInterface::class), $this->index, $config);
     }
@@ -70,7 +70,7 @@ final class DeepPaginationAndCacheTest extends TestCase
     public function test_search_after_and_pit_cross_the_real_ten_thousand_hit_window(): void
     {
         $this->seedIndex(10017);
-        $byBucket = $this->query()->orderBy('bucket')->withCache();
+        $byBucket = $this->esQuery()->orderBy('bucket')->withCache();
         try {
             (new SearchAfterIterator((clone $byBucket)->take(1000)))->rewind();
             $this->fail('A non-unique page boundary must not silently skip records.');
@@ -100,7 +100,7 @@ final class DeepPaginationAndCacheTest extends TestCase
     public function test_links_cursor_and_skip_across_result_cache_hits(): void
     {
         $this->seedIndex(16);
-        $query = $this->query()->withCache()->orderBy('num');
+        $query = $this->esQuery()->withCache()->orderBy('num');
         (clone $query)->take(16)->cacheFullResult()->get();
         $this->assertSame(range(4, 13), (clone $query)->skip(3)->get()->pluck('num')->all());
         $this->assertSame(range(4, 13), (clone $query)->withCache(false)->skip(3)->get()->pluck('num')->all());
@@ -111,7 +111,7 @@ final class DeepPaginationAndCacheTest extends TestCase
         request()->merge($args);
         $this->assertSame([1, 2], array_column($query->paginate(2)->items(), 'num'));
 
-        $cursor = $this->query(['max_result_window' => 4])->withCache()->orderBy('num');
+        $cursor = $this->esQuery(['max_result_window' => 4])->withCache()->orderBy('num');
         $ids = [];
         do {
             $page = $cursor->cursorPaginate(4);
@@ -129,7 +129,7 @@ final class DeepPaginationAndCacheTest extends TestCase
     public function test_simple_and_counted_pages_stop_at_the_real_index_window(): void
     {
         $this->seedIndex(18, ['max_result_window' => 5]);
-        $query = $this->query(['max_result_window' => 5, 'throw_exceptions' => false])
+        $query = $this->esQuery(['max_result_window' => 5, 'throw_exceptions' => false])
             ->where('bucket', 'term', 1)->orderBy('num')->select('bucket')->withCache();
         $operations = [];
         Telemetry::register($this->app->make(EsClientInterface::class), [
@@ -155,7 +155,7 @@ final class DeepPaginationAndCacheTest extends TestCase
             $this->assertSame(3, $page->lastPage());
             $this->assertNull($page->nextPageUrl());
         }
-        $strict = $this->query(['max_result_window' => 5])->orderBy('num');
+        $strict = $this->esQuery(['max_result_window' => 5])->orderBy('num');
         $this->assertNull($strict->paginate(2, 2)->nextPageUrl());
         $this->assertNull($strict->simplePaginate(2, 2)->nextPageUrl());
     }
@@ -163,7 +163,7 @@ final class DeepPaginationAndCacheTest extends TestCase
     public function test_interleaved_scroll_tokens_stay_bound_to_the_original_snapshot(): void
     {
         $this->seedIndex(8);
-        $search = fn ($bucket) => $this->query()->orderBy('num')->where('bucket', 'term', $bucket);
+        $search = fn ($bucket) => $this->esQuery()->orderBy('num')->where('bucket', 'term', $bucket);
         $even = $search(0)->scrollPaginate(2);
         $odd = $search(1)->scrollPaginate(2);
         $this->assertSame([2, 4], array_column($even->items(), 'num'));
@@ -186,7 +186,7 @@ final class DeepPaginationAndCacheTest extends TestCase
         $this->seedIndex(1, ['refresh_interval' => '-1']);
         config(['elasticsearch.write.refresh' => true, 'elasticsearch.write.by_query_refresh' => true]);
         $documents = $this->app->make(DocumentManager::class);
-        $query = $this->query()->withCache()->cacheFullResult()->take(5)->orderBy('num');
+        $query = $this->esQuery()->withCache()->cacheFullResult()->take(5)->orderBy('num');
         $verify = function (array $expected) use ($query) {
             $this->assertSame($expected, $query->get()->pluck('num')->all());
             $page = $query->paginate(5, 1);
@@ -212,7 +212,7 @@ final class DeepPaginationAndCacheTest extends TestCase
     {
         $this->seedIndex(1, ['refresh_interval' => '200ms']);
         config(['elasticsearch.write.refresh' => 'wait_for']);
-        $query = $this->query()->withCache()->where('num', 'term', 2);
+        $query = $this->esQuery()->withCache()->where('num', 'term', 2);
         $this->assertCount(0, $query->get());
         $this->app->make(DocumentManager::class)->create($this->index, 2, ['num' => 2]);
         $this->assertSame([2], $query->get()->pluck('num')->all());

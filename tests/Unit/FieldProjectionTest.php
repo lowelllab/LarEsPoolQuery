@@ -13,7 +13,7 @@ use UnexpectedValueException;
 
 final class FieldProjectionTest extends TestCase
 {
-    private function query(array $source, ?FakeEsClient &$client = null): QueryBuilder
+    private function esQuery(array $source, ?FakeEsClient &$client = null): QueryBuilder
     {
         $client = new FakeEsClient([], ['hits' => ['hits' => [['_id' => '1', '_source' => $source]]]]);
         return new QueryBuilder($client, 'test_index', ['skip_bootstrap' => true]);
@@ -21,7 +21,7 @@ final class FieldProjectionTest extends TestCase
 
     public function test_only_source_paths_are_sent_and_siblings_are_preserved(): void
     {
-        $query = $this->query([
+        $query = $this->esQuery([
             'profile' => ['address' => ['city' => 'Xi’an'], 'age' => 0, 'name' => null],
             'category' => 'book',
         ], $client);
@@ -39,7 +39,7 @@ final class FieldProjectionTest extends TestCase
 
     public function test_flat_dots_and_returned_object_arrays_support_aliases(): void
     {
-        $query = $this->query([
+        $query = $this->esQuery([
             'profile.name' => 'Ada', 'items' => [['sku' => 'A', 'active' => false], ['sku' => null, 'active' => true]],
         ]);
         $row = $query->find(1, ['profile.name as person', 'items.sku as codes', 'items.active as flags']);
@@ -64,7 +64,7 @@ final class FieldProjectionTest extends TestCase
     #[TestWith([[null]])]
     public function test_invalid_select_cannot_clear_an_existing_projection(array $fields): void
     {
-        $query = $this->query(['category' => 'book'], $client)->select('category as original');
+        $query = $this->esQuery(['category' => 'book'], $client)->select('category as original');
         try {
             $query->select($fields);
             $this->fail('Expected an invalid projection.');
@@ -80,6 +80,6 @@ final class FieldProjectionTest extends TestCase
     public function test_unexpected_source_collisions_are_detected_in_either_order(array $source): void
     {
         $this->expectException(UnexpectedValueException::class);
-        $this->query($source)->select('*', 'name as person')->first();
+        $this->esQuery($source)->select('*', 'name as person')->first();
     }
 }

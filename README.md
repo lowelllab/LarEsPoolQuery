@@ -17,7 +17,9 @@ composer require "lowell/laravel-es-query-builder:^1.0" "elasticsearch/elasticse
 php artisan vendor:publish --tag=es-query-builder-config
 ```
 
-要求 PHP ^8.2、Illuminate 11 或 12。官方客户端和 Guzzle 均为运行依赖。**已有应用升级前请在宿主的 `composer.json` 中明确约束客户端版本**，否则 Composer 可能选择比当前集群更新的主版本。建议与服务端主、次版本对齐，部署时使用宿主的 `composer.lock`。
+`v1.0.0` 要求 PHP ^8.2、Illuminate 11 或 12。当前开发版还支持 Illuminate 13，使用 Laravel 13 至少需要 PHP 8.3。验证未发布代码时，可从工作树运行下方的 Laravel 宿主检查。生产部署应选用明确包含所需框架支持的标签。
+
+官方客户端和 Guzzle 均为运行依赖。**已有应用升级前请在宿主的 `composer.json` 中明确约束客户端版本**，否则 Composer 可能选择比当前集群更新的主版本。建议与服务端主、次版本对齐，部署时使用宿主的 `composer.lock`。
 
 | 服务端 | 官方客户端 | 适配器 | 节点管理 |
 |---|---|---|---|
@@ -28,6 +30,20 @@ php artisan vendor:publish --tag=es-query-builder-config
 `EsClientFactory::fromConfig()` 和 `wrap()` 根据实际加载的官方 `Client::VERSION` 选择适配器，遇到未知版本会报错。一个 Composer 安装只选择一个官方客户端版本。`wrap()` 也接受自定义 `EsClientInterface` 实例并原样返回。
 
 工厂客户端默认在同一作用域内复用集群信息 30 秒。若服务端和客户端主版本不同，构建器会记录警告以便排查滚动升级。版本比较不额外发请求，也不会自动更换客户端。若服务端拒绝该版本的请求，可能在返回版本信息前就报错。正式部署按上表配对。
+
+### 兼容范围与上游维护期限
+
+下表按 [Laravel 支持策略](https://laravel.com/php/docs/13.x/releases#support-policy) 列出上游期限。实际安装还受宿主依赖、PHP 扩展及 Composer 安全公告约束。
+
+| Laravel | 上游 PHP 范围 | 安全修复截止 | 本包开发版验证范围 |
+|---|---|---|---|
+| 11 | 8.2–8.4 | 2026-03-12 | 保留独立 Illuminate 11 组件验证。全新安装完整框架时 Composer 已因[安全公告](https://packagist.org/packages/laravel/framework/advisories)拒绝解析，建议迁移 |
+| 12 | 8.2–8.5 | 2027-02-24 | PHP 8.2、8.5 单测，8.2 完整宿主与真实集群 |
+| 13 | 8.3–8.6 | 2028-03-17 | PHP 8.3、8.4、8.5 单测，8.5 完整宿主与真实集群。尚未验证 8.6 |
+
+[PHP 官方安全支持](https://www.php.net/supported-versions.php)对 8.2、8.3、8.4、8.5 分别截止于 2026、2027、2028、2029 年的 12 月 31 日。PHP 8.5 搭配最低版本的 SDK 及传递依赖时可能出现第三方弃用提示，部署建议选择兼容范围内的最新补丁并锁定。
+
+根据 [Elastic 支持周期](https://www.elastic.co/support/eol)，ES 7.17 已于 2026-01-15 结束支持，保留回归用于存量迁移。8.x 的维护和支持分别截止于 2027-01-15、2027-07-15。9.x 的支持截止时间取决于 10.0 的正式发布日期。选型还应核对所用次版本的维护状态。
 
 ## 快速使用
 
@@ -614,7 +630,8 @@ $bulk = new BulkManager($client, visibility: 'searchable');
 - 解析器只能看到请求内容。若相对时间或外部数据依赖隐藏在 ES 端过滤别名、lookup 文档值、脚本或宿主处理器中，请对相关查询使用 `withCache(false)` 或在依赖变更时显式失效。结果缓存不能代替授权校验。
 - 使用相同缓存仓库和前缀的进程可共享映射版本。通过本包修改索引、映射和别名后，其他进程会在新建构建器、空查询首次推断字段或构建缓存快照时重新检查版本。普通文档写入仅更新结果版本并清理当前进程的映射。已经按旧字段类型编译的条件不会被改写，映射变化后请用 `newQuery()` 重新添加条件。
 
-- `get()`、`paginate()` 与 `cursorPaginate()` 共用缓存策略。`short` / `hot` 为 60 秒，`medium` 为 300 秒，`long` / `cold` 为 3600 秒。`custom` 使用 `cacheTTL()` 指定的秒数。默认策略下简单查询使用基准 TTL 的 6 倍，复杂查询用基准 TTL。第 7 版缓存键包含有效 TTL 和依赖版本，避免复用旧的浮点排序值和分页数据。旧键按原 TTL 过期。
+- `get()`、`paginate()` 与 `cursorPaginate()` 共用缓存策略。`short` / `hot` 为 60 秒，`medium` 为 300 秒，`long` / `cold` 为 3600 秒。`custom` 使用 `cacheTTL()` 指定的秒数。默认策略下简单查询使用基准 TTL 的 6 倍，复杂查询用基准 TTL。第 8 版缓存键包含有效 TTL 和依赖版本。旧键按原 TTL 过期。
+- 结果缓存只保存数组、标量和 `null`，命中时重建标准集合及分页状态。可以保留 [Laravel 13 的缓存反序列化限制](https://laravel.com/php/docs/13.x/upgrade#cache-serializable_classes-configuration) `cache.serializable_classes=false`。自定义集合子类、含对象、资源或引用的结果会正常返回，但不会写入结果缓存。
 - 单独淘汰索引版本键后，首次读取或失效都会生成新的随机版本。Redis 通过 Lua 原子初始化和递增，其他支持锁的存储在锁内复查版本。结果缓存取得锁后复查，等待耗尽时直接查 ES 且不覆盖持锁者的数据。默认最多等待 3 轮，初始 200 毫秒，逐轮翻倍，单轮上限 1 秒。可配置 `ES_CACHE_RETRY_MAX`、`ES_CACHE_RETRY_DELAY`（微秒）。
 - 多进程部署建议使用同一 Redis 缓存和锁连接。缓存驱动不支持锁、版本读取失败或缓存不可用时直接查询 ES。缓存写入失败不会重放搜索。搜索超时、分片失败和部分响应会报错，不写入缓存。
 - 按条件写入和刷新通过索引元数据解析别名。缺少元数据读取权限时只能保证请求名失效。使用原生客户端、跳过映射加载或在包外切换别名时，请对相关名称调用 `QueryBuilder::clearIndexCache($name)` 和 `QueryBuilder::clearMappingCache($name)`。跳过映射加载时须显式覆盖读别名及物理写入目标。
@@ -748,7 +765,7 @@ k8s 或 NAT 之后时，该地址（如 `172.20.0.2:9200`）对应用侧通常�
 
 ## 测试
 
-CI 对 7.17.29、8.15.3、8.19.0、9.0.0、9.6.0 分别安装相同主次版本的 PHP 客户端，运行单测、真实集群集成测试、Redis 多进程竞争及 MySQL 端到端测试。每个集群还会在单独目录使用 Composer `--prefer-lowest --prefer-stable` 安装生产组件，覆盖 SDK 7.17、8.0、8.15、9.0 和 Illuminate 11、12。SDK 7.17 所用的 `ezimuel/ringphp` 最低为 1.2.2，以避免在 PHP 8.2 上触发旧版动态属性等弃用提示。
+CI 为 PHP 8.2 / Laravel 12 配置 ES 7.17.29、8.15.3、8.19.0、9.0.0、9.6.0，为 PHP 8.5 / Laravel 13 配置 ES 7.17.29、8.19.0、9.6.0。每组安装相同主次版本的 PHP 客户端，运行单测、真实集群集成测试、Redis 多进程竞争及 MySQL 端到端测试。另在独立目录使用 Composer `--prefer-lowest --prefer-stable` 安装生产组件，矩阵覆盖 SDK 7.17、8.0、8.15、9.0 和 Illuminate 11、12、13。SDK 7.17 所用的 `ezimuel/ringphp` 最低为 1.2.2。
 
 在无 `laravel/framework` 和 `orchestra/testbench` 的独立安装中，`php scripts/check-runtime.php` 默认离线检查客户端创建、闭包和 DSL。`php scripts/check-runtime.php --live` 还会创建临时索引，验证分批写入、过滤读取、分页、缓存命中和写后失效，并在结束时删除索引。此脚本使用进程环境变量，需要显式设置 `ES_INTEGRATION=1`、`ES_HOSTS`、`ES_PASSWORD`，可选 `ES_USERNAME`、`ES_SSL_VERIFICATION` 和 `ES_TEST_SERVER_VERSION`。
 
@@ -777,18 +794,23 @@ E2E 会在 `estest` 库创建 `esqb_product*` 表并写入 12 条商品，同步
 
 ### 生产部署前验证
 
-从 GitHub 源码检出对应标签后执行。Composer 分发包会排除开发脚本和测试。普通 CI 在 PHP 8.2、8.3、8.4 上跑单元测试，集成任务使用 PHP 8.2。每组只安装一个 SDK。静态检查在独立目录扫描 7.17 的符号，运行时使用 9.6。
+请从包含以下脚本的 GitHub 源码检出后执行。Composer 分发包会排除开发脚本和测试。单测覆盖 PHP 8.2–8.5，每组只安装一个 SDK。静态检查在独立目录扫描 7.17 的符号，运行时使用 9.6。
 
 | 验证 | 命令和范围 |
 |---|---|
 | PHPStan | `sh scripts/check-phpstan.sh` 在安装 SDK 9.6 及开发依赖后检查 `src/`，等级 3 |
 | 独立应用 | `sh scripts/check-consumer.sh '8.19.*' 12 --live` 创建临时应用，通过 Composer 安装本包副本和指定 SDK、Illuminate，验证读写、缓存失效及分页。省略 `--live` 只验证安装和加载 |
+| Laravel 宿主 | `sh scripts/check-laravel.sh '9.6.*' 13 local --live` 在空目录安装完整框架和当前工作树副本，验证包发现、配置发布与缓存、容器解析、文档增删改查和文件缓存。省略 `--live` 可在不连接 ES 的情况下检查安装和启动 |
+| 已发布标签 | `sh scripts/check-laravel.sh '8.19.*' 12 v1.0.0 --live` 通过 Git 从 GitHub 安装该标签，核对来源、版本及提交，再运行宿主检查。可用 `ES_TEST_EXPECTED_COMMIT` 指定预期的完整提交哈希 |
+| PIT 压测 | `php scripts/check-pagination-load.php 1000000 2000` 写入 100 万条文档，按每页 2000 条遍历并逐条核对 ID 和排序值，输出耗时、请求数、PHP 峰值内存及请求延迟分位数 |
 | 常驻进程 | `php scripts/check-long-running.php 500` 在同一个 Laravel 容器中模拟连续请求，检查两种作用域、别名切换、对象释放、缓存命中并报告内存变化 |
 | 元数据缓存 | `php scripts/check-metadata-cache.php` 分组验证固定、交替、不同租户、混合写入和宽映射。对照实际调用量、缓存统计、PHP 堆和可用时的 RSS，并验证外部字段变更后 TTL 生效 |
 | Laravel 队列 | `php scripts/check-queue-worker.php` 启动独立 Redis 队列 Worker，复用同一客户端处理 200 个任务，检查跨进程别名切换、租户文档 ID 和请求数。需要开发依赖、`proc_open`、`ext-redis`、`ES_TEST_REDIS_HOST`，端口 `ES_TEST_REDIS_PORT` 默认 6379 |
 | 三节点 TLS | `bash scripts/check-cluster.sh 8.19.0`，也可选择 `7.17.29` 或 `9.6.0`。依赖 Docker Compose v2 以上、Bash、OpenSSL，需预留三个 ES 节点的内存并允许下载镜像与 Composer 依赖 |
 
-独立应用的 `--live` 和常驻进程脚本读取进程环境变量 `ES_INTEGRATION=1`、`ES_HOSTS`、`ES_PASSWORD` 和可选 `ES_USERNAME`、`ES_TEST_SERVER_VERSION`、`ES_SSL_VERIFICATION`，仅在独立测试集群运行。每次创建随机测试索引并清理。常驻进程的内存读数用于跟踪趋势，生产环境还需使用实际工作进程和业务负载验证。
+独立应用和 Laravel 宿主的 `--live`、PIT 压测及常驻进程脚本读取进程环境变量 `ES_INTEGRATION=1`、`ES_HOSTS`、`ES_PASSWORD` 和可选 `ES_USERNAME`、`ES_TEST_SERVER_VERSION`、`ES_SSL_VERIFICATION`，仅在独立测试集群运行。每次创建随机测试索引并清理。常驻进程的内存读数用于跟踪趋势，生产环境还需使用实际工作进程和业务负载验证。
+
+[CI 工作流](https://github.com/lowelllab/LarEsPoolQuery/actions/workflows/ci.yml) 在推送 `vX.Y.Z` 标签时安装该标签，校验远端提交与检出的提交一致。也可在默认分支手动填写 `published_tag`，通过 Laravel 12 回测已有标签。Laravel 13 任务通常遍历 10,017 条文档，每页 777 条，手动勾选 `million_documents` 可对三代 ES 分别运行百万条检查。标签检查通过 GitHub Git 仓库安装，若需在公共 Composer 源分发，还要按 [Packagist 说明](https://packagist.org/about)提交仓库并配置同步。
 
 [Production validation](https://github.com/lowelllab/LarEsPoolQuery/actions/workflows/production.yml) 每周一 UTC 03:23、发布材料、集群脚本、客户端、观测或元数据缓存相关路径更新时以及手动触发时运行。脚本创建隔离的三节点集群，不暴露宿主端口。临时 CA 分别签发节点证书，HTTP 和节点间通信均使用 TLS。验证错误主机名被拒绝后，同一 SDK 连接池贯穿正常、单节点停机和恢复三个阶段，检查读取重试、恢复节点重新接收请求和三次写入的有序文档 ID。退出时删除本次 Compose 项目和数据卷。
 

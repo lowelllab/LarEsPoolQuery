@@ -35,8 +35,8 @@ final class DocumentManagerTest extends TestCase
                 $this->assertStringContainsString($contract, $e->getMessage());
             }
         }
-        $this->app->instance(DocumentClientInterface::class, $this->createMock(DocumentClientInterface::class));
-        $this->app->instance(IndexClientInterface::class, $this->createMock(IndexClientInterface::class));
+        $this->app->instance(DocumentClientInterface::class, $this->createStub(DocumentClientInterface::class));
+        $this->app->instance(IndexClientInterface::class, $this->createStub(IndexClientInterface::class));
         foreach ([DocumentManager::class, BulkManager::class, IndexManager::class, AliasManager::class] as $manager) {
             $this->assertInstanceOf($manager, $this->app->make($manager));
         }

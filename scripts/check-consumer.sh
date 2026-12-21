@@ -17,7 +17,7 @@ case "$#:${3:-}" in
     *) usage ;;
 esac
 echo "$1" | grep -Eq '^(7\.17|[89]\.[0-9]+)\.\*$' || usage
-case "$2" in 11|12) ;; *) usage ;; esac
+case "$2" in 11|12|13) ;; *) usage ;; esac
 
 root=$(cd "$(dirname "$0")/.." && pwd)
 work=$(mktemp -d /tmp/esqb-consumer.XXXXXXXXXX)
@@ -27,6 +27,10 @@ cp -R "$root/composer.json" "$root/src" "$root/config" "$work/package/"
 cp "$root/tests/Consumer/composer.json" "$root/tests/Consumer/check.php" "$work/app/"
 cd "$work/app"
 unset COMPOSER COMPOSER_VENDOR_DIR
+# 旧版三节点探针使用 PHP 8.2。独立验证 Illuminate 13 时按当前 CLI 解析依赖。
+if [ "$2" = 13 ]; then
+    composer config --unset platform.php
+fi
 composer update --no-dev --no-plugins --no-scripts --no-interaction --no-progress --prefer-dist --optimize-autoloader \
     --with "elasticsearch/elasticsearch:$1" --with "illuminate/cache:^$2" \
     --with "illuminate/pagination:^$2" --with "illuminate/support:^$2"

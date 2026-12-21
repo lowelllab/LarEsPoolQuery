@@ -13,7 +13,7 @@ use PHPUnit\Framework\Attributes\TestWith;
 
 final class ConditionInputTest extends TestCase
 {
-    private function query(FakeEsClient $client): QueryBuilder
+    private function esQuery(FakeEsClient $client): QueryBuilder
     {
         $query = new QueryBuilder($client, 'products', ['skip_bootstrap' => true, 'throw_exceptions' => false]);
         return $query->loadFieldMapping(['products' => ['mappings' => ['properties' => [
@@ -68,7 +68,7 @@ final class ConditionInputTest extends TestCase
     public function test_invalid_input_never_changes_the_query_or_reaches_es(string $method, array $args): void
     {
         $client = new FakeEsClient();
-        $query = $this->query($client)->where('sku', 'item');
+        $query = $this->esQuery($client)->where('sku', 'item');
         $before = $query->toDslJson(optimized: false);
         $this->expectException(InvalidArgumentException::class);
         try {
@@ -81,7 +81,7 @@ final class ConditionInputTest extends TestCase
 
     public function test_invalid_bound_in_a_nested_group_does_not_leave_a_partial_filter(): void
     {
-        $query = $this->query(new FakeEsClient())->where('active', false);
+        $query = $this->esQuery(new FakeEsClient())->where('active', false);
         $before = $query->toDslJson(optimized: false);
         $this->expectException(InvalidArgumentException::class);
         try {
@@ -95,14 +95,14 @@ final class ConditionInputTest extends TestCase
     public function test_carbon_bounds_still_serialize_as_dates(): void
     {
         $date = Carbon::parse('2026-01-01', 'UTC');
-        $query = $this->query(new FakeEsClient())->whereBetween('created_at', [$date, 'now']);
+        $query = $this->esQuery(new FakeEsClient())->whereBetween('created_at', [$date, 'now']);
         $must = json_decode($query->toDslJson(optimized: false), true)['query']['bool']['must'];
         $this->assertSame(['gte' => $date->toJSON(), 'lte' => 'now'], $must[0]['range']['created_at']);
     }
 
     public function test_backed_enums_keep_their_scalar_value_in_native_options_and_patterns(): void
     {
-        $query = $this->query(new FakeEsClient())
+        $query = $this->esQuery(new FakeEsClient())
             ->where('sku', SkuValue::Zero)
             ->where('sku', 'prefix', ['value' => SkuValue::Zero])
             ->where('sku', 'like', SkuValue::Zero);
@@ -118,7 +118,7 @@ final class ConditionInputTest extends TestCase
         $lookup = ['index' => 'lookup', 'id' => 0, 'path' => 'items'];
         $prefix = ['value' => '0', 'boost' => 2];
         $match = ['query' => 'a b', 'minimum_should_match' => '75%'];
-        $query = $this->query(new FakeEsClient())
+        $query = $this->esQuery(new FakeEsClient())
             ->where('active', false)->where('sku', '')->where('price', '>=', 0)
             ->whereBetween('price', ['0', 2.5])->where('created_at', ['now-1d/d', 'now'])
             ->where('created_at', '<', '2026-01-01T00:00:00Z')->where('sku', 'like', 0)

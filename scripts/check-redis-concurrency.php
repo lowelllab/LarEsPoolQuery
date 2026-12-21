@@ -48,7 +48,8 @@ $app->instance('request', Request::create('/products'));
 $redis = new RedisManager($app, 'phpredis', ['default' => [
     'host' => getenv('ES_TEST_REDIS_HOST'), 'port' => (int) (getenv('ES_TEST_REDIS_PORT') ?: 6379),
 ]]);
-Cache::swap(new Repository(new RedisStore($redis, $prefix)));
+// 模拟禁止反序列化对象的宿主。旧版 Illuminate 会忽略额外的构造参数。
+Cache::swap(new Repository(new RedisStore($redis, $prefix, 'default', false)));
 $hits = 0;
 $client = EsClientFactory::fromConfig([
     'hosts' => [getenv('ES_HOSTS') ?: 'http://127.0.0.1:9200'],
@@ -205,7 +206,7 @@ try {
             $key = $this->generateCacheKey();
             $this->successor = Cache::lock('lock:' . $key, 10);
             checkConcurrency($this->successor->get(), 'Could not take over expired lock.');
-            Cache::put($key, collect([['num' => 43]]), 10);
+            Cache::put($key, ['items' => [['num' => 43]]], 10);
             return parent::processResults($response);
         }
     };

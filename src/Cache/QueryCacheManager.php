@@ -11,8 +11,11 @@ use Illuminate\Contracts\Cache\LockProvider;
 use Illuminate\Contracts\Cache\Repository;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\Log;
+use InvalidArgumentException;
 use Lowell\EsQueryBuilder\Contracts\EsClientInterface;
 use Lowell\EsQueryBuilder\Observability\Telemetry;
+use Lowell\EsQueryBuilder\Pagination\SearchAfterPaginator;
+use ReflectionReference;
 use stdClass;
 use Throwable;
 use WeakMap;
@@ -204,30 +207,77 @@ final class QueryCacheManager
         }
     }
 
+    /** Laravel 13 可禁止反序列化任意类。只展开标准集合，不调用宿主模型的 toArray()。 */
+    private static function payload(Collection|array $result): ?array
+    {
+        $items = $result instanceof Collection ? $result : $result[0];
+        if ($items::class !== Collection::class) {
+            return null;
+        }
+        $payload = ['items' => $items->all()];
+        if (is_array($result)) {
+            $payload['page'] = array_slice($result, 1);
+        }
+        return self::plainData($payload) ? $payload : null;
+    }
+
+    /** 仅允许数组、标量和 null。引用可能形成环，也可能让调用方原地改写 ArrayStore 中的数据。 */
+    private static function plainData(array $values, int $depth = 0): bool
+    {
+        if ($depth > 512) {
+            return false;
+        }
+        foreach ($values as $key => $value) {
+            if (ReflectionReference::fromArrayElement($values, $key) !== null) {
+                return false;
+            }
+            if (is_array($value) ? !self::plainData($value, $depth + 1) : $value !== null && !is_scalar($value)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /** 按调用类型重建集合，拒绝旧格式、损坏的分页元数据和被宿主禁止反序列化的对象。 */
+    private static function restore(mixed $payload, bool $paginate): Collection|array|null
+    {
+        if (!is_array($payload) || !is_array($payload['items'] ?? null)
+            || count($payload) !== ($paginate ? 2 : 1) || !self::plainData($payload)) {
+            return null;
+        }
+        if (!$paginate) {
+            return new Collection($payload['items']);
+        }
+        $page = $payload['page'] ?? null;
+        if (!is_array($page) || !array_is_list($page) || count($page) !== 3
+            || !is_int($page[0]) || $page[0] < 0
+            || ($page[1] !== null && !is_bool($page[1]))
+            || ($page[2] !== null && !is_array($page[2]))) {
+            return null;
+        }
+        if ($page[2] !== null) {
+            try {
+                SearchAfterPaginator::cursor($page[2]);
+            } catch (InvalidArgumentException) {
+                return null;
+            }
+        }
+        return [new Collection($payload['items']), ...$page];
+    }
+
     /** null 切片回调表示分页缓存，数据为 [Collection, int, ?bool, ?array]。 */
     private function read(?callable $slice): Collection|array|null
     {
         try {
-            $page = $this->cache->get($this->pageKey);
-            if ($slice === null) {
-                // 记录、总数、预读结果和原始排序值必须属于同一批读取。
-                if (!is_array($page) || !array_is_list($page) || count($page) !== 4
-                    || !($page[0] instanceof Collection) || !is_int($page[1]) || $page[1] < 0
-                    || ($page[2] !== null && !is_bool($page[2]))
-                    || ($page[3] !== null && !is_array($page[3]))) {
-                    return null;
-                }
-                $page[0] = clone $page[0];
+            $page = self::restore($this->cache->get($this->pageKey), $slice === null);
+            if ($page !== null || $slice === null || $this->fullKey === null) {
                 return $page;
             }
-            if ($page instanceof Collection) {
-                return clone $page;
-            }
-            $full = $this->fullKey === null ? null : $this->cache->get($this->fullKey);
+            $full = self::restore($this->cache->get($this->fullKey), false);
         } catch (Throwable $error) {
             throw new CacheUnavailable('Cannot read query cache.', 0, $error);
         }
-        return $full instanceof Collection ? $slice(clone $full) : null;
+        return $full instanceof Collection ? $slice($full) : null;
     }
 
     public function retry(?callable $slice, int $attempts, int $delay): Collection|array|null
@@ -288,14 +338,12 @@ final class QueryCacheManager
             $outcome = 'miss';
             [$result, $complete] = $load();
             $key = $complete && $this->fullKey !== null ? $this->fullKey : $this->pageKey;
-            $items = $result instanceof Collection ? $result : $result[0];
             try {
+                $payload = $ttl > 0 ? self::payload($result) : null;
                 // 超时的旧持有者不能覆盖新结果。add 也保护与其他窗口共享的 full key。
-                if ($ttl > 0 && hrtime(true) - $started < $lockTtl * 1000000000
+                if ($payload !== null && hrtime(true) - $started < $lockTtl * 1000000000
                     && (!method_exists($lock, 'isOwnedByCurrentProcess') || $lock->isOwnedByCurrentProcess())) {
-                    // ArrayStore 默认按引用保留对象，调用方修改返回集合不能改变缓存。
-                    $payload = $result instanceof Collection ? clone $result : [clone $items] + $result;
-                    $this->cache->add($key, $payload, $items->isEmpty() ? min(60, $ttl) : $ttl);
+                    $this->cache->add($key, $payload, $payload['items'] === [] ? min(60, $ttl) : $ttl);
                 }
             } catch (Throwable) {
                 $cacheError = true;

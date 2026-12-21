@@ -102,7 +102,7 @@ $app['config']->set('elasticsearch', [
         'username' => getenv('ES_USERNAME') ?: 'elastic',
         'password' => getenv('ES_PASSWORD'),
         'ssl_verification' => getenv('ES_SSL_VERIFICATION') === false ? true : getenv('ES_SSL_VERIFICATION'),
-        'cache_repository' => new Repository(new RedisStore($app['redis'], $prefix)),
+        'cache_repository' => new Repository(new RedisStore($app['redis'], $prefix, 'default', false)),
         'observability' => ['observer' => static function (array $event) use (&$events): void {
             $key = $event['operation'] . '.' . $event['outcome'];
             $events[$key] = ($events[$key] ?? 0) + 1;
