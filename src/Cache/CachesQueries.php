@@ -253,7 +253,7 @@ trait CachesQueries
         $lookupIndices ??= QueryDependencies::analyze($requests)['indices'];
         $data = [
             // 不同有效期不能共享同一条目，避免短时策略读到尚未过期的长时缓存。
-            'schema' => 6,
+            'schema' => 7,
             'ttl' => $this->determineCacheTTL(),
             'result_policy' => $identity ?? $this->resultCacheIdentity(),
             'scope' => $this->cacheScopeKey(),
@@ -327,7 +327,10 @@ trait CachesQueries
     protected function getPaginateCacheKey(int $page, int $perPage): string
     {
         $data = $this->cacheSnapshot ?? $this->cacheKeyData($this->pageRequests($page, $perPage));
-        return $this->queryCacheKey($data + ['page' => $page, 'per_page' => $perPage]);
+        return $this->queryCacheKey($data + [
+            'page' => $page, 'per_page' => $perPage,
+            'cursor_max_requests' => $this->cursorPage ? $this->config['cursor_max_requests'] : null,
+        ]);
     }
 
     protected function indexCacheVersion(): int

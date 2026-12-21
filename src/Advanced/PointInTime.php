@@ -10,6 +10,7 @@ use LogicException;
 use Lowell\EsQueryBuilder\Contracts\CapabilitiesInterface;
 use Lowell\EsQueryBuilder\Contracts\EsClientInterface;
 use Lowell\EsQueryBuilder\Contracts\PointInTimeClientInterface;
+use Lowell\EsQueryBuilder\Pagination\SearchAfterPaginator;
 use Lowell\EsQueryBuilder\Query\QueryValidator;
 use Lowell\EsQueryBuilder\Support\WriteGuard;
 use RuntimeException;
@@ -125,6 +126,7 @@ final class PointInTime
                 || $sort === $after || $sort === $previous) {
                 throw new UnexpectedValueException('Missing, malformed or repeated PIT sort values.');
             }
+            SearchAfterPaginator::cursor($sort);
             $previous = $sort;
         }
         return $hits;

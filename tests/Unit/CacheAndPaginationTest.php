@@ -15,7 +15,7 @@ class CacheAndPaginationTest extends TestCase
     {
         $client = new FakeEsClient([], [
             'hits' => ['total' => ['value' => 0], 'hits' => []],
-            'aggregations' => ['total' => ['value' => 3]],
+            'aggregations' => ['total' => ['value' => 3], 'missing_group' => ['doc_count' => 0]],
         ], 0);
         $builder = new EsQueryBuilderIntegrated($client, 'test_index', [
             'skip_bootstrap' => true,

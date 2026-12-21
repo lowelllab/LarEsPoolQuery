@@ -208,12 +208,17 @@ trait ExecutesQueries
     private function queryTotal(?array $params = null): int
     {
         $params ??= $this->preparedParams(true);
+        $missing = 0;
 
         // 只按当前计数请求的用途读取结果，普通搜索响应中同名的用户指标不能用作总数。
         if (isset($params['body']['aggs'])) {
             $response = $this->client->search($params);
             ResponseGuard::assertComplete($response);
             $total = $response['aggregations']['total']['value'] ?? null;
+            // 保留自定义 returnSearchAggrCount() 只请求 total 的行为。
+            if (isset($params['body']['aggs']['missing_group']['missing'])) {
+                $missing = $response['aggregations']['missing_group']['doc_count'] ?? null;
+            }
         } elseif (isset($params['body']['track_total_hits'])) {
             $response = $this->client->search($params);
             ResponseGuard::assertComplete($response);
@@ -226,10 +231,11 @@ trait ExecutesQueries
             ResponseGuard::assertComplete($response);
             $total = $response['count'] ?? null;
         }
-        if (!is_int($total) || $total < 0) {
+        if (!is_int($total) || $total < 0 || !is_int($missing) || $missing < 0
+            || ($missing > 0 && $total === PHP_INT_MAX)) {
             throw new UnexpectedValueException('Elasticsearch returned an invalid or incomplete count.');
         }
-        return $total;
+        return $missing > 0 ? $total + 1 : $total;
     }
 
     /**
@@ -296,17 +302,12 @@ trait ExecutesQueries
         return is_array($agg) && isset($agg[$type]) ? $agg[$type] : $agg;
     }
 
-    /**
-     * ES自定义聚合,获取总数量时候需要去重
-     */
+    /** collapse 把缺失值折叠成一组，cardinality 只估算有值的组。单独统计缺失文档以避免占用业务值。 */
     public function returnSearchAggrCount(string $field)
     {
-        $data = ['total' => [
-            'cardinality' => [
-                'field' => $field,
-                'precision_threshold' => 40000
-            ]
-        ]];
-        return $data;
+        return [
+            'total' => ['cardinality' => ['field' => $field, 'precision_threshold' => 40000]],
+            'missing_group' => ['missing' => ['field' => $field]],
+        ];
     }
 }

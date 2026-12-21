@@ -32,6 +32,10 @@ final class SearchAfterPaginator
             if ((!is_scalar($entry) && $entry !== null) || (is_float($entry) && !is_finite($entry))) {
                 throw new InvalidArgumentException('Invalid last_sort / search_after value.');
             }
+            // 外部客户端可能已将 unsigned_long 读成浮点数，转换成字符串也无法恢复末位。
+            if (is_float($entry) && ($entry >= -(float) PHP_INT_MIN || $entry < (float) PHP_INT_MIN)) {
+                throw new InvalidArgumentException('Unsafe floating-point cursor. Decode large integers as decimal strings.');
+            }
         }
         return $cursor;
     }
@@ -55,6 +59,7 @@ final class SearchAfterPaginator
         if (!$sort) {
             throw new InvalidArgumentException('search_after requires an explicit sort.');
         }
+        self::assertCollapseSort($params['body']);
         if (count($after) !== self::sortWidth($sort)) {
             throw new InvalidArgumentException('search_after requires one value per sort field.');
         }
@@ -62,6 +67,20 @@ final class SearchAfterPaginator
         $params['body']['search_after'] = $after;
         unset($params['from']);
         return $params;
+    }
+
+    /** ES 只允许按同一个折叠字段做单字段续查。第一页就拒绝无法使用的下一页链接。 */
+    public static function assertCollapseSort(array $body): void
+    {
+        $field = $body['collapse']['field'] ?? null;
+        if ($field === null) {
+            return;
+        }
+        $sort = $body['sort'] ?? [];
+        $entry = $sort[0] ?? null;
+        if (count($sort) !== 1 || ($entry !== $field && !(is_array($entry) && array_keys($entry) === [$field]))) {
+            throw new InvalidArgumentException('With distinct(), search_after requires sorting only by the collapse field.');
+        }
     }
 
     public static function sortWidth(array $sort): int
@@ -122,10 +141,14 @@ final class SearchAfterPaginator
         ?bool $canAdvance = null,
         ?PaginationContext $context = null,
         ?int $maxPage = null,
+        ?bool $hasNextGroup = null,
     ): LengthAwarePaginator {
         $context ??= PaginationContext::resolve(null);
         $paginator = new ResultPaginator($items, $total, $perPage, $page, $context->options(), $maxPage);
         $paginator->last_sort = $lastSort;
+        if ($hasNextGroup !== null) {
+            $paginator->observeNextGroup($hasNextGroup);
+        }
         if ($canAdvance !== null) {
             $paginator->forwardOnly($canAdvance ? [
                 'last_sort' => json_encode($lastSort, JSON_THROW_ON_ERROR | JSON_PRESERVE_ZERO_FRACTION),

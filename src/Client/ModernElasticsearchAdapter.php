@@ -65,19 +65,6 @@ abstract class ModernElasticsearchAdapter implements EsClientInterface, Document
      */
     private function toArray($response): array
     {
-        if (is_array($response)) {
-            return $response;
-        }
-
-        if (is_object($response) && method_exists($response, 'asArray')) {
-            return $response->asArray();
-        }
-
-        if (is_object($response) && method_exists($response, 'asString')) {
-            $decoded = json_decode($response->asString(), true);
-            return is_array($decoded) ? $decoded : [];
-        }
-
-        return (array) $response;
+        return (array) (is_object($response) ? self::decodeResponse($response) : $response);
     }
 }

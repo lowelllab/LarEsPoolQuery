@@ -204,14 +204,21 @@ final class QueryCacheManager
         }
     }
 
-    /** null 切片回调表示 paginate 缓存，数据为 [Collection, int]。 */
+    /** null 切片回调表示分页缓存，数据为 [Collection, int, ?bool, ?array]。 */
     private function read(?callable $slice): Collection|array|null
     {
         try {
             $page = $this->cache->get($this->pageKey);
             if ($slice === null) {
-                return is_array($page) && ($page[0] ?? null) instanceof Collection && is_int($page[1] ?? null)
-                    ? [clone $page[0], $page[1]] : null;
+                // 记录、总数、预读结果和原始排序值必须属于同一批读取。
+                if (!is_array($page) || !array_is_list($page) || count($page) !== 4
+                    || !($page[0] instanceof Collection) || !is_int($page[1]) || $page[1] < 0
+                    || ($page[2] !== null && !is_bool($page[2]))
+                    || ($page[3] !== null && !is_array($page[3]))) {
+                    return null;
+                }
+                $page[0] = clone $page[0];
+                return $page;
             }
             if ($page instanceof Collection) {
                 return clone $page;
@@ -287,7 +294,7 @@ final class QueryCacheManager
                 if ($ttl > 0 && hrtime(true) - $started < $lockTtl * 1000000000
                     && (!method_exists($lock, 'isOwnedByCurrentProcess') || $lock->isOwnedByCurrentProcess())) {
                     // ArrayStore 默认按引用保留对象，调用方修改返回集合不能改变缓存。
-                    $payload = $result instanceof Collection ? clone $result : [clone $items, $result[1]];
+                    $payload = $result instanceof Collection ? clone $result : [clone $items] + $result;
                     $this->cache->add($key, $payload, $items->isEmpty() ? min(60, $ttl) : $ttl);
                 }
             } catch (Throwable) {

@@ -63,6 +63,8 @@ return [
         'cache_retry_delay' => (int) env('ES_CACHE_RETRY_DELAY', 200000),
         'lock_ttl_factor' => (float) env('ES_LOCK_TTL_FACTOR', 1.5),
         'max_result_window' => (int) env('ES_MAX_RESULT_WINDOW', 10000),
+        // 每页最多扫描的 search 请求数，包含预读。达到限制且仍需续扫时显式报错。
+        'cursor_max_requests' => env('ES_CURSOR_MAX_REQUESTS', 100),
         'expected_version' => env('ES_EXPECTED_VERSION', null),
         // 秒。默认仅工厂连接复用 30 秒。0 强制每次构造都探测，临时客户端需显式开启。
         'server_info_ttl' => env('ES_SERVER_INFO_TTL'),

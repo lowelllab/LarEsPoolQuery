@@ -11,6 +11,7 @@ use Lowell\EsQueryBuilder\Advanced\PointInTime;
 use Lowell\EsQueryBuilder\Observability\Telemetry;
 use RuntimeException;
 use Throwable;
+use UnexpectedValueException;
 
 /** @internal Laravel 分页入口，沿用构建器的计数、请求和结果整形钩子。 */
 trait PaginatesQueries
@@ -50,9 +51,21 @@ trait PaginatesQueries
         $limit = $this->getLimit();
         $pit = new PointInTime($this->client, $this->capabilities());
         $size = min($pageSize, $this->maxResultWindow(), $limit ?: PHP_INT_MAX);
-        foreach ($pit->iterate($params['index'], $body, $size, $keepAlive) as $key => $hit) {
-            yield $this->processResults(['hits' => ['hits' => [$hit]]])->first();
-            if ($limit > 0 && $key + 1 >= $limit) {
+        $delivered = 0;
+        foreach ($pit->iterate($params['index'], $body, $size, $keepAlive) as $hit) {
+            if (!isset($hit['_id'])) {
+                throw new UnexpectedValueException('Missing PIT document ID.');
+            }
+            $rows = $this->processResults(['hits' => ['hits' => [$hit]]]);
+            if ($rows->isEmpty()) {
+                continue;
+            }
+            $row = $rows->first();
+            if ($rows->count() !== 1 || !is_array($row) || (isset($row['_id']) && $row['_id'] !== $hit['_id'])) {
+                throw new UnexpectedValueException('PIT processResults must return at most one row per hit.');
+            }
+            yield $row;
+            if ($limit > 0 && ++$delivered >= $limit) {
                 return;
             }
         }
@@ -259,27 +272,36 @@ trait PaginatesQueries
             }
             $this->take($size);
 
-            [$items, $total] = $this->pageData(
+            [$items, $total, $more, $lastSort] = $this->pageData(
                 $page,
                 $perPage,
-                function (array $params, array $countParams) use ($knownTotal, $perPage) {
+                function (array $params, array $countParams) use ($knownTotal, $perPage, $page, $maxPage) {
                     $total = $countParams === ($knownTotal['params'] ?? null)
                         ? $knownTotal['total']
                         : $this->queryTotal($countParams);
                     $this->logQuery($params);
-                    $items = $this->cursorPage
-                        ? $this->readCursorPage($params, $perPage)
-                        : $this->processResults($this->searchResponse($params));
-                    return [$items, $total];
+                    if ($this->cursorPage) {
+                        $batch = $this->readCursorPage($params, $perPage);
+                        return [$batch->items, $total, $batch->hasMore, $batch->lastSort];
+                    }
+                    $response = $this->searchResponse($params);
+                    $more = null;
+                    if (isset($params['body']['collapse'])) {
+                        // 分组总数来自近似统计。按原始命中探测下一页，预读行不交给处理器。
+                        $more = $page < $maxPage && count($response['hits']['hits']) > $perPage;
+                        if ($more) {
+                            array_pop($response['hits']['hits']);
+                        }
+                    }
+                    return [$this->processResults($response), $total, $more, null];
                 }
             );
-            // 游标请求仅用页码展示位置，不能据此判断是否读到了末页。
-            $canAdvance = $this->cursorPage ? $items->count() > $perPage : null;
-            if ($canAdvance) {
-                $items = $items->take($perPage);
+            if (!$this->cursorPage) {
+                $lastSort = $this->getLastSortValue($items);
             }
             return SearchAfterPaginator::make(
-                $items, $total, $perPage, $page, $this->getLastSortValue($items), $canAdvance, $context, $maxPage,
+                $items, $total, $perPage, $page, $lastSort, $this->cursorPage ? $more : null, $context, $maxPage,
+                $this->cursorPage ? null : $more,
             );
         } catch (InvalidArgumentException $e) {
             // 调用方写错了查询，不属于「ES 不可达」的降级范围；吞掉等于又回到静默出错
@@ -303,10 +325,19 @@ trait PaginatesQueries
         if (!$this->cursorPage) {
             $this->assertOffsetParams($params);
             $params['from'] = ($page - 1) * $perPage;
+            if (isset($params['body']['collapse'])) {
+                [, $maxPage] = SearchAfterPaginator::window(
+                    $page, $perPage, false, $this->maxResultWindow(), $this->config['throw_exceptions'],
+                );
+                if ($page < $maxPage) {
+                    ++$params['size'];
+                }
+            }
         } else {
             if (empty($params['body']['sort'])) {
                 throw new InvalidArgumentException('cursorPaginate requires an explicit sort.');
             }
+            SearchAfterPaginator::assertCollapseSort($params['body']);
             if (($params['body']['search_after'] ?? null) !== $this->searchAfter || ($params['from'] ?? 0) !== 0
                 || isset($params['body']['from']) || ($params['size'] ?? null) !== $perPage || isset($params['body']['size'])) {
                 throw new InvalidArgumentException('Cannot override search_after, from or size during cursor pagination.');
@@ -326,21 +357,42 @@ trait PaginatesQueries
         }
     }
 
-    private function readCursorPage(array $params, int $perPage): Collection
+    /** @internal SearchAfterIterator 复用游标读取逻辑，不计数也不复用分页结果缓存。 */
+    public function readIteratorPage(?array $after): SearchAfterPage
+    {
+        $query = clone $this;
+        if ($after !== null) {
+            $query->skip(0)->searchAfter($after);
+        }
+        $query->assertResultWindow();
+        $params = $query->preparedParams();
+        SearchAfterPaginator::assertCollapseSort($params['body']);
+        if (empty($params['body']['sort']) || ($params['body']['search_after'] ?? null) !== $after
+            || ($params['from'] ?? 0) !== $query->offset || ($params['size'] ?? null) !== $query->limit
+            || isset($params['body']['from']) || isset($params['body']['size'])) {
+            throw new InvalidArgumentException('Invalid search_after iterator sort or window.');
+        }
+        return $query->readCursorPage($params, $query->limit);
+    }
+
+    private function readCursorPage(array $params, int $perPage): SearchAfterPage
     {
         return SearchAfterPage::read(
             $this->searchAfter,
             SearchAfterPaginator::sortWidth($params['body']['sort']),
             $perPage,
-            $this->maxResultWindow(),
-            function (?array $after, int $size) use ($params): Collection {
+            $this->maxResultWindow() - ($params['from'] ?? 0),
+            function (?array $after, int $size) use ($params): array {
+                $params['size'] = $size;
                 if (($params['body']['search_after'] ?? null) !== $after) {
+                    unset($params['from']);
                     $params['body']['search_after'] = $after;
-                    $params['size'] = $size;
                     $params = $this->finalizeParams($params);
                 }
-                return $this->processResults($this->searchResponse($params));
+                return $this->searchResponse($params);
             },
+            $this->processResults(...),
+            $this->config['cursor_max_requests'],
         );
     }
 

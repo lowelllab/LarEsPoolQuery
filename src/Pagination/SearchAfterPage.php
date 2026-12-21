@@ -6,11 +6,19 @@ namespace Lowell\EsQueryBuilder\Pagination;
 
 use Illuminate\Support\Collection;
 use InvalidArgumentException;
+use RuntimeException;
 use UnexpectedValueException;
 
 /** @internal 额外读取一条，既判断是否还有下一页，也避免排序相同的记录跨页时被 ES 跳过。 */
 final class SearchAfterPage
 {
+    private function __construct(
+        public readonly Collection $items,
+        public readonly ?array $lastSort,
+        public readonly bool $hasMore,
+    ) {
+    }
+
     public static function requestSize(int $pageSize, int $maxWindow): int
     {
         if ($pageSize < 1 || $maxWindow < 2 || $pageSize > $maxWindow) {
@@ -22,9 +30,10 @@ final class SearchAfterPage
     }
 
     /**
-     * 每次 search 返回已经整形的行。返回集合最多包含 pageSize + 1 条，由调用方去掉预读行。
+     * 扫描位置只由原始命中推进。对外只交付可见行和最后一条交付行的排序值。
      *
-     * @param callable(?array,int):Collection $search
+     * @param callable(?array,int):array $search
+     * @param callable(array):Collection $process
      */
     public static function read(
         ?array $after,
@@ -32,39 +41,83 @@ final class SearchAfterPage
         int $pageSize,
         int $maxWindow,
         callable $search,
-    ): Collection {
-        /** @var Collection<int, array{_sort: list<mixed>, ...}> $rows */
+        callable $process,
+        int $maxRequests,
+    ): self {
         $rows = new Collection();
-        do {
-            $remaining = $pageSize - $rows->count();
-            $size = self::requestSize($remaining, $maxWindow);
-            $batch = $search($after, $size);
-            if ($batch->count() > $size) {
+        $lastSort = null;
+        $size = self::requestSize($pageSize, $maxWindow);
+        for ($request = 0; $request < $maxRequests; ++$request) {
+            $response = $search($after, $size);
+            $hits = $response['hits']['hits'];
+            $count = count($hits);
+            if ($count > $size) {
                 throw new UnexpectedValueException('search_after returned too many hits.');
             }
-            $previous = null;
-            $read = 0;
-            foreach ($batch as $row) {
-                $sort = $row['_sort'] ?? null;
+            foreach ($hits as $hit) {
+                $sort = $hit['sort'] ?? null;
                 if (!is_array($sort) || !array_is_list($sort) || count($sort) !== $width || $sort === $after) {
                     throw new UnexpectedValueException('Missing, malformed or repeated search_after sort values.');
                 }
                 SearchAfterPaginator::cursor($sort);
-                if (++$read === $size && $sort === $previous) {
-                    throw new InvalidArgumentException(
-                        'Ambiguous search_after page boundary. Append a unique sortable field or use pitIterator().'
-                    );
+            }
+
+            $full = $count === $size;
+            $visible = $process($response);
+            $positions = self::positions($hits, $visible);
+            foreach ($visible->values() as $n => $row) {
+                $index = $positions[$n];
+                if ($rows->count() === $pageSize) {
+                    return new self($rows, $lastSort, true);
                 }
+                // 满批最后一条是探针。还需要续扫时会重新读取，不提前交付。
+                if ($full && $index === $size - 1) {
+                    break;
+                }
+                $lastSort = $hits[$index]['sort'];
                 $rows->push($row);
-                $previous = $sort;
+                if ($rows->count() === $pageSize && $index + 1 < $count) {
+                    self::checkBoundary($hits, $index);
+                }
             }
-            if ($batch->count() < $size || $size > $remaining) {
-                break;
+            if (!$full) {
+                return new self($rows, $lastSort, false);
             }
-            // 页大小恰等于窗口时，最后一行兼作预读。从倒数第二行起再请求两条。
-            $rows->pop();
-            $after = $rows->last()['_sort'];
-        } while (true);
-        return $rows;
+            self::checkBoundary($hits, $size - 2);
+            $after = $hits[$size - 2]['sort'];
+            // 未过滤的满窗口只需补读两条。连续过滤时适当扩大批次，避免逐条往返。
+            $size = $visible->count() === $count
+                ? self::requestSize(max(1, $pageSize - $rows->count()), $maxWindow)
+                : min($maxWindow, max($size, min(256, $size * 2)));
+        }
+        throw new RuntimeException('Cursor scan exceeded cursor_max_requests. Move filters into the query or use pitIterator().');
+    }
+
+    /** 只允许保序删行和字段整形，不能由处理器重排、复制或伪造下一页边界。 */
+    private static function positions(array $hits, Collection $visible): array
+    {
+        $index = 0;
+        $positions = [];
+        foreach ($visible as $row) {
+            while (isset($hits[$index]) && (!is_array($row)
+                || ($row['_id'] ?? null) !== $hits[$index]['_id']
+                || ($row['_sort'] ?? null) !== $hits[$index]['sort'])) {
+                ++$index;
+            }
+            if (!isset($hits[$index])) {
+                throw new UnexpectedValueException('Cursor processResults must preserve hit order, _id and _sort.');
+            }
+            $positions[] = $index++;
+        }
+        return $positions;
+    }
+
+    private static function checkBoundary(array $hits, int $index): void
+    {
+        if ($hits[$index]['sort'] === $hits[$index + 1]['sort']) {
+            throw new InvalidArgumentException(
+                'Ambiguous search_after page boundary. Append a unique sortable field or use pitIterator().'
+            );
+        }
     }
 }

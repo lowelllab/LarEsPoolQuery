@@ -16,7 +16,9 @@ final class ExecutionIsolationTest extends TestCase
     {
         $client = new FakeEsClient([], [
             'hits' => ['hits' => []],
-            'aggregations' => ['total' => ['value' => 2], 'max_id' => ['value' => 10]],
+            'aggregations' => [
+                'total' => ['value' => 2], 'max_id' => ['value' => 10], 'missing_group' => ['doc_count' => 0],
+            ],
         ], 3);
         $query = new QueryBuilder($client, 'test_index', ['skip_bootstrap' => true]);
         $query->where('status', 1)->select('price')->skip(2)->take(4)->orderBy('id');
@@ -43,7 +45,7 @@ final class ExecutionIsolationTest extends TestCase
     {
         $client = new FakeEsClient([], [
             'hits' => ['total' => ['value' => 9, 'relation' => 'eq']],
-            'aggregations' => ['total' => ['value' => 5]],
+            'aggregations' => ['total' => ['value' => 5], 'missing_group' => ['doc_count' => 0]],
         ], 7);
         $query = new class($client, 'test_index', ['skip_bootstrap' => true]) extends QueryBuilder {
             public bool $postFilter = false;

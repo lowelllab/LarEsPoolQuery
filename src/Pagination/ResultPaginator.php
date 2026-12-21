@@ -30,6 +30,14 @@ final class ResultPaginator extends LengthAwarePaginator
         }
     }
 
+    /** @internal 分组估算偏小时保留实测下一页，偏大时在真实末页停止。保留普通页码和回退链接。 */
+    public function observeNextGroup(bool $more): void
+    {
+        $this->lastPage = $more
+            ? max($this->lastPage, $this->currentPage() + 1)
+            : ($this->items->isNotEmpty() ? $this->currentPage() : min($this->lastPage, $this->currentPage()));
+    }
+
     /** @internal */
     public function forwardOnly(array $params, ?bool $hasMore = null): self
     {

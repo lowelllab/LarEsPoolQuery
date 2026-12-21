@@ -15,6 +15,7 @@ use Lowell\EsQueryBuilder\Contracts\EsClientInterface;
 use Lowell\EsQueryBuilder\Observability\FailureClassifier;
 use Lowell\EsQueryBuilder\Observability\Telemetry;
 use Lowell\EsQueryBuilder\Pagination\PaginatesQueries;
+use Lowell\EsQueryBuilder\Pagination\SearchAfterPaginator;
 use Psr\Log\LoggerInterface;
 use Psr\Log\NullLogger;
 use Throwable;
@@ -45,6 +46,7 @@ class QueryBuilder
         'cache_retry_delay' => 200000,
         'lock_ttl_factor' => 1.5,
         'max_result_window' => 10000,
+        'cursor_max_requests' => 100,
         'skip_bootstrap' => false,
         'like_prefers_keyword_subfield' => true,
         'force_minimum_should_match' => true,
@@ -84,6 +86,9 @@ class QueryBuilder
         $host = self::hostConfig('elasticsearch.query_builder', []);
         $host = is_array($host) ? $host : [];
         $this->config = array_replace(self::QUERY_DEFAULTS, array_intersect_key($host, self::QUERY_DEFAULTS), $config);
+        $this->config['cursor_max_requests'] = SearchAfterPaginator::positiveInt(
+            $this->config['cursor_max_requests'], 'cursor_max_requests',
+        );
         $this->config['server_info_ttl'] = ServerInfoCache::ttl($client, $this->config['server_info_ttl']);
         $this->config['optimization'] = $this->optimizationOptions(
             $config['optimization'] ?? [],

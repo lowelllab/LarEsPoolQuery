@@ -8,7 +8,6 @@ use Illuminate\Support\Collection;
 use InvalidArgumentException;
 use Iterator;
 use Lowell\EsQueryBuilder\Pagination\SearchAfterPage;
-use Lowell\EsQueryBuilder\Pagination\SearchAfterPaginator;
 use Lowell\EsQueryBuilder\Query\QueryBuilder;
 use RuntimeException;
 use Throwable;
@@ -75,29 +74,16 @@ class SearchAfterIterator implements Iterator
 
     private function fetchPage(?array $cursor): void
     {
-        $size = $this->builder->getLimit();
         try {
-            $rows = SearchAfterPage::read(
-                $cursor,
-                SearchAfterPaginator::sortWidth($this->builder->getSort()),
-                $size,
-                $this->builder->maxResultWindow(),
-                function (?array $after, int $limit): Collection {
-                    $query = clone $this->builder;
-                    if ($after !== null) {
-                        $query->skip(0)->searchAfter($after);
-                    }
-                    return $query->take($limit)->get();
-                },
-            );
+            $page = $this->builder->readIteratorPage($cursor);
         } catch (InvalidArgumentException $error) {
             throw $error;
         } catch (Throwable $error) {
             throw new RuntimeException('SearchAfterIterator failed: ' . $error->getMessage(), 500, $error);
         }
 
-        $this->currentPage = $rows->take($size);
-        $this->nextCursor = $rows->count() > $size ? $this->builder->getLastSortValue($this->currentPage) : null;
+        $this->currentPage = $page->items;
+        $this->nextCursor = $page->hasMore ? $page->lastSort : null;
     }
 
     public function setPageSize(int $limit): self

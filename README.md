@@ -150,7 +150,8 @@ $page = $products->paginate(20, 1);
 // 第 1 页继续使用 item_id 和 name。total() 表示文档数，与上面的库存总和无关。
 ```
 
-- `count()` 统计匹配文档，`count('stock')` 使用 `value_count` 统计字段值。多值字段可能贡献多个值，缺少该字段的文档贡献 0。`distinct('group')->count()` 和折叠分页通过 `cardinality` 近似统计不同值，不能保证高基数时精确。
+- `count()` 统计匹配文档，`count('stock')` 使用 `value_count` 统计字段值。多值字段可能贡献多个值，缺少该字段的文档贡献 0。
+- `distinct('group')->count()` 和折叠分页在同一请求中用 [cardinality](https://www.elastic.co/docs/reference/aggregations/search-aggregations-metrics-cardinality-aggregation) 估算有值的组数，用 `missing` 检查缺失组。只要有文档没有该字段的索引值，就额外计一组，真实值 `0` 不会与之合并。高基数的 `total()` 仍是估算。页码分页在可读窗口内预读一条判断下一页，请跟随 `nextPageUrl()`。使用 [分组游标](https://www.elastic.co/docs/reference/elasticsearch/rest-apis/collapse-search-results#collapsing-with-search-after) 时，只能按折叠字段本身排序，不能追加第二个排序字段。
 - 聚合统计完整匹配范围，忽略分页、排序、字段投影、脚本返回字段和折叠。子类 `buildParams()` 注入的路由和查询条件仍然生效。对于 `post_filter`，普通计数使用 `size=0` 和 `track_total_hits=true` 的搜索，指标和去重计数则将它作为外层过滤条件，保留原有 should 分组。当 `post_filter` 与外层 `q`、顶层 `knn` 或 `retriever` 同时出现且无法安全限定聚合范围时会拒绝执行。
 - `addScriptField()` 的返回值放入 `_fields`，保留 ES 的多值数组。只提取构建器声明的脚本字段。脚本可以和文档字段同名，若投影结果本身占用了 `_fields`，将抛出 `UnexpectedValueException` 以免覆盖。需要同时读取原文档字段时请显式 `select()`，单独请求脚本字段时 ES 可能不返回 `_source`。
 
@@ -224,7 +225,19 @@ return ['items' => $page->items(), 'next' => $page->nextPageUrl()];
 
 页码模式下，`paginate()` 的 `total()` 保留全部匹配数，`lastPage()` 和自动链接只覆盖可读页。窗口为 5、每页 2 条时，默认只链接到第 2 页，直接请求第 3 页抛错。设置 `throw_exceptions=false` 后，第 3 页最多返回 1 条，第 4 页返回空页并保留页码 4。`simplePaginate()` 同样遵守窗口边界。需要读完整个结果集时请改用游标或 PIT。
 
-`cursorPaginate()` 和 `SearchAfterIterator` 预读 1 条。当分页边界两侧的排序值完全相同时会抛出异常，避免下一页静默漏读。页大小等于窗口时通过两次搜索完成探测，因此窗口至少为 2。游标分页保留总数，使用独立计数请求。没有 PIT 时，并发修改仍可能改变顺序和总数。
+`cursorPaginate()` 和 `SearchAfterIterator` 从 ES 原始命中推进游标，预读到下一条可见记录才提供后页。下一页从本页最后一条已交付记录的排序值继续，预读行会重读。排序边界相同时会抛出异常，建议在普通游标的排序末尾添加唯一业务键。窗口至少为 2。页大小等于窗口时需要补读，过滤掉记录也可能触发多次搜索。没有 PIT 时，并发修改仍可能改变顺序和总数。
+
+### 自定义结果过滤和扫描上限
+
+- `processResults()` 可保序删行和修改业务字段。游标分页和 `SearchAfterIterator` 要求保留每行的 `_id` 和 `_sort`，重排、扩行或改写边界会报错。处理器需对同一命中返回稳定结果，不应依赖批次位置或执行写操作。PIT 对每个原始命中调用一次，允许返回空集合或一行，`take(2)` 表示最多交付两条可见记录。
+- `cursorPaginate()` 的 `total()` 来自 ES，反映处理器过滤前的匹配范围。普通 `paginate()`、`simplePaginate()` 和 Scroll 按原始窗口切页，过滤后可能返回不足一页甚至零条。请以 `nextPageUrl()` 判断结束。涉及权限或对可见总数有要求的条件应直接放到 ES 查询中。
+- `cursor_max_requests` 限制每个游标页的搜索次数，默认 `100`，可用 `ES_CURSOR_MAX_REQUESTS` 或构造器配置调整。包括预读和补读，独立的计数请求不计入。尚未确认后页就耗尽预算时会抛出异常，`throw_exceptions=false` 也不会返回或缓存残缺页。大量数据导出建议使用 PIT。
+
+### 超大整数排序
+
+内置工厂对三个版本的 JSON 响应保留超出 PHP 整数范围的整数，返回精确十进制字符串。普通整数和浮点数保留原类型。处理 [unsigned_long](https://www.elastic.co/docs/reference/elasticsearch/mapping-reference/unsigned-long) 时请原样传递 `last_sort`，不要在 PHP 或浏览器中转成浮点数。优先直接使用下一页链接。已溢出整数范围的浮点游标会被拒绝。
+
+自行构建官方 SDK 7 客户端再调用 `EsClientFactory::wrap()` 时，请在 `build()` 前设置 `->setSerializer(new \Lowell\EsQueryBuilder\Client\Elasticsearch7Serializer())`。默认 SDK 7 可能在适配器收到响应前就丢失精度。使用 `EsClientFactory::fromConfig()` 时已自动配置。
 
 普通 `paginate()` 保留 `$page->last_sort` 供手动续页，请求显式带 `last_sort` 时切换为单向游标。底层 `searchAfter($values)->take(50)->get()` 不预读，调用方负责排序唯一性。游标必须是非空列表并与排序字段个数一致，不能混用 `skip()`。单独 `skip(3)->get()` 从第 4 条起取最多 10 条，`take(0)` 保留默认大小。
 
@@ -585,7 +598,7 @@ $bulk = new BulkManager($client, visibility: 'searchable');
 - 解析器只能看到请求内容。若相对时间或外部数据依赖隐藏在 ES 端过滤别名、lookup 文档值、脚本或宿主处理器中，请对相关查询使用 `withCache(false)` 或在依赖变更时显式失效。结果缓存不能代替授权校验。
 - 使用相同缓存仓库和前缀的进程可共享映射版本。通过本包修改索引、映射和别名后，其他进程会在新建构建器、空查询首次推断字段或构建缓存快照时重新检查版本。普通文档写入仅更新结果版本并清理当前进程的映射。已经按旧字段类型编译的条件不会被改写，映射变化后请用 `newQuery()` 重新添加条件。
 
-- `get()`、`paginate()` 与 `cursorPaginate()` 共用缓存策略。`short` / `hot` 为 60 秒，`medium` 为 300 秒，`long` / `cold` 为 3600 秒。`custom` 使用 `cacheTTL()` 指定的秒数。默认策略下简单查询使用基准 TTL 的 6 倍，复杂查询用基准 TTL。第 6 版缓存键包含有效 TTL 和依赖版本，旧键按原 TTL 过期。
+- `get()`、`paginate()` 与 `cursorPaginate()` 共用缓存策略。`short` / `hot` 为 60 秒，`medium` 为 300 秒，`long` / `cold` 为 3600 秒。`custom` 使用 `cacheTTL()` 指定的秒数。默认策略下简单查询使用基准 TTL 的 6 倍，复杂查询用基准 TTL。第 7 版缓存键包含有效 TTL 和依赖版本，避免复用旧的浮点排序值和分页数据。旧键按原 TTL 过期。
 - 单独淘汰索引版本键后，首次读取或失效都会生成新的随机版本。Redis 通过 Lua 原子初始化和递增，其他支持锁的存储在锁内复查版本。结果缓存取得锁后复查，等待耗尽时直接查 ES 且不覆盖持锁者的数据。默认最多等待 3 轮，初始 200 毫秒，逐轮翻倍，单轮上限 1 秒。可配置 `ES_CACHE_RETRY_MAX`、`ES_CACHE_RETRY_DELAY`（微秒）。
 - 多进程部署建议使用同一 Redis 缓存和锁连接。缓存驱动不支持锁、版本读取失败或缓存不可用时直接查询 ES。缓存写入失败不会重放搜索。搜索超时、分片失败和部分响应会报错，不写入缓存。
 - 按条件写入和刷新通过索引元数据解析别名。缺少元数据读取权限时只能保证请求名失效。使用原生客户端、跳过映射加载或在包外切换别名时，请对相关名称调用 `QueryBuilder::clearIndexCache($name)` 和 `QueryBuilder::clearMappingCache($name)`。跳过映射加载时须显式覆盖读别名及物理写入目标。

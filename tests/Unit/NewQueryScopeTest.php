@@ -47,7 +47,7 @@ final class NewQueryScopeTest extends TestCase
         };
         $initial = $parent->cacheOptions();
         $parent->aggregate('max', 'price', 'maximum');
-        $parent->select('status as original')->where('status', 1)->distinct('uniqid')
+        $parent->select('status as original')->where('status', 1)->distinct('price')
             ->orderBy('price')->searchAfter([12])->take(2)->preference('original')
             ->withCache()->cacheTTL(600)->cacheStrategy('short')->cacheFullResult()->setVersion('2');
         $before = $parent->toDslJson();

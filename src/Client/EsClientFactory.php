@@ -246,6 +246,7 @@ class EsClientFactory
         $builder = \Elasticsearch\ClientBuilder::create()
             ->setHosts($hosts)
             ->setRetries($retries)
+            ->setSerializer(new Elasticsearch7Serializer())
             ->setHandler(new MonitoredRingHandler(\Elasticsearch\ClientBuilder::defaultHandler(), $monitor))
             ->setSSLVerification($sslVerification);
 
