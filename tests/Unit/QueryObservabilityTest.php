@@ -185,8 +185,11 @@ final class QueryObservabilityTest extends TestCase
         ]);
         $page = $query->paginate(10, 3);
 
-        $this->assertSame(2, $page->currentPage());
+        $this->assertSame(3, $page->currentPage());
         $this->assertSame(32, $page->total());
+        $this->assertSame([], $page->items());
+        $this->assertNull($page->nextPageUrl());
+        $this->assertSame(['count'], array_column($client->calls, 'method'));
         $this->assertSame(['query.paginate'], array_column($this->events, 'operation'));
         $this->assertSame(['clamped'], array_column($this->events, 'outcome'));
         $this->assertStringNotContainsString('sensitive-', serialize([$logger->records, $this->events]));
@@ -262,6 +265,9 @@ final class QueryObservabilityTest extends TestCase
 
             public function put($key, $value, $seconds)
             {
+                if (str_starts_with($key, 'es_index_cache_version:')) {
+                    return parent::put($key, $value, $seconds);
+                }
                 throw new RuntimeException('sensitive-cache-connection');
             }
         };

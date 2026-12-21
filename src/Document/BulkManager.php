@@ -8,6 +8,7 @@ use Generator;
 use InvalidArgumentException;
 use Lowell\EsQueryBuilder\Cache\WriteCacheInvalidator;
 use Lowell\EsQueryBuilder\Contracts\DocumentClientInterface;
+use Lowell\EsQueryBuilder\Support\BulkItem;
 use Lowell\EsQueryBuilder\Support\WriteGuard;
 use UnexpectedValueException;
 
@@ -216,12 +217,11 @@ final class BulkManager
             }
             foreach ($items as $i => $item) {
                 $action = $actions[$i];
-                $detail = is_array($item) ? ($item[$action] ?? null) : null;
-                if (!is_array($detail) || count($item) !== 1 || !is_int($detail['status'] ?? null)) {
+                $detail = BulkItem::detail($item, $action);
+                if ($detail === null) {
                     throw new UnexpectedValueException("Invalid Elasticsearch bulk response for {$action} at offset {$i}.");
                 }
-                // 删除不存在的文档可以返回 status=404 但无 error，顶层 errors 也可能为 false。
-                if (isset($detail['error']) || $detail['status'] < 200 || $detail['status'] >= 300) {
+                if (BulkItem::failed($detail)) {
                     ++$failed;
                     continue;
                 }

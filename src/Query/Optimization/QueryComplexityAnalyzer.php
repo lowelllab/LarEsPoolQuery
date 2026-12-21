@@ -15,6 +15,8 @@ final class QueryComplexityAnalyzer
         'max_depth' => 'max_depth',
         'max_nested' => 'nested_count',
         'max_clauses' => 'leaf_count',
+        'max_terms_values' => 'max_terms_values',
+        'max_total_terms_values' => 'terms_values',
         'max_dsl_bytes' => 'optimized_bytes',
     ];
 
@@ -88,6 +90,7 @@ final class QueryComplexityAnalyzer
             'term_count' => 0,
             'terms_count' => 0,
             'terms_values' => 0,
+            'max_terms_values' => 0,
             'leaf_count' => 0,
             'max_depth' => 0,
         ];
@@ -133,7 +136,9 @@ final class QueryComplexityAnalyzer
             // 只计算显式列表长度。lookup 指向其他文档，不能将其选项数量算作候选值数。
             foreach ($options as $values) {
                 if (is_array($values) && array_is_list($values)) {
-                    $stats['terms_values'] += count($values);
+                    $length = count($values);
+                    $stats['terms_values'] += $length;
+                    $stats['max_terms_values'] = max($stats['max_terms_values'], $length);
                 }
             }
         }

@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Lowell\EsQueryBuilder\Tests\Unit;
 
+use Fiber;
 use JsonException;
 use Lowell\EsQueryBuilder\Client\EsClientFactory;
 use Lowell\EsQueryBuilder\Query\QueryBuilder;
@@ -13,11 +14,54 @@ use PHPUnit\Framework\Attributes\TestWith;
 
 final class QueryCacheIsolationTest extends TestCase
 {
+    public function test_concurrent_get_keeps_the_request_and_cache_key_on_the_same_snapshot(): void
+    {
+        $client = new class extends FakeEsClient {
+            public string $region;
+
+            public function search(array $params): array
+            {
+                parent::search($params);
+                return ['hits' => ['hits' => [['_id' => $params['routing']]]]];
+            }
+        };
+        $query = new class($client, 'items', ['skip_bootstrap' => true, 'cache_enabled' => true]) extends QueryBuilder {
+            protected function buildParams(bool $count = false): array
+            {
+                return parent::buildParams($count) + ['routing' => $this->client->region];
+            }
+
+            protected function generateCacheKey()
+            {
+                if (Fiber::getCurrent()) {
+                    Fiber::suspend();
+                }
+                return parent::generateCacheKey();
+            }
+        };
+        $read = fn () => $query->get()->first()['_id'];
+        $client->region = 'a';
+        ($a = new Fiber($read))->start();
+        $client->region = 'b';
+        ($b = new Fiber($read))->start();
+        $a->resume();
+        $b->resume();
+        $this->assertSame('a', $a->getReturn());
+        $this->assertSame('b', $b->getReturn());
+        $this->assertSame('b', $read());
+        $client->region = 'a';
+        $this->assertSame('a', $read());
+        $this->assertSame(['search', 'search'], array_column($client->calls, 'method'));
+    }
+
     #[TestWith([false])]
     #[TestWith([true])]
     public function test_cache_uses_final_requests_including_subclass_filters_routing_and_count(bool $full): void
     {
         $client = new class extends FakeEsClient {
+            // 分页在查询副本上执行，使用共享的客户端统计所有构造次数。
+            public int $built = 0;
+
             public function search(array $params): array
             {
                 parent::search($params);
@@ -33,14 +77,13 @@ final class QueryCacheIsolationTest extends TestCase
             }
         };
         $query = new class($client, 'items', ['skip_bootstrap' => true]) extends QueryBuilder {
-            public int $built = 0;
             public int $region = 0;
             public string $routing = 'A';
             public string $countRouting = '1';
 
             protected function buildParams(bool $count = false): array
             {
-                ++$this->built;
+                ++$this->client->built;
                 $params = parent::buildParams($count);
                 $params['routing'] = $count ? $this->countRouting : $this->routing;
                 $params['body']['query']['bool']['filter'][] = ['term' => ['region' => $this->region]];
@@ -54,7 +97,7 @@ final class QueryCacheIsolationTest extends TestCase
             $this->assertSame($routing . $region, $query->get()->first()['_id']);
             $this->assertSame($routing . $region, $query->paginate(1, 1)->items()[0]['_id']);
         }
-        $this->assertSame(12, $query->built, '每次 get 只构造一次请求，每次分页只构造一次 count 和 search');
+        $this->assertSame(12, $client->built, '每次 get 只构造一次请求，每次分页只构造一次 count 和 search');
         $this->assertCount(9, $client->calls, '第四轮应复用第一轮的缓存');
         $query->countRouting = '2';
         $this->assertSame(2, $query->paginate(1, 1)->total());

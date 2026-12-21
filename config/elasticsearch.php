@@ -62,6 +62,8 @@ return [
         'lock_ttl_factor' => (float) env('ES_LOCK_TTL_FACTOR', 1.5),
         'max_result_window' => (int) env('ES_MAX_RESULT_WINDOW', 10000),
         'expected_version' => env('ES_EXPECTED_VERSION', null),
+        // 秒。默认仅工厂连接复用 30 秒。0 强制每次构造都探测，临时客户端需显式开启。
+        'server_info_ttl' => env('ES_SERVER_INFO_TTL'),
         // 跳过构造时的 info + getMapping 往返（子查询自动开启；宿主一般保持 false）
         'skip_bootstrap' => filter_var(env('ES_SKIP_BOOTSTRAP', false), FILTER_VALIDATE_BOOLEAN),
         // like/wildcard 打在 text 的 keyword 子字段上（analyzed text 上的 wildcard 基本无效）
@@ -80,6 +82,8 @@ return [
                 'max_depth' => env('ES_DSL_MAX_DEPTH'),
                 'max_nested' => env('ES_DSL_MAX_NESTED'),
                 'max_clauses' => env('ES_DSL_MAX_CLAUSES'),
+                'max_terms_values' => env('ES_DSL_MAX_TERMS_VALUES'),
+                'max_total_terms_values' => env('ES_DSL_MAX_TOTAL_TERMS_VALUES'),
                 'max_dsl_bytes' => env('ES_DSL_MAX_BYTES'),
             ],
         ],

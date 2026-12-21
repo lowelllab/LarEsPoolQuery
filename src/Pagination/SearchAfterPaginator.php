@@ -83,7 +83,7 @@ final class SearchAfterPaginator
         return (int) $value;
     }
 
-    /** @return array{int, int} 实际使用的页码和页大小 */
+    /** @return array{int, ?int} 本页可读条数与窗口内的最大页码，游标模式不限制页码。 */
     public static function window(
         int $page,
         int $perPage,
@@ -95,23 +95,22 @@ final class SearchAfterPaginator
             throw new InvalidArgumentException('page, perPage and max_result_window must be positive.');
         }
 
-        // search_after 不发送 from，页码仅用于展示。
-        if ($perPage > $maxWindow || (!$hasCursor && $page > intdiv($maxWindow, $perPage))) {
-            $message = sprintf(
+        $fullPages = intdiv($maxWindow, $perPage);
+        if ($throw && ($perPage > $maxWindow || (!$hasCursor && $page > $fullPages))) {
+            throw new RuntimeException(sprintf(
                 'Requested page %d exceeds max_result_window (%d); use search_after for deep pagination.',
                 $page,
                 $maxWindow
-            );
-            if ($throw) {
-                throw new RuntimeException($message, 500);
-            }
-            $perPage = min($perPage, $maxWindow);
-            if (!$hasCursor) {
-                $page = min($page, intdiv($maxWindow, $perPage));
-            }
+            ), 500);
+        }
+        if ($hasCursor) {
+            return [min($perPage, $maxWindow), null];
         }
 
-        return [$page, $perPage];
+        // 降级时允许读取窗口末尾不足整页的记录。先比较页码再计算偏移，防止大页码溢出。
+        $last = $throw ? $fullPages : intdiv($maxWindow - 1, $perPage) + 1;
+        $size = $page > $last ? 0 : min($perPage, $maxWindow - ($page - 1) * $perPage);
+        return [$size, $last];
     }
 
     public static function make(
@@ -122,9 +121,10 @@ final class SearchAfterPaginator
         ?array $lastSort,
         ?bool $canAdvance = null,
         ?PaginationContext $context = null,
+        ?int $maxPage = null,
     ): LengthAwarePaginator {
         $context ??= PaginationContext::resolve(null);
-        $paginator = new ResultPaginator($items, $total, $perPage, $page, $context->options());
+        $paginator = new ResultPaginator($items, $total, $perPage, $page, $context->options(), $maxPage);
         $paginator->last_sort = $lastSort;
         if ($canAdvance !== null) {
             $paginator->forwardOnly($canAdvance ? [

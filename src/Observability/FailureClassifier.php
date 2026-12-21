@@ -27,12 +27,14 @@ final class FailureClassifier
 
     public static function classify(Throwable $error, ?int $errno = null): string
     {
+        $connection = false;
         for ($cause = $error; $cause !== null; $cause = $cause->getPrevious()) {
             $number = $errno;
             if ($cause instanceof \GuzzleHttp\Exception\RequestException || $cause instanceof \GuzzleHttp\Exception\ConnectException) {
                 $number ??= $cause->getHandlerContext()['errno'] ?? null;
             }
-            if ($cause instanceof RequestTimeoutException || $number === 28) {
+            if ($cause instanceof RequestTimeoutException || $number === 28
+                || str_ends_with($cause::class, '\\Curl\\OperationTimeoutException')) {
                 return 'timeout';
             }
             if (in_array($number, [35, 51, 58, 60, 77, 83, 90, 91], true)) {
@@ -43,12 +45,17 @@ final class FailureClassifier
                 return self::http($code);
             }
             if ($number || $cause instanceof NetworkExceptionInterface
+                || str_ends_with($cause::class, '\\Curl\\CouldNotConnectToHost')
+                || str_ends_with($cause::class, '\\Curl\\CouldNotResolveHostException')
                 || str_ends_with($cause::class, '\\NoNodesAvailableException')
+                || str_ends_with($cause::class, '\\NoNodeAvailableException')
                 || str_ends_with($cause::class, '\\ConnectException')) {
-                return 'connection';
+                // SDK 耗尽重试时可能包装了更具体的超时、证书或 HTTP 错误。
+                $connection = true;
             }
         }
         return match (true) {
+            $connection => 'connection',
             $error instanceof InvalidArgumentException => 'validation',
             $error instanceof UnexpectedValueException, $error instanceof \JsonException => 'invalid_response',
             default => 'unknown',

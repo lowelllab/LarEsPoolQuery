@@ -6,6 +6,7 @@ namespace Lowell\EsQueryBuilder\Tests\Integration;
 
 use Lowell\EsQueryBuilder\Client\EsClientFactory;
 use Lowell\EsQueryBuilder\Contracts\EsClientInterface;
+use Lowell\EsQueryBuilder\Document\BulkManager;
 use Lowell\EsQueryBuilder\Index\IndexManager;
 use Lowell\EsQueryBuilder\Observability\Telemetry;
 use Lowell\EsQueryBuilder\Query\QueryBuilder;
@@ -99,7 +100,7 @@ final class RequestResilienceTest extends TestCase
         $this->assertSame($error === null ? 'success' : 'failure', $event['outcome']);
         $this->assertSame($error, $event['error_type']);
         $this->assertSame($attempts, $event['attempts']);
-        $this->assertSame($attempts - 1, $event['retries']);
+        $this->assertSame(max(0, $attempts - 1), $event['retries']);
         $this->assertGreaterThan(0, $event['duration_ms']);
         return $event;
     }
@@ -145,6 +146,11 @@ final class RequestResilienceTest extends TestCase
         $this->mustFail(fn () => $client->info());
         $this->assertSame([], $this->statuses());
         $this->assertNull($this->event('info', 1, 'connection')['status']);
+
+        // 禁用复活后第二次调用直接由节点池拒绝，无 HTTP 尝试或底层连接异常。
+        $this->events = [];
+        $this->mustFail(fn () => $client->info());
+        $this->assertNull($this->event('info', 0, 'connection')['status']);
     }
 
     public function test_total_budget_shortens_second_attempt_and_prevents_a_third(): void
@@ -186,6 +192,48 @@ final class RequestResilienceTest extends TestCase
                 $this->assertStringNotContainsString($sensitive, $telemetry);
             }
         } finally {
+            $indices->delete($index);
+        }
+    }
+
+    public function test_bulk_events_match_each_batch_including_missing_deletes_and_create_conflicts(): void
+    {
+        $client = $this->app->make(EsClientInterface::class);
+        $indices = $this->app->make(IndexManager::class);
+        $bulk = $this->app->make(BulkManager::class);
+        $index = 'lowell_esqb_test_metrics_' . bin2hex(random_bytes(6));
+        $previous = Telemetry::forClient($client);
+        $indices->create($index, ['settings' => ['number_of_shards' => 1, 'number_of_replicas' => 0]]);
+        try {
+            Telemetry::register($client, ['observer' => function (array $event) {
+                if ($event['type'] === 'request' && $event['operation'] === 'bulk') {
+                    $this->events[] = $event;
+                }
+            }]);
+            $document = ['id' => 'private-id', 'document' => ['sku' => 'private-value']];
+            $results = [
+                $bulk->indexMany($index, [$document]),
+                ...iterator_to_array($bulk->executeBatches($index, [
+                    ['action' => 'create'] + $document,
+                    ['action' => 'delete', 'id' => 'private-missing'],
+                    ['action' => 'delete', 'id' => 'private-id'],
+                    ['action' => 'delete', 'id' => 'private-missing'],
+                    ['action' => 'delete', 'id' => 'private-missing'],
+                ], chunkSize: 2)),
+            ];
+            $this->assertSame(404, $results[3]['items'][0]['delete']['status']);
+            $this->assertSame([200, 200, 200, 200], array_column($this->events, 'status'));
+            $this->assertSame(['success', 'failure', 'partial', 'failure'], array_column($this->events, 'outcome'));
+            $this->assertSame(array_column($results, 'succeeded'), array_column($this->events, 'bulk_succeeded'));
+            $this->assertSame(array_column($results, 'failed'), array_column($this->events, 'bulk_failed'));
+            $this->assertSame([
+                [], ['conflict' => 1, 'not_found' => 1], ['not_found' => 1], ['not_found' => 1],
+            ], array_column($this->events, 'bulk_failure_types'));
+            $events = json_encode($this->events, JSON_THROW_ON_ERROR);
+            $this->assertStringNotContainsString($index, $events);
+            $this->assertStringNotContainsString('private-', $events);
+        } finally {
+            Telemetry::register($client, $previous);
             $indices->delete($index);
         }
     }

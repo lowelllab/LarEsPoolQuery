@@ -86,6 +86,10 @@ trait ExecutesQueries
         $this->assertResultWindow();
         $query = $columns === ['*'] ? $this : (clone $this)->select($columns);
         if ($query->useCache) {
+            // Fiber 挂起及钩子重入时，其他读取不能覆盖当前调用的路由、缓存键和重试快照。
+            if ($query === $this && ($this->activeCache !== null || \Fiber::getCurrent() !== null)) {
+                $query = clone $this;
+            }
             return $query->getCachedResults();
         }
         return $query->processResults($query->searchResponse($query->preparedParams()));
@@ -155,7 +159,7 @@ trait ExecutesQueries
 
     private function canGetById(array $params): bool
     {
-        if ($this->config['skip_bootstrap'] || !$this->esFieldMapping || $this->mappingSources
+        if ($this->health === false || $this->config['skip_bootstrap'] || !$this->esFieldMapping || $this->mappingSources
             || $params['index'] !== $this->index
             || array_diff(array_keys($params), ['index', 'body', '_source', 'preference', 'routing'])
             || $params['body'] !== ['query' => ['bool' => ['must' => [], 'should' => [], 'filter' => [], 'must_not' => []]]]) {

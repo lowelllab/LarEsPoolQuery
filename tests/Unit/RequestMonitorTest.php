@@ -254,4 +254,82 @@ final class RequestMonitorTest extends TestCase
         $this->assertSame('tls', FailureClassifier::classify(new RuntimeException(), 60));
         $this->assertSame('unknown', FailureClassifier::classify(new RuntimeException('timeout 401')));
     }
+
+    public function test_node_pool_exhaustion_is_a_connection_failure_unless_the_cause_is_more_specific(): void
+    {
+        $exception = class_exists(\Elastic\Transport\Exception\NoNodeAvailableException::class)
+            ? \Elastic\Transport\Exception\NoNodeAvailableException::class
+            : \Elasticsearch\Common\Exceptions\NoNodesAvailableException::class;
+        $failure = new $exception('private-node');
+        $this->assertSame('connection', FailureClassifier::classify($failure));
+        $this->assertSame('connection', FailureClassifier::classify(new RuntimeException('', 0, $failure)));
+        $this->assertSame('connection', FailureClassifier::classify(new $exception('', 0, new RuntimeException())));
+        $this->assertSame('timeout', FailureClassifier::classify(new $exception('', 0, new RequestTimeoutException())));
+        $this->assertSame('authentication', FailureClassifier::classify(new $exception('', 0, new RuntimeException('', 401))));
+        $tls = new \GuzzleHttp\Exception\ConnectException(
+            '', new \GuzzleHttp\Psr7\Request('GET', '/'), null, ['errno' => 60],
+        );
+        $this->assertSame('tls', FailureClassifier::classify(new $exception('', 0, $tls)));
+        if (class_exists(\Elasticsearch\Common\Exceptions\Curl\OperationTimeoutException::class)) {
+            foreach ([
+                \Elasticsearch\Common\Exceptions\Curl\CouldNotResolveHostException::class => 'connection',
+                \Elasticsearch\Common\Exceptions\Curl\CouldNotConnectToHost::class => 'connection',
+                \Elasticsearch\Common\Exceptions\Curl\OperationTimeoutException::class => 'timeout',
+            ] as $class => $expected) {
+                $this->assertSame($expected, FailureClassifier::classify(new $class()));
+                $this->assertSame($expected, FailureClassifier::classify(new $exception('', 0, new $class())));
+            }
+        }
+    }
+
+    public function test_bulk_counts_status_and_error_independently_of_the_http_status_and_errors_flag(): void
+    {
+        $monitor = $this->monitor();
+        $missing = ['delete' => ['status' => 404, 'result' => 'not_found', '_id' => 'private-id']];
+        $created = ['index' => ['status' => 201, '_id' => 'private-id', '_index' => 'private-index']];
+        $conflict = ['create' => ['status' => 409, 'error' => ['type' => 'private-error']]];
+        $invalid = ['update' => ['status' => 200, 'error' => 'private-message']];
+        foreach ([
+            [false, [$missing]],
+            [false, [$created, $missing]],
+            [true, [$created, $conflict, $conflict, $invalid]],
+            [false, [$created]],
+        ] as [$errors, $items]) {
+            $body = ['errors' => $errors, 'items' => $items, 'took' => 2];
+            $result = $monitor->run('bulk', function () use ($monitor, $body) {
+                $monitor->beginAttempt();
+                $monitor->endAttempt(200);
+                return $body;
+            });
+            $this->assertSame($body, $result);
+        }
+        $this->assertSame([200, 200, 200, 200], array_column($this->events, 'status'));
+        $this->assertSame(['failure', 'partial', 'partial', 'success'], array_column($this->events, 'outcome'));
+        $this->assertSame(['not_found', 'partial_response', 'partial_response', null], array_column($this->events, 'error_type'));
+        $this->assertSame([0, 1, 1, 1], array_column($this->events, 'bulk_succeeded'));
+        $this->assertSame([1, 1, 3, 0], array_column($this->events, 'bulk_failed'));
+        $this->assertSame([
+            ['not_found' => 1], ['not_found' => 1], ['conflict' => 2, 'invalid_response' => 1], [],
+        ], array_column($this->events, 'bulk_failure_types'));
+        $this->assertStringNotContainsString('private-', json_encode($this->events, JSON_THROW_ON_ERROR));
+    }
+
+    public function test_unreadable_items_or_missing_response_do_not_invent_bulk_counts(): void
+    {
+        $monitor = $this->monitor();
+        $monitor->run('bulk', fn () => ['errors' => false, 'items' => [['delete' => ['status' => 404]], []]]);
+        $this->assertSame('failure', $this->events[0]['outcome']);
+        $this->assertSame('invalid_response', $this->events[0]['error_type']);
+        $failure = new RequestTimeoutException();
+        try {
+            $monitor->run('bulk', fn () => throw $failure);
+        } catch (RequestTimeoutException $error) {
+            $this->assertSame($failure, $error);
+        }
+        $monitor->run('getMapping', fn () => ['items' => ['delete' => ['status' => 404]]]);
+        $this->assertSame(['failure', 'failure', 'success'], array_column($this->events, 'outcome'));
+        foreach (['bulk_succeeded', 'bulk_failed', 'bulk_failure_types'] as $metric) {
+            $this->assertSame([], array_column($this->events, $metric));
+        }
+    }
 }

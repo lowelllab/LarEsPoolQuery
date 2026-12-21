@@ -108,6 +108,7 @@ final class WriteRefreshTest extends TestCase
         array $response,
         bool $success,
     ): void {
+        $this->seedIndexVersions('live', 'v1', 'v2', 'reader');
         $client = $this->createMock(IndexClientInterface::class);
         $client->expects($this->once())->method('refreshIndex')->willReturn($response);
         $client->expects($this->once())->method('getAlias')->with(['index' => 'live'])->willReturn([
@@ -127,6 +128,7 @@ final class WriteRefreshTest extends TestCase
 
     public function test_truncated_bulk_response_invalidates_the_actual_write_index(): void
     {
+        $this->seedIndexVersions('live', 'v1');
         $client = $this->createMockForIntersectionOfInterfaces([DocumentClientInterface::class, IndexClientInterface::class]);
         $client->expects($this->once())->method('bulk')->willReturn(['items' => []]);
         $client->expects($this->once())->method('getAlias')->with(['index' => 'live'])

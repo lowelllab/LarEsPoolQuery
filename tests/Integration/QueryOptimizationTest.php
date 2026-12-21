@@ -4,10 +4,12 @@ declare(strict_types=1);
 
 namespace Lowell\EsQueryBuilder\Tests\Integration;
 
+use InvalidArgumentException;
 use Lowell\EsQueryBuilder\Contracts\EsClientInterface;
 use Lowell\EsQueryBuilder\Document\BulkManager;
 use Lowell\EsQueryBuilder\EsQueryBuilderIntegrated;
 use Lowell\EsQueryBuilder\Index\IndexManager;
+use Lowell\EsQueryBuilder\Observability\Telemetry;
 use Lowell\EsQueryBuilder\Query\QueryBuilder;
 use Lowell\EsQueryBuilder\Tests\TestCase;
 
@@ -88,6 +90,52 @@ final class QueryOptimizationTest extends TestCase
     private function ids(QueryBuilder $query): array
     {
         return (clone $query)->orderBy('id')->get()->pluck('id')->all();
+    }
+
+    public function test_factory_reuses_info_without_skipping_mapping_health_or_query_guards(): void
+    {
+        $previous = Telemetry::forClient($this->client);
+        $calls = [];
+        Telemetry::register($this->client, ['observer' => static function (array $event) use (&$calls): void {
+            if ($event['type'] === 'request') {
+                $calls[] = $event['operation'];
+            }
+        }]);
+        try {
+            $query = $this->query();
+            $this->assertSame([1, 2, 3, 4, 5], $this->ids($query->withCache()));
+            $this->assertSame(['info', 'getMapping', 'search'], $calls);
+            $calls = [];
+            $this->assertSame([1, 2, 3, 4, 5], $this->ids($this->query()->withCache()));
+            $this->assertSame([], $calls);
+            $this->assertSame(5, $this->query()->paginate(2, 1)->total());
+            $this->assertSame(['count', 'search'], $calls);
+            $calls = [];
+            $this->assertTrue($query->checkESHealth());
+            $this->assertTrue($this->query()->getHealth());
+            $this->assertSame(['info'], $calls);
+            $calls = [];
+            $this->assertSame([1, 2], array_column($this->query()->orderBy('id')->simplePaginate(2)->items(), 'id'));
+            $this->assertSame(['search'], $calls);
+        } finally {
+            Telemetry::register($this->client, $previous);
+        }
+    }
+
+    public function test_terms_limits_cover_nested_and_top_level_values_before_pagination(): void
+    {
+        $build = fn (int $total) => (new QueryBuilder($this->client, $this->index, [
+            'optimization' => ['complexity' => [
+                'mode' => 'throw', 'max_terms_values' => 3, 'max_total_terms_values' => $total,
+            ]],
+        ]))->whereIn('id', [1, 3, 4])->whereAttributes(['color' => ['v001', 'v002']])->orderBy('id');
+        $query = $build(5);
+        $this->assertSame(3, $query->queryStats()['max_terms_values']);
+        $this->assertSame(5, $query->queryStats()['terms_values']);
+        $this->assertSame([1, 4], array_column($query->simplePaginate(2, 1)->items(), 'id'));
+        $this->expectException(InvalidArgumentException::class);
+        $this->expectExceptionMessage('max_total_terms_values exceeded (5 > 4)');
+        $build(4)->paginate(2, 1);
     }
 
     public function test_one_hundred_possible_values_use_one_nested_clause_and_keep_the_same_hits(): void

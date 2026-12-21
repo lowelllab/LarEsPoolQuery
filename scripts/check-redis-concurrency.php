@@ -37,6 +37,7 @@ $worker = isset($argv[1]);
 $index = $argv[1] ?? 'lowell_esqb_test_concurrency_' . bin2hex(random_bytes(8));
 checkConcurrency((bool) preg_match('/^lowell_esqb_test_concurrency_[0-9a-f]{16}$/D', $index), 'Invalid test name.');
 $prefix = $index . ':';
+$key = 'es_index_cache_version:' . $index;
 $app = new Container();
 Container::setInstance($app);
 Facade::setFacadeApplication($app);
@@ -81,6 +82,10 @@ if ($worker) {
     };
     barrier('start');
     checkConcurrency($query->get()->pluck('num')->all() === [42], 'Invalid get result.');
+    $version = (int) Cache::get($key);
+    Cache::add('worker_version', $version, 90);
+    checkConcurrency($version > 0 && (int) Cache::get('worker_version') === $version,
+        'Concurrent cold reads did not converge on one version.');
     barrier('paginate');
     $page = $query->paginate(5, 1);
     checkConcurrency($page->total() === 1 && array_column($page->items(), 'num') === [42], 'Invalid page.');
@@ -99,9 +104,9 @@ try {
     $created = true;
     $docs = new DocumentManager($client, defaultRefresh: true);
     $docs->index($index, 1, ['num' => 42]);
-    $key = 'es_index_cache_version:' . $index;
     $initial = (int) Cache::get($key);
-    checkConcurrency($initial > 0, 'Missing version.');
+    checkConcurrency($initial > 0 && Cache::forget($key), 'Missing version.');
+    $started = hrtime(true);
     for ($i = 0; $i < WORKERS; $i++) {
         $process = new Process([PHP_BINARY, __FILE__, $index]);
         $process->setTimeout(45)->start();
@@ -110,8 +115,11 @@ try {
     foreach ($workers as $process) {
         checkConcurrency($process->wait() === 0, $process->getErrorOutput() . $process->getOutput());
     }
+    $workersMs = (hrtime(true) - $started) / 1e6;
     $queries = (int) Cache::get('searches');
-    $increments = (int) Cache::get($key) - $initial;
+    $workerVersion = (int) Cache::get('worker_version');
+    checkConcurrency($workerVersion > 0 && $workerVersion !== $initial, 'Reused an evicted version.');
+    $increments = (int) Cache::get($key) - $workerVersion;
     checkConcurrency($queries === 2, "Expected one search per operation, got {$queries}.");
     checkConcurrency($increments === WORKERS * INVALIDATIONS, "Invalidation count {$increments}.");
 
@@ -151,8 +159,17 @@ try {
     checkConcurrency($reader->get()->first()['num'] === 43, 'Missing shared result.');
     Cache::forget($key);
     checkConcurrency($reader->get()->first()['num'] === 42, 'Reused stale result after version eviction.');
-    printf("%d workers, %d contended searches, %d invalidations, lock takeover and version eviction OK\n",
-        WORKERS, $queries, $increments);
+    if (PHP_INT_SIZE >= 8) {
+        Cache::forever($key, 9007199254740992);
+        QueryBuilder::clearIndexCache($index);
+        checkConcurrency((int) Cache::get($key) === 9007199254740993, 'Version lost precision.');
+    }
+    // 老版本在开启序列化时写入的整数不能直接用 Redis INCR，写后仍须轮换版本。
+    $redis->connection()->setex($prefix . $key, 90, serialize(123));
+    QueryBuilder::clearIndexCache($index);
+    checkConcurrency((int) Cache::get($key) > 0 && (int) Cache::get($key) !== 123, 'Serialized version was not rotated.');
+    printf("%d workers in %.1f ms, %d contended searches, %d invalidations, lock takeover and version eviction OK\n",
+        WORKERS, $workersMs, $queries, $increments);
 } finally {
     foreach ($workers as $process) {
         if ($process->isRunning()) {

@@ -44,6 +44,7 @@ final class DocumentManagerTest extends TestCase
 
     public function test_document_requests_keep_the_requested_index_id_options_and_metadata(): void
     {
+        $this->seedIndexVersions('live', 'physical');
         $client = $this->createMock(DocumentClientInterface::class);
         $manager = new DocumentManager($client);
         $target = ['index' => 'live', 'id' => '0', 'routing' => 'customer'];
@@ -198,6 +199,7 @@ final class DocumentManagerTest extends TestCase
 
     public function test_update_by_query_keeps_values_out_of_the_script_and_reports_partial_failure(): void
     {
+        $this->seedIndexVersions('products');
         $client = $this->createMock(DocumentClientInterface::class);
         $changes = ['name' => "O'Brien", 'stock' => 0];
         $response = ['updated' => 3, 'timed_out' => false, 'failures' => [['status' => 409]]];
@@ -219,6 +221,7 @@ final class DocumentManagerTest extends TestCase
 
     public function test_metadata_permissions_do_not_mask_a_lost_document_response(): void
     {
+        $this->seedIndexVersions('catalog');
         $client = $this->createMockForIntersectionOfInterfaces([DocumentClientInterface::class, IndexClientInterface::class]);
         $failure = new RuntimeException('lost response');
         $client->expects($this->once())->method('create')->willThrowException($failure);

@@ -101,6 +101,14 @@ $page = $query->withCache()->orderBy('id')->paginate(20);
 - `cache_scope` 只划分缓存，数据访问范围仍由授权和查询过滤决定。固定作用域可配置 `ES_CACHE_SCOPE`，动态租户、角色或权限版本请逐个构建器传入字符串或整数。启用缓存后，最终搜索请求和分页计数请求会参与计算缓存键，包括子类 `buildParams()` 注入的条件。
 - 工厂创建的客户端按连接与凭据指纹、可用的集群 UUID 和作用域隔离结果。自行包装的 SDK 和自定义客户端仅在同一实例内复用。进程内 mapping 缓存也区分客户端与作用域。`clearIndexCache($index)` 和 `clearMappingCache($index)` 会跨作用域使同名目标失效。升级后原有结果缓存按 TTL 自然过期。
 
+### 复用服务端信息
+
+`EsClientFactory::fromConfig()` 创建的连接默认复用 `info()` 中的版本和集群 UUID 30 秒。相同进程、客户端实例和 `cache_scope` 下，新建构建器仍会加载或复用 mapping。每个客户端只保留最近一个作用域，切换凭据请创建新客户端。通过 `wrap()` 包装的连接和第三方客户端默认每次构造都探测。
+
+- 通过 `query_builder.server_info_ttl`、`ES_SERVER_INFO_TTL` 或构造配置 `['server_info_ttl' => 15]` 设置秒数。`0` 关闭复用。只有收到有效版本和集群 UUID 才会复用，命中不会延长有效期。
+- `getHealth()` 表示上次检查结果。`checkESHealth()` 始终实时请求并刷新信息，失败时返回 `false`，清除该客户端的版本缓存，当前构建器绕过结果缓存。`skip_bootstrap` 还会跳过 mapping，普通查询请保持关闭。
+- 有效期内后台切换集群或滚动升级可能暂时无法被发现。需要即时感知时设置 `0`，切换后调用 `checkESHealth()` 并重新构造查询。常驻进程应复用客户端，每次请求新建构建器。`newQuery()` 和闭包继承现有上下文，不发起新的版本检查。
+
 ### 自定义字段裁剪与结果缓存
 
 `find()` 和列表读取都执行 `processResults()`。按 ID 查找时传入单条命中的 `hits.hits` 结构，默认不附加分页排序字段。若覆盖了 `processResults()`，普通查询、完整结果和分页默认跳过结果缓存，映射缓存仍可用。这样即使不同角色使用完全相同的搜索请求，也不会复用另一角色已经处理的记录。
@@ -183,6 +191,7 @@ $doubleStock = $row['_fields']['double_stock'][0] ?? null;
 | 场景 | 推荐入口 | 使用方式 |
 |---|---|---|
 | 列表需要上一页或跳页 | `paginate(20)` | 页码链接只带普通参数。超过实际末页返回空页，超出 `max_result_window` 默认抛错 |
+| 需要页码和上下页，无需总数 | `simplePaginate(20, 1)` | 一次搜索，窗口允许时多读一条判断下一页，不发送计数请求 |
 | 列表只向前加载 | `cursorPaginate(20)` | 从首页开始只跟随 `nextPageUrl()`。返回 `null` 表示结束 |
 | 顺序处理静态数据 | `new SearchAfterIterator($query->take(500))` | 每次返回一页集合，不读取结果缓存，默认每页 100 条 |
 | 导出期间仍有增删改 | `pitIterator(500)` | 同一快照内逐条读取，自动追加 `_shard_doc`，详见 [PIT 快照遍历](#pit-快照遍历) |
@@ -198,6 +207,10 @@ $page = app(\Lowell\EsQueryBuilder\Query\QueryBuilder::class)
 
 return ['items' => $page->items(), 'next' => $page->nextPageUrl()];
 ```
+
+`simplePaginate($perPage, $page, $columns)` 返回 Laravel `Paginator`。用 `hasMorePages()`、`nextPageUrl()` 判断能否继续。它设置 `track_total_hits=false`，仅接受页码，不读写结果缓存。`paginate()` 的总数和记录分别请求，持续写入时可能来自不同刷新时刻。分页在构建器副本上调用查询和结果处理钩子，跨页统计请使用共享观察器。
+
+页码模式下，`paginate()` 的 `total()` 保留全部匹配数，`lastPage()` 和自动链接只覆盖可读页。窗口为 5、每页 2 条时，默认只链接到第 2 页，直接请求第 3 页抛错。设置 `throw_exceptions=false` 后，第 3 页最多返回 1 条，第 4 页返回空页并保留页码 4。`simplePaginate()` 同样遵守窗口边界。需要读完整个结果集时请改用游标或 PIT。
 
 `cursorPaginate()` 和 `SearchAfterIterator` 预读 1 条。当分页边界两侧的排序值完全相同时会抛出异常，避免下一页静默漏读。页大小等于窗口时通过两次搜索完成探测，因此窗口至少为 2。游标分页保留总数，使用独立计数请求。没有 PIT 时，并发修改仍可能改变顺序和总数。
 
@@ -300,6 +313,8 @@ $query = new QueryBuilder($client, 'products', [
             'max_depth' => 12,
             'max_nested' => 20,
             'max_clauses' => 200,
+            'max_terms_values' => 10000,
+            'max_total_terms_values' => 30000,
             'max_dsl_bytes' => 65536,
         ],
     ],
@@ -309,6 +324,8 @@ $query = new QueryBuilder($client, 'products', [
 - `enabled` 默认开启，可用 `ES_DSL_OPTIMIZE=false` 关闭改写。`remove_empty_clauses`、`deduplicate_filters`、`simplify_bool` 可独立关闭。默认不会合并多个 nested。
 - `merge_exact_terms` 默认关闭。显式开启 `ES_DSL_MERGE_EXACT_TERMS=true` 后，仅在无评分上下文将整组同字段、只需命中一次的简单 `should.term` 合并为 `terms`。需要权重、复杂选项、多个命中或评分时保留原条件。启用前请核对索引 `index.max_terms_count`。
 - `complexity.enabled` 独立控制限制。`ES_DSL_MAX_DEPTH`、`ES_DSL_MAX_NESTED`、`ES_DSL_MAX_CLAUSES` 和 `ES_DSL_MAX_BYTES` 默认留空，此时普通执行跳过复杂度统计。阈值可为非负整数，0 表示不允许该项，超过阈值时 `ES_DSL_LIMIT_MODE=warn` 记录告警，`throw` 在查询前抛出 `InvalidArgumentException`。即使关闭优化或设置 `throw_exceptions=false`，已启用的拦截仍生效。
+
+- `max_terms_values`（`ES_DSL_MAX_TERMS_VALUES`）限制单个显式 `terms` 列表的长度，`max_total_terms_values`（`ES_DSL_MAX_TOTAL_TERMS_VALUES`）限制所有列表的候选总数。二者默认留空。`queryStats()` 的 `max_terms_values` 和 `terms_values` 分别提供这两个统计值。合并产生的列表也参与检查，重复值按实际发送的数量计算。查询外的聚合和 terms lookup 的远端值不计入。
 
 ## 高级查询与版本能力
 
@@ -535,7 +552,8 @@ $deleted = $docs->deleteByQuery($alias, $query, $options);
 
 两个变量默认均不设置。单次调用的 `['refresh' => false]` 等选项优先。手动构造可传 `new DocumentManager($client, defaultRefresh: 'wait_for', defaultByQueryRefresh: true)` 或 `new BulkManager($client, defaultRefresh: true)`。关闭自动刷新时，`wait_for` 可能持续阻塞，建议使用 `true`，或批后通过本包的 `IndexManager::refresh()` 统一刷新并再次失效缓存。
 
-- `get()`、`paginate()` 与 `cursorPaginate()` 共享锁和回源机制。Redis 使用原子递增的版本号，取得锁后复查缓存，等待耗尽时直接查 ES 且不覆盖持锁者的数据。默认最多等待 3 轮，初始 200 毫秒，逐轮翻倍，单轮上限 1 秒。可配置 `ES_CACHE_RETRY_MAX`、`ES_CACHE_RETRY_DELAY`（微秒）。
+- `get()`、`paginate()` 与 `cursorPaginate()` 共用缓存策略。`short` / `hot` 为 60 秒，`medium` 为 300 秒，`long` / `cold` 为 3600 秒。`custom` 使用 `cacheTTL()` 指定的秒数。默认策略下简单查询使用基准 TTL 的 6 倍，复杂查询用基准 TTL。有效 TTL 已纳入第 5 版缓存键，旧键按原 TTL 过期。
+- 单独淘汰索引版本键后，首次读取或失效都会生成新的随机版本。Redis 通过 Lua 原子初始化和递增，其他支持锁的存储在锁内复查版本。结果缓存取得锁后复查，等待耗尽时直接查 ES 且不覆盖持锁者的数据。默认最多等待 3 轮，初始 200 毫秒，逐轮翻倍，单轮上限 1 秒。可配置 `ES_CACHE_RETRY_MAX`、`ES_CACHE_RETRY_DELAY`（微秒）。
 - 多进程部署建议使用同一 Redis 缓存和锁连接。缓存驱动不支持锁、版本读取失败或缓存不可用时直接查询 ES。缓存写入失败不会重放搜索。写入期间若缓存失效失败，会尝试记录告警，恢复后应主动调用 `clearIndexCache()`。搜索超时、分片失败和部分响应会报错，不写入缓存。
 - 写入后管理器会清理进程内 mapping 并更新 Laravel 查询缓存版本。别名查询还会跟踪 mapping 返回的物理索引版本。需要立即通过搜索读到结果时，单条和批量写入可用 [`refresh=wait_for`](https://www.elastic.co/docs/reference/elasticsearch/rest-apis/refresh-parameter)，或在整批导入后调用 `$indices->refresh($index)`。
 - 按条件写入和刷新通过索引元数据解析别名。缺少元数据读取权限时只能保证请求名失效。使用原生客户端、跳过 mapping 加载或在包外切换别名时，请对相关名称调用 `QueryBuilder::clearIndexCache($name)` 和 `QueryBuilder::clearMappingCache($name)`。常驻进程在其他进程切换映射后也要重新加载 mapping。
@@ -610,6 +628,8 @@ $client->info();
 
 请求事件还包括最后一次 HTTP 状态 `status`、发送次数 `attempts`、实际重试次数 `retries`、最近一次重试原因 `retry_reason`、探测次数 `probes`、探测失败数 `failed_probes` 和 `budget_exhausted`。例如 `outcome=success` 且 `retry_reason=timeout` 表示超时后恢复。统计 ES 调用量时只计 `request`，缓存命中无需再发搜索请求。
 
+Bulk 每个请求按响应项统计 `bulk_succeeded`、`bulk_failed` 和 `bulk_failure_types`（按固定故障类别汇总）。删除缺失文档的子项 404 会计入 `not_found`，即使 HTTP 状态为 200 且顶层 `errors=false`。部分失败标为 `partial`，全部失败标为 `failure`。响应丢失或条目无法解析时不推算计数。
+
 ### 故障处理
 
 - `error_type` 区分 `connection`、`timeout`、`tls`、`authentication`、`authorization`、`rate_limited`、`conflict` 等。401 和 403 应检查凭据与权限。429 应降低并发，按业务幂等性决定是否退避后重试。
@@ -656,9 +676,12 @@ composer test:unit
 # 测试其他集群版本时，在独立测试副本中执行 composer require "elasticsearch/elasticsearch:8.19.*" -W 等
 composer test:integration              # Docker ES @9200
 php scripts/check-redis-concurrency.php # 需 ext-redis、独立测试 Redis、ES_TEST_REDIS_HOST，可指定 ES_TEST_REDIS_PORT
+php scripts/benchmark-queries.php 150   # 每个场景采样 150 次，使用独立测试集群
 composer test:e2e                      # MySQL(13306) 灌数 → ES → 查询构建器全链路
 php scripts/probe-pagination.php       # 使用上一步的测试数据核对页码和游标遍历
 ```
+
+性能脚本使用进程环境变量 `ES_INTEGRATION=1`、`ES_HOSTS`、`ES_PASSWORD`，可选 `ES_USERNAME`。它创建临时索引和 100 条记录，结束后删除索引。每个场景预热 10 次，复用客户端，每次新建构建器读取同样的前 10 条。输出逻辑请求次数、P50/P95 耗时、PHP 峰值增量及回收后的内存差。缓存场景使用进程内 ArrayStore，多进程竞争请单独运行 Redis 脚本。比较前后版本时保持环境和样本数一致。
 
 `RequestResilienceTest` 需要 PHP CLI、`ext-curl`、允许启动子进程和监听本机临时端口，`ES_HOSTS` 请指定单个测试节点。测试代理先收到真实 ES 响应，再延迟向客户端返回，用于验证超时、故障切换和写入次数。401 与 429 由代理模拟，失败分片由真实集群上两个字段类型不同的测试索引触发。
 

@@ -14,10 +14,20 @@ final class ResultPaginator extends LengthAwarePaginator
 
     private ?bool $canAdvance = null;
 
-    public function __construct($items, $total, $perPage, $currentPage = null, array $options = [])
-    {
+    public function __construct(
+        $items,
+        $total,
+        $perPage,
+        $currentPage = null,
+        array $options = [],
+        private readonly ?int $maxPage = null,
+    ) {
         unset($options['query']['page'], $options['query']['last_sort'], $options['query']['scroll_token']);
         parent::__construct($items, $total, $perPage, $currentPage, $options);
+        // total 仍然是全部命中数。Laravel 的数字链接和末页链接只覆盖可读取的窗口。
+        if ($maxPage !== null) {
+            $this->lastPage = min($this->lastPage, $maxPage);
+        }
     }
 
     /** @internal */
@@ -47,6 +57,9 @@ final class ResultPaginator extends LengthAwarePaginator
 
     public function url($page)
     {
+        if ($this->maxPage !== null && $page > $this->maxPage) {
+            return null;
+        }
         if ($this->canAdvance !== null && (!$this->canAdvance || $page !== $this->currentPage() + 1)) {
             return null;
         }

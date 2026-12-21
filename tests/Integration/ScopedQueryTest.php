@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Lowell\EsQueryBuilder\Tests\Integration;
 
+use Illuminate\Support\Facades\Cache;
 use Lowell\EsQueryBuilder\Contracts\EsClientInterface;
 use Lowell\EsQueryBuilder\Document\DocumentManager;
 use Lowell\EsQueryBuilder\Index\AliasManager;
@@ -137,6 +138,29 @@ final class ScopedQueryTest extends TestCase
             ->update($this->index->name(), 1, ['status' => 3], ['refresh' => true]);
         $this->assertSame(3, $read('a'));
         $this->assertSame(3, $read('b'));
+    }
+
+    public function test_evicting_only_the_physical_version_does_not_resurrect_cached_alias_results(): void
+    {
+        $index = $this->index->name();
+        $alias = $index . '_cached';
+        $this->app->make(AliasManager::class)->add($alias, $index);
+        Cache::forget('es_index_cache_version:' . $index);
+        $query = (new QueryBuilder($this->client, $alias))->withCache()->where('id', 1);
+        $read = fn () => [
+            $query->get()->first()['status'],
+            $query->paginate(1, 1)->items()[0]['status'],
+        ];
+        $this->assertSame([1, 1], $read());
+        $this->app->make(DocumentManager::class)->update($index, 1, ['status' => 2], ['refresh' => true]);
+        $this->assertSame([2, 2], $read());
+        $this->client->raw()->update([
+            'index' => $index, 'id' => '1', 'refresh' => true,
+            'body' => ['doc' => ['status' => 3]],
+        ]);
+        $this->assertSame([2, 2], $read());
+        $this->assertTrue(Cache::forget('es_index_cache_version:' . $index));
+        $this->assertSame([3, 3], $read());
     }
 
     public function test_effective_scope_is_shared_by_find_results_and_page_totals(): void

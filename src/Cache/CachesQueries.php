@@ -82,7 +82,7 @@ trait CachesQueries
                 $this->getPaginateCacheKey($page, $perPage), signal: $this->cacheSignal(...), cache: $this->activeCache,
             );
             return $cache->remember(
-                $this->cacheTTL,
+                $this->cacheSnapshot['ttl'],
                 $this->determineLockTTL(),
                 fn () => [$load(), false],
                 fn () => $cache->retry(null, $this->config['cache_retry_max'], $this->config['cache_retry_delay'])
@@ -124,6 +124,10 @@ trait CachesQueries
 
     private function withCacheSnapshot(array $requests, callable $callback, callable $fallback): mixed
     {
+        if ($this->health === false) {
+            return $fallback();
+        }
+
         $identity = $this->resultCacheIdentity();
         if ($identity === null) {
             return $fallback();
@@ -163,7 +167,7 @@ trait CachesQueries
         $fullKey = $this->canSliceFullResult($params) ? $this->generateFullResultCacheKey() : null;
         $cache = new QueryCacheManager($cacheKey, $fullKey, $this->cacheSignal(...), $this->activeCache);
         return $cache->remember(
-            $this->determineCacheTTL(),
+            $this->cacheSnapshot['ttl'],
             $this->determineLockTTL(),
             function () use ($params) {
                 $response = $this->searchResponse($params);
@@ -236,8 +240,9 @@ trait CachesQueries
     private function cacheKeyData(array $requests, ?string $identity = null): array
     {
         $data = [
-            // 旧条目可能缺少脚本字段或包含被用户聚合污染的分页总数。
-            'schema' => 4,
+            // 不同有效期不能共享同一条目，避免短时策略读到尚未过期的长时缓存。
+            'schema' => 5,
+            'ttl' => $this->determineCacheTTL(),
             'result_policy' => $identity ?? $this->resultCacheIdentity(),
             'scope' => $this->cacheScopeKey(),
             'index' => $this->index,
@@ -349,7 +354,7 @@ trait CachesQueries
     protected function determineLockTTL()
     {
         //基于缓存TTL的倍数（确保查询完成前锁不过期）
-        $baseTtl = $this->determineCacheTTL();
+        $baseTtl = $this->cacheSnapshot['ttl'] ?? $this->determineCacheTTL();
         $factor = (float) ($this->config['lock_ttl_factor'] ?? 1.5);
         $lockTtl = (int) ($baseTtl * ($factor > 0 ? $factor : 1.5));
 

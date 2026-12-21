@@ -6,6 +6,7 @@ namespace Lowell\EsQueryBuilder\Tests\Unit;
 
 use Illuminate\Cache\ArrayStore;
 use Illuminate\Cache\Repository;
+use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\Cache;
 use Lowell\EsQueryBuilder\Query\QueryBuilder;
 use Lowell\EsQueryBuilder\Tests\Support\FakeEsClient;
@@ -170,13 +171,128 @@ final class CacheConsistencyTest extends TestCase
         $this->assertSame(['search', 'count', 'search'], array_column($client->calls, 'method'));
     }
 
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function test_version_eviction_does_not_revive_results_even_if_a_write_arrives_first(bool $writeFirst): void
+    {
+        $query = $this->query($client = $this->source());
+        $version = 'es_index_cache_version:catalog';
+        if ($writeFirst) {
+            QueryBuilder::clearIndexCache('catalog');
+        }
+        $read = fn () => [
+            $query->get()->first()['_id'],
+            (clone $query)->cacheFullResult()->take(10)->get()->first()['_id'],
+            $query->paginate(5, 1)->items()[0]['_id'],
+        ];
+        $this->assertSame(['1', '1', '1'], $read());
+        $initial = Cache::get($version);
+        $client->id = '2';
+        QueryBuilder::clearIndexCache('catalog');
+        Cache::forget($version);
+        if ($writeFirst) {
+            QueryBuilder::clearIndexCache('catalog');
+        }
+        $this->assertSame(['2', '2', '2'], $read());
+        $this->assertNotSame($initial, Cache::get($version));
+        $client->id = '3';
+        $this->assertSame(['2', '2', '2'], $read());
+    }
+
+    public function test_version_seed_rechecks_after_acquiring_the_invalidation_lock(): void
+    {
+        $store = new class extends ArrayStore {
+            public function lock($name, $seconds = 0, $owner = null)
+            {
+                if ($name === 'lock:es_index_cache_version:catalog') {
+                    // 另一个写入者在首次读取和取得锁之间已完成失效。
+                    $this->forever('es_index_cache_version:catalog', 123);
+                }
+                return parent::lock($name, $seconds, $owner);
+            }
+        };
+        Cache::swap(new Repository($store));
+        $query = $this->query($this->source());
+        $first = $query->key();
+        $this->assertSame(123, Cache::get('es_index_cache_version:catalog'));
+        $this->assertSame($first, $query->key());
+    }
+
+    #[TestWith(['lock'])]
+    #[TestWith(['write'])]
+    #[TestWith(['corrupt'])]
+    public function test_an_unavailable_version_cannot_be_used_to_read_or_publish_results(string $fault): void
+    {
+        $store = new class extends ArrayStore {
+            public bool $reject = false;
+
+            public function forever($key, $value)
+            {
+                return !$this->reject && parent::forever($key, $value);
+            }
+        };
+        Cache::swap(new Repository($store));
+        $key = 'es_index_cache_version:catalog';
+        $store->reject = $fault === 'write';
+        $owner = Cache::lock('lock:' . $key, 30);
+        if ($fault === 'lock') {
+            $this->assertTrue($owner->get());
+        } elseif ($fault === 'corrupt') {
+            Cache::forever($key, 'bad-version');
+        }
+        $query = $this->query($client = $this->source());
+        foreach (['1', '2'] as $id) {
+            $client->id = $id;
+            $this->assertSame($id, $query->get()->first()['_id']);
+            $this->assertSame($id, $query->paginate(5, 1)->items()[0]['_id']);
+        }
+        $this->assertSame(['search', 'count', 'search', 'search', 'count', 'search'], array_column($client->calls, 'method'));
+        if ($fault === 'lock') {
+            $this->assertTrue($owner->release());
+        }
+    }
+
+    #[TestWith(['short', 900, 60])]
+    #[TestWith(['long', 30, 3600])]
+    #[TestWith(['default', 20, 120])]
+    #[TestWith(['custom', 37, 37])]
+    public function test_pages_and_searches_expire_at_the_same_strategy_boundary(string $strategy, int $base, int $ttl): void
+    {
+        $start = Carbon::now()->startOfSecond();
+        Carbon::setTestNow($start);
+        try {
+            $query = $this->query($client = $this->source())->cacheTTL($base)->cacheStrategy($strategy);
+            $read = fn () => [$query->get()->first()['_id'], $query->paginate(5, 1)->items()[0]['_id']];
+            $this->assertSame(['1', '1'], $read());
+            $client->id = '2';
+            Carbon::setTestNow($start->copy()->addSeconds($ttl - 1));
+            $this->assertSame(['1', '1'], $read());
+            Carbon::setTestNow($start->copy()->addSeconds($ttl));
+            $this->assertSame(['2', '2'], $read());
+        } finally {
+            Carbon::setTestNow();
+        }
+    }
+
+    public function test_switching_to_short_ttl_cannot_reuse_long_lived_rows(): void
+    {
+        $query = $this->query($client = $this->source())->cacheStrategy('long');
+        $read = fn () => [$query->get()->first()['_id'], $query->paginate(5, 1)->items()[0]['_id']];
+        $this->assertSame(['1', '1'], $read());
+        $client->id = '2';
+        $query->cacheStrategy('short');
+        $this->assertSame(['2', '2'], $read());
+    }
+
     public function test_recheck_after_lock_avoids_a_second_search(): void
     {
         $store = new class extends ArrayStore {
             public function lock($name, $seconds = 0, $owner = null)
             {
                 // 前一个持有者在当前请求首次读空之后已经完成回填。
-                $this->put(substr($name, strlen('lock:')), collect([['_id' => 'new']]), 60);
+                if (!str_starts_with($name, 'lock:es_index_cache_version:')) {
+                    $this->put(substr($name, strlen('lock:')), collect([['_id' => 'new']]), 60);
+                }
                 return parent::lock($name, $seconds, $owner);
             }
         };

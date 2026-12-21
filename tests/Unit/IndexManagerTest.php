@@ -18,6 +18,7 @@ final class IndexManagerTest extends TestCase
 {
     public function test_create_omits_empty_body_and_serializes_empty_alias_options_as_an_object(): void
     {
+        $this->seedIndexVersions('catalog');
         $client = $this->createMock(IndexClientInterface::class);
         $requests = [];
         $client->expects($this->exactly(2))->method('createIndex')->willReturnCallback(
@@ -58,12 +59,14 @@ final class IndexManagerTest extends TestCase
         $this->assertSame(['products' => ['mappings' => []]], $manager->getMapping('products'));
         $this->assertSame(['products' => ['settings' => []]], $manager->getSettings('products'));
         $this->assertNull(Cache::get('es_index_cache_version:products'));
+        $this->seedIndexVersions('products');
         $this->assertSame(['_shards' => ['failed' => 0]], $manager->refresh('products'));
         $this->assertSame(1, Cache::get('es_index_cache_version:products'));
     }
 
     public function test_configuration_and_delete_invalidate_index_and_associated_aliases(): void
     {
+        $this->seedIndexVersions('products', 'catalog', 'writer');
         $client = $this->createMock(IndexClientInterface::class);
         $client->expects($this->exactly(3))->method('getAlias')->with(['index' => 'products'])->willReturn([
             'products' => ['aliases' => ['catalog' => [], 'writer' => ['is_write_index' => true]]],

@@ -4,6 +4,7 @@ namespace Lowell\EsQueryBuilder\Pagination;
 
 use Generator;
 use Illuminate\Pagination\LengthAwarePaginator;
+use Illuminate\Pagination\Paginator;
 use Illuminate\Support\Collection;
 use InvalidArgumentException;
 use Lowell\EsQueryBuilder\Advanced\PointInTime;
@@ -136,20 +137,76 @@ trait PaginatesQueries
             }
             return $this->scrollPaginate($size);
         }
-        return $this->paginateRequest($size, null, ['*'], true);
+        return (clone $this)->paginateRequest($size, null, ['*'], true);
     }
 
     public function paginate(int $perPage = 15, $page = null, $columns = ['*'])
     {
-        return $this->paginateRequest($perPage, $page, $columns, false);
+        return (clone $this)->paginateRequest($perPage, $page, $columns, false);
+    }
+
+    /** 页码分页只执行一次搜索，在窗口内多取一条判断是否还有下一页，不读写普通分页缓存。 */
+    public function simplePaginate(int $perPage = 15, $page = null, $columns = ['*']): Paginator
+    {
+        $context = PaginationContext::resolve($this->config['pagination_context'] ?? null);
+        $page = SearchAfterPaginator::positiveInt($page ?? $context->input('page', 1), 'page');
+        if ($this->searchAfter !== null || $context->has('last_sort') || $context->has('scroll_token')) {
+            throw new InvalidArgumentException('simplePaginate does not accept search_after or Scroll cursors.');
+        }
+        [$size, $maxPage] = $this->pageWindow($page, $perPage, false);
+        if ($size === 0) {
+            return new SimpleResultPaginator(new Collection(), $perPage, $page, $context, $maxPage);
+        }
+        try {
+            $query = (clone $this)->skip(($page - 1) * $perPage)->take($size + (int) ($page < $maxPage));
+            if ($columns !== ['*']) {
+                $query->select($columns);
+            }
+            $params = $query->buildParams();
+            $query->assertOffsetParams($params);
+            unset($params['track_total_hits']);
+            $params['body']['track_total_hits'] = false;
+            $params = $query->finalizeParams($params);
+            $query->logQuery($params);
+            $response = $query->searchResponse($params);
+            // 预读记录属于下一页。先按原始命中截断，避免子类过滤记录后重复交付预读行。
+            $more = $page < $maxPage && count($response['hits']['hits']) > $perPage;
+            if ($more) {
+                $response['hits']['hits'] = array_slice($response['hits']['hits'], 0, $perPage);
+            }
+            $items = $query->processResults($response);
+        } catch (InvalidArgumentException $e) {
+            throw $e;
+        } catch (Throwable $e) {
+            if ($this->config['throw_exceptions'] || $e instanceof \UnexpectedValueException) {
+                throw new RuntimeException("ES Simple Paginate failed: {$e->getMessage()}", 500, $e);
+            }
+            $this->queryFailure('query.paginate', $e);
+            return new SimpleResultPaginator(new Collection(), $perPage, $page, $context, $maxPage);
+        }
+        return (new SimpleResultPaginator($items, $perPage, $page, $context, $maxPage))->hasMorePagesWhen($more);
+    }
+
+    /** @return array{int, ?int} */
+    private function pageWindow(int $page, int $perPage, bool $cursor): array
+    {
+        $window = SearchAfterPaginator::window(
+            $page, $perPage, $cursor, $this->maxResultWindow(), $this->config['throw_exceptions'],
+        );
+        if ($window[0] !== $perPage) {
+            $this->queryLog('warning', 'ES pagination limited by max_result_window');
+            Telemetry::forClient($this->client)->signal('query.paginate', 'clamped');
+        }
+        return $window;
     }
 
     /** 从第一页启用游标模式，仅提供下一页链接。 */
     public function cursorPaginate(int $perPage = 15, $page = null, $columns = ['*']): LengthAwarePaginator
     {
-        return $this->paginateRequest($perPage, $page, $columns, false, true);
+        return (clone $this)->paginateRequest($perPage, $page, $columns, false, true);
     }
 
+    /** 在副本上设置临时窗口和投影，避免挂起请求在恢复前受到其他分页调用的影响。 */
     private function paginateRequest(
         int $perPage,
         mixed $page,
@@ -160,7 +217,6 @@ trait PaginatesQueries
         $context = PaginationContext::resolve($this->config['pagination_context'] ?? null);
         $page = SearchAfterPaginator::positiveInt($page ?? $context->input('page', 1), 'page');
         SearchAfterPaginator::positiveInt($perPage, 'perPage');
-        $previous = [$this->select, $this->fieldAliases, $this->searchAfter, $this->limit, $this->cursorPage];
         $scroll = false;
         try {
             if ($columns !== ['*']) {
@@ -190,19 +246,18 @@ trait PaginatesQueries
                     $knownTotal = ['params' => $count, 'total' => $total];
                 }
             }
-            $window = SearchAfterPaginator::window(
-                $page,
-                $perPage,
-                $this->cursorPage,
-                $this->maxResultWindow(),
-                $this->config['throw_exceptions'],
-            );
-            if ($window !== [$page, $perPage]) {
-                $this->queryLog('warning', 'ES pagination limited by max_result_window');
-                Telemetry::forClient($this->client)->signal('query.paginate', 'clamped');
-                [$page, $perPage] = $window;
+            [$size, $maxPage] = $this->pageWindow($page, $perPage, $this->cursorPage);
+            if ($size === 0) {
+                // 只需要总数。保持请求页码，不回退到最后一页或重用该页的缓存。
+                return SearchAfterPaginator::make(
+                    new Collection(), $total ?? $this->queryTotal(), $perPage, $page, null,
+                    context: $context, maxPage: $maxPage,
+                );
             }
-            $this->take($perPage);
+            if ($this->cursorPage) {
+                $perPage = $size;
+            }
+            $this->take($size);
 
             [$items, $total] = $this->pageData(
                 $page,
@@ -224,7 +279,7 @@ trait PaginatesQueries
                 $items = $items->take($perPage);
             }
             return SearchAfterPaginator::make(
-                $items, $total, $perPage, $page, $this->getLastSortValue($items), $canAdvance, $context,
+                $items, $total, $perPage, $page, $this->getLastSortValue($items), $canAdvance, $context, $maxPage,
             );
         } catch (InvalidArgumentException $e) {
             // 调用方写错了查询，不属于「ES 不可达」的降级范围；吞掉等于又回到静默出错
@@ -234,9 +289,9 @@ trait PaginatesQueries
                 throw new RuntimeException("ES Paginate failed: {$e->getMessage()}", 500, $e);
             }
             $this->queryFailure('query.paginate', $e);
-            return new LengthAwarePaginator([], 0, $perPage, $page, $context->options());
-        } finally {
-            [$this->select, $this->fieldAliases, $this->searchAfter, $this->limit, $this->cursorPage] = $previous;
+            return SearchAfterPaginator::make(
+                new Collection(), 0, $perPage, $page, null, context: $context, maxPage: $maxPage ?? null,
+            );
         }
     }
 
@@ -246,6 +301,7 @@ trait PaginatesQueries
         $count = $this->preparedParams(true);
         $params = $this->preparedParams();
         if (!$this->cursorPage) {
+            $this->assertOffsetParams($params);
             $params['from'] = ($page - 1) * $perPage;
         } else {
             if (empty($params['body']['sort'])) {
@@ -259,6 +315,15 @@ trait PaginatesQueries
             $params['size'] = SearchAfterPage::requestSize($perPage, $this->maxResultWindow());
         }
         return ['search' => $params, 'count' => $count];
+    }
+
+    private function assertOffsetParams(array $params): void
+    {
+        if (($params['from'] ?? 0) !== $this->offset || ($params['size'] ?? 0) !== $this->limit
+            || isset($params['scroll']) || isset($params['search_after'])
+            || array_intersect(['size', 'from', 'search_after'], array_keys($params['body']))) {
+            throw new InvalidArgumentException('Cannot override cursor, from or size during offset pagination.');
+        }
     }
 
     private function readCursorPage(array $params, int $perPage): Collection

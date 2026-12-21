@@ -4,11 +4,14 @@ declare(strict_types=1);
 
 namespace Lowell\EsQueryBuilder\Tests\Unit;
 
+use Fiber;
+use Illuminate\Pagination\Paginator;
 use InvalidArgumentException;
 use Lowell\EsQueryBuilder\Contracts\CapabilitiesInterface;
 use Lowell\EsQueryBuilder\Contracts\EsClientInterface;
 use Lowell\EsQueryBuilder\Contracts\PointInTimeClientInterface;
 use Lowell\EsQueryBuilder\Iterators\SearchAfterIterator;
+use Lowell\EsQueryBuilder\Pagination\PaginationContext;
 use Lowell\EsQueryBuilder\Query\QueryBuilder;
 use Lowell\EsQueryBuilder\Tests\Support\FakeEsClient;
 use Lowell\EsQueryBuilder\Tests\TestCase;
@@ -74,6 +77,186 @@ final class DeepPaginationTest extends TestCase
         $this->assertSame(['1', '2'], array_column($query->paginate(2)->items(), '_id'));
         $this->assertSame(5, $query->getLimit());
         $this->assertSame(['label'], $client->calls[3]['params']['_source']);
+    }
+
+    #[TestWith([true, 2, ['3', '4']])]
+    #[TestWith([false, 3, ['5']])]
+    public function test_only_reachable_offset_pages_are_linked(bool $strict, int $last, array $ids): void
+    {
+        $client = $this->client();
+        $query = $this->query($client, ['max_result_window' => 5, 'throw_exceptions' => $strict])->withCache();
+        $page = $query->paginate(2, $last);
+        $this->assertSame(16, $page->total());
+        $this->assertSame($last, $page->lastPage());
+        $this->assertSame($ids, array_column($page->items(), '_id'));
+        $this->assertFalse($page->hasMorePages());
+        $this->assertNull($page->nextPageUrl());
+        $this->assertNull($page->url($last + 1));
+        $this->assertSame($page->url($last), $page->toArray()['last_page_url']);
+        $this->assertStringNotContainsString('page=' . ($last + 1), $page->toJson());
+        $this->assertSame($page->items(), $query->paginate(2, $last)->items());
+        $this->assertSame(['count', 'search'], array_column($client->calls, 'method'));
+        $this->assertSame(count($ids), $client->calls[1]['params']['size']);
+        $simple = $query->simplePaginate(2, $last);
+        $this->assertSame($page->items(), $simple->items());
+        $this->assertNull($simple->nextPageUrl());
+        $this->assertSame(count($ids), $client->calls[2]['params']['size']);
+    }
+
+    public function test_offset_pages_fully_beyond_the_window_do_not_load_or_repeat_hits(): void
+    {
+        $query = $this->query($client = $this->client(), ['max_result_window' => 2, 'throw_exceptions' => false]);
+        $this->assertNull($query->paginate(1, 2)->nextPageUrl());
+        $client->calls = [];
+        foreach ([3, PHP_INT_MAX] as $number) {
+            foreach ([$query->paginate(1, $number), $query->simplePaginate(1, $number)] as $page) {
+                $this->assertSame($number, $page->currentPage());
+                $this->assertSame([], $page->items());
+                $this->assertNull($page->nextPageUrl());
+                if ($number > 3) {
+                    $this->assertNull($page->previousPageUrl());
+                }
+            }
+        }
+        $this->assertSame(['count', 'count'], array_column($client->calls, 'method'));
+        foreach ([$query->paginate(5, 1), $query->simplePaginate(5, 1)] as $page) {
+            $this->assertSame(['1', '2'], array_column($page->items(), '_id'));
+            $this->assertNull($page->nextPageUrl());
+        }
+    }
+
+    public function test_simple_pagination_uses_one_search_per_page_even_when_cache_is_enabled(): void
+    {
+        $context = new PaginationContext('/products', ['tag' => 'x', 'last_sort' => '[1]'], ['page' => '2']);
+        $query = $this->query($client = $this->client(), ['pagination_context' => $context])
+            ->withCache()->orderBy('id')->skip(1)->take(2)->select('label');
+        $query->paginate(3, 2);
+        $client->calls = [];
+        for ($i = 0; $i < 2; $i++) {
+            $page = $query->simplePaginate(3, null, ['title as name']);
+            $page->appends(['scroll_token' => 'old', 'last_sort' => '[1]']);
+            $this->assertInstanceOf(Paginator::class, $page);
+            $this->assertSame(['4', '5', '6'], array_column($page->items(), '_id'));
+            $this->assertArrayNotHasKey('total', $page->toArray());
+            $this->assertSame('/products?tag=x&page=3', $page->nextPageUrl());
+            $this->assertSame('/products?tag=x&page=1', $page->previousPageUrl());
+            $params = $client->calls[$i]['params'];
+            $this->assertSame(3, $params['from']);
+            $this->assertSame(4, $params['size']);
+            $this->assertSame(['title'], $params['_source']);
+            $this->assertFalse($params['body']['track_total_hits']);
+        }
+        $this->assertSame(['search', 'search'], array_column($client->calls, 'method'));
+        $this->assertSame(['2', '3'], $query->get()->pluck('_id')->all());
+        $this->assertSame(['label'], $client->calls[2]['params']['_source']);
+        $this->assertArrayNotHasKey('track_total_hits', $client->calls[2]['params']['body']);
+        $this->assertNull($query->simplePaginate(8, 2)->nextPageUrl());
+    }
+
+    public function test_simple_pagination_rejects_conflicting_cursors_and_invalid_pages_before_search(): void
+    {
+        $client = $this->client();
+        foreach ([
+            fn ($q) => $q->simplePaginate(0),
+            fn ($q) => $q->simplePaginate(2, 0),
+            fn ($q) => $q->orderBy('id')->searchAfter([1])->simplePaginate(2),
+            fn ($q) => $q->simplePaginate(2, ['bad']),
+        ] as $read) {
+            try {
+                $read($this->query($client, ['throw_exceptions' => false]));
+                $this->fail('Invalid simple pagination input accepted.');
+            } catch (InvalidArgumentException) {
+                $this->assertSame([], $client->calls);
+            }
+        }
+        foreach (['last_sort', 'scroll_token'] as $param) {
+            request()->replace([$param => '[1]']);
+            try {
+                $this->query($client)->simplePaginate(2);
+                $this->fail('Unexpected request cursor accepted.');
+            } catch (InvalidArgumentException) {
+                $this->assertSame([], $client->calls);
+            }
+        }
+    }
+
+    public function test_simple_pagination_applies_scopes_and_does_not_expose_lookahead_rows_to_a_filter(): void
+    {
+        $client = new FakeEsClient(searchResponse: ['hits' => ['hits' => [
+            ['_id' => '1'], ['_id' => '2'], ['_id' => '3'],
+        ]]]);
+        $query = new class($client, 'items', ['skip_bootstrap' => true]) extends QueryBuilder {
+            protected function buildParams(bool $count = false): array
+            {
+                $params = parent::buildParams($count);
+                $params['body']['post_filter'] = ['term' => ['tenant' => 'shop']];
+                return $params + ['routing' => 'shop', 'track_total_hits' => true];
+            }
+
+            protected function processResults(array $response)
+            {
+                return parent::processResults($response)->reject(fn ($row) => $row['_id'] === '1')->values();
+            }
+        };
+        $page = $query->simplePaginate(2);
+        $this->assertSame(['2'], array_column($page->items(), '_id'));
+        $this->assertTrue($page->hasMorePages());
+        $params = $client->calls[0]['params'];
+        $this->assertSame(['term' => ['tenant' => 'shop']], $params['body']['post_filter']);
+        $this->assertSame('shop', $params['routing']);
+        $this->assertArrayNotHasKey('track_total_hits', $params);
+        $this->assertFalse($params['body']['track_total_hits']);
+    }
+
+    #[TestWith(['paginate'])]
+    #[TestWith(['simplePaginate'])]
+    public function test_offset_pagination_rejects_overridden_windows_before_search(string $method): void
+    {
+        $query = new class($client = $this->client(), 'items', ['skip_bootstrap' => true]) extends QueryBuilder {
+            protected function buildParams(bool $count = false): array
+            {
+                $params = parent::buildParams($count);
+                $params['body']['size'] = 100;
+                return $params;
+            }
+        };
+        $this->expectException(InvalidArgumentException::class);
+        try {
+            $query->{$method}(2);
+        } finally {
+            $this->assertSame([], $client->calls);
+        }
+    }
+
+    public function test_interleaved_paginators_do_not_share_projection_or_page_size(): void
+    {
+        $client = new class([], ['hits' => ['hits' => [['_id' => 'a', '_source' => ['num' => 1]]]]], 1)
+            extends FakeEsClient {
+            public function count(array $params): array
+            {
+                Fiber::suspend();
+                return parent::count($params);
+            }
+        };
+        $query = $this->query($client)->withCache()->select('num as original')->take(7);
+        $first = new Fiber(fn () => $query->paginate(2, 1, ['num as first']));
+        $second = new Fiber(fn () => $query->paginate(3, 1, ['num as second']));
+        $first->start();
+        $second->start();
+        $first->resume();
+        $second->resume();
+        $this->assertSame([1], array_column($first->getReturn()->items(), 'first'));
+        $this->assertSame([1], array_column($second->getReturn()->items(), 'second'));
+        $this->assertSame(7, $query->getLimit());
+        $this->assertSame([1], $query->get()->pluck('original')->all());
+    }
+
+    public function test_simple_pagination_does_not_return_an_incomplete_response_as_a_last_page(): void
+    {
+        $client = new FakeEsClient(searchResponse: ['timed_out' => true, 'hits' => ['hits' => []]]);
+        $this->expectException(RuntimeException::class);
+        $this->expectExceptionMessage('incomplete');
+        $this->query($client, ['throw_exceptions' => false])->simplePaginate(2);
     }
 
     #[TestWith([2])]

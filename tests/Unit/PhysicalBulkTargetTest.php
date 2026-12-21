@@ -81,6 +81,7 @@ final class PhysicalBulkTargetTest extends TestCase
 
     public function test_checks_are_lazy_and_repeat_for_the_final_partial_batch_without_rewriting_routing(): void
     {
+        $this->seedIndexVersions('live');
         $client = $this->client();
         $order = [];
         $client->expects($this->exactly(2))->method('getIndex')->willReturnCallback(
@@ -119,6 +120,7 @@ final class PhysicalBulkTargetTest extends TestCase
 
     public function test_a_new_uuid_stops_the_current_call_only(): void
     {
+        $this->seedIndexVersions('v1');
         $client = $this->client();
         $client->expects($this->exactly(3))->method('getIndex')->willReturn(self::META, self::REBUILT, self::REBUILT);
         $client->expects($this->exactly(2))->method('bulk')->willReturn(self::RESPONSE);
@@ -145,6 +147,7 @@ final class PhysicalBulkTargetTest extends TestCase
 
     public function test_lost_response_invalidates_preflight_aliases_even_when_metadata_becomes_unavailable(): void
     {
+        $this->seedIndexVersions('v1', 'live');
         $client = $this->client();
         $client->expects($this->once())->method('getIndex')->willReturn(self::META);
         $client->expects($this->once())->method('bulk')->willThrowException(new \RuntimeException('response lost'));
@@ -161,6 +164,7 @@ final class PhysicalBulkTargetTest extends TestCase
 
     public function test_redirected_writes_invalidate_every_successful_target_and_abort_later_batches(): void
     {
+        $this->seedIndexVersions('v1', 'live', 'redirected', 'another');
         $client = $this->client();
         $client->expects($this->once())->method('getIndex')->willReturn(self::META);
         $client->expects($this->once())->method('bulk')->willReturn([

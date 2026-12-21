@@ -39,7 +39,7 @@ final class Capabilities implements CapabilitiesInterface
     }
 
     /** @internal 复用同一连接上查询构建器已执行的版本检查。 */
-    public function rememberServerInfo(EsClientInterface $client, array $info): void
+    public function rememberServerInfo(EsClientInterface $client, ?array $info): void
     {
         if ($client === $this->client) {
             $this->serverInfo = $info;

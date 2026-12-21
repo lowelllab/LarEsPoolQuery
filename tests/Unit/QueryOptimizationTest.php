@@ -80,6 +80,7 @@ final class QueryOptimizationTest extends TestCase
     #[TestWith(['count'])]
     #[TestWith(['find'])]
     #[TestWith(['paginate'])]
+    #[TestWith(['simplePaginate'])]
     #[TestWith(['scrollPaginate'])]
     #[TestWith(['pitIterator'])]
     #[TestWith(['aggregate'])]
@@ -119,6 +120,33 @@ final class QueryOptimizationTest extends TestCase
         } finally {
             $this->assertSame([], $client->calls);
         }
+    }
+
+    public function test_terms_limits_apply_after_merging_and_before_cache_and_io(): void
+    {
+        $client = new FakeEsClient();
+        $build = fn (array $limits) => $this->builder($client, [
+            'merge_exact_terms' => true, 'complexity' => ['mode' => 'throw'] + $limits,
+        ])->whereNested('items', static fn ($nested) => $nested
+            ->orWhere('sku', 'term', 'secret')->orWhere('sku', 'term', 'other'), 'filter')
+            ->whereIn('status', [1, 2])->withCache();
+        $query = $build(['max_terms_values' => 2, 'max_total_terms_values' => 4]);
+        $stats = $query->queryStats();
+        $this->assertSame(2, $stats['before']['terms_values']);
+        $this->assertSame(4, $stats['terms_values']);
+        $query->get();
+        foreach (['max_terms_values' => 1, 'max_total_terms_values' => 3] as $name => $limit) {
+            $limited = $build([$name => $limit]);
+            $this->assertCount(1, $limited->queryStats()['warnings']);
+            try {
+                $limited->get();
+                $this->fail('Expected explicit terms limit.');
+            } catch (InvalidArgumentException $error) {
+                $this->assertStringContainsString($name, $error->getMessage());
+                $this->assertStringNotContainsString('secret', $error->getMessage());
+            }
+        }
+        $this->assertSame(['search'], array_column($client->calls, 'method'));
     }
 
     public function test_limits_use_optimized_body_bytes_and_partial_settings_inherit_other_limits(): void

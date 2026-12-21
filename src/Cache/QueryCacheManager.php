@@ -3,8 +3,9 @@
 namespace Lowell\EsQueryBuilder\Cache;
 
 use Closure;
-use Illuminate\Cache\ArrayStore;
 use Illuminate\Cache\RedisStore;
+use Illuminate\Cache\Repository as CacheRepository;
+use Illuminate\Cache\TaggedCache;
 use Illuminate\Contracts\Cache\LockProvider;
 use Illuminate\Contracts\Cache\Repository;
 use Illuminate\Support\Collection;
@@ -35,27 +36,72 @@ final class QueryCacheManager
                 throw new CacheUnavailable('Cache store does not support locks.');
             }
             $version = $cache->get($key);
-            if ($version === null && $store instanceof RedisStore) {
-                self::seedRedisVersion($cache, $key);
-                $version = $cache->get($key);
-            }
-            if ($version === null && !$store instanceof RedisStore) {
-                return 0;
-            }
-            if (filter_var($version, FILTER_VALIDATE_INT, ['options' => ['min_range' => 0]]) === false) {
-                throw new CacheUnavailable('Invalid index cache version.');
-            }
-            return (int) $version;
+            return $version === null
+                ? self::updateVersion($cache, $store, $key, false)
+                : self::parseVersion($version);
         } catch (Throwable $error) {
             // 无法读取版本时，不能以版本 0 查找历史结果。
             throw new CacheUnavailable('Cannot read index cache version.', 0, $error);
         }
     }
 
-    /** Redis 可能单独淘汰版本键。用原子 add 初始化随机起点，避免重新命中历史版本。 */
-    private static function seedRedisVersion(Repository $cache, string $key): void
+    private static function parseVersion(mixed $value): int
     {
-        $cache->add($key, random_int(1, PHP_INT_MAX >> 1), 365 * 86400);
+        if ((!is_int($value) && !is_string($value))
+            || filter_var($value, FILTER_VALIDATE_INT, ['options' => ['min_range' => 0]]) === false) {
+            throw new CacheUnavailable('Invalid index cache version.');
+        }
+        return (int) $value;
+    }
+
+    /** 单独淘汰版本键后，首次读和首次写都必须使用新的随机起点。 */
+    private static function updateVersion(Repository $cache, LockProvider $store, string $key, bool $increment): int
+    {
+        if ($store instanceof RedisStore && ($cache::class === CacheRepository::class || $cache instanceof TaggedCache)) {
+            // 单条脚本封闭 add 和 increment 之间的淘汰窗口。返回十进制字符串，避免 Lua 浮点数截断。
+            // 旧版 phpredis 可能存有序列化的整数。不能递增时重新生成代次，不能沿用旧值。
+            $script = <<<'LUA'
+                local current = redis.call('get', KEYS[1])
+                if current and ARGV[2] == '0' then
+                    return current
+                end
+                if current and type(redis.pcall('incr', KEYS[1])) == 'number' then
+                    return redis.call('get', KEYS[1])
+                end
+                redis.call('setex', KEYS[1], 31536000, ARGV[1])
+                return ARGV[1]
+                LUA;
+            $item = $cache instanceof TaggedCache ? $cache->taggedItemKey($key) : $key;
+            return self::parseVersion($store->connection()->eval(
+                $script, 1, $store->getPrefix() . $item, (string) random_int(1, PHP_INT_MAX >> 1), $increment ? '1' : '0',
+            ));
+        }
+
+        // 并非所有仓库的 add 或 increment 都是原子操作。初始化和写后失效共用锁，锁内重新读取。
+        $lock = $store->lock('lock:' . $key, 10);
+        $deadline = hrtime(true) + 2_000_000_000;
+        while (!$lock->get()) {
+            // 普通读取抢不到初始化锁直接回源。写入保持最多 2 秒等待，兼容没有 now() 的独立宿主。
+            if (!$increment || hrtime(true) >= $deadline) {
+                throw new CacheUnavailable('Cannot acquire cache version lock.');
+            }
+            usleep(20_000);
+        }
+        try {
+            $value = $cache->get($key);
+            if ($value !== null && !$increment) {
+                return self::parseVersion($value);
+            }
+            $version = $value === null ? random_int(1, PHP_INT_MAX >> 1) : self::parseVersion($value) + 1;
+            if (!is_int($version)
+                || (method_exists($lock, 'isOwnedByCurrentProcess') && !$lock->isOwnedByCurrentProcess())
+                || !$cache->forever($key, $version)) {
+                throw new CacheUnavailable('Cache version update failed.');
+            }
+            return $version;
+        } finally {
+            $lock->release();
+        }
     }
 
     public static function invalidate(string $index, string $key, ?Repository $cache = null): void
@@ -63,20 +109,8 @@ final class QueryCacheManager
         try {
             $cache ??= ClientCache::defaultRepository();
             $store = $cache?->getStore();
-            if ($store instanceof RedisStore || $store instanceof ArrayStore) {
-                if ($store instanceof RedisStore) {
-                    self::seedRedisVersion($cache, $key);
-                }
-                if ($cache->increment($key) === false) {
-                    throw new CacheUnavailable('Cache increment failed.');
-                }
-            } elseif ($store instanceof LockProvider) {
-                // 文件驱动的 increment 是读后写，数据库驱动的 increment 要求键已存在。
-                $store->lock('lock:' . $key, 10)->block(2, static function () use ($cache, $key) {
-                    if (!$cache->forever($key, self::version($key, $cache) + 1)) {
-                        throw new CacheUnavailable('Cache version update failed.');
-                    }
-                });
+            if ($store instanceof LockProvider) {
+                self::updateVersion($cache, $store, $key, true);
             }
         } catch (Throwable) {
             // ES 写入可能已成功，缓存或日志故障不能诱发写入重放。

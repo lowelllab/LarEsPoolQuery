@@ -29,6 +29,7 @@ final class BulkManagerTest extends TestCase
 
         $batches = (new BulkManager($client))->executeBatches('live', $operations, chunkSize: 1);
         $this->assertFalse(Cache::has('es_index_cache_version:live'));
+        $this->seedIndexVersions('live');
         foreach ($batches as $batch) {
             $this->assertSame(1, $batch['succeeded']);
             $this->assertSame(1, Cache::get('es_index_cache_version:live'));
@@ -58,6 +59,7 @@ final class BulkManagerTest extends TestCase
 
     public function test_mixed_operations_stream_by_document_and_report_every_result_in_order(): void
     {
+        $this->seedIndexVersions('live', 'v1');
         $items = [
             ['index' => ['_index' => 'v1', '_id' => 'generated', 'status' => 201]],
             ['create' => ['_index' => 'v1', '_id' => '1', 'status' => 409, 'error' => ['type' => 'conflict']]],
@@ -112,6 +114,7 @@ final class BulkManagerTest extends TestCase
     #[TestWith(['upsertMany', 'update', ['doc' => ['price' => 1], 'doc_as_upsert' => true]])]
     public function test_document_helpers_encode_the_same_records(string $method, string $verb, array $source): void
     {
+        $this->seedIndexVersions('products');
         $client = $this->createMock(DocumentClientInterface::class);
         $client->expects($this->once())->method('bulk')->with([
             'index' => 'products',
@@ -195,6 +198,7 @@ final class BulkManagerTest extends TestCase
 
     public function test_transport_failure_stops_the_stream_but_prior_writes_are_already_invalidated(): void
     {
+        $this->seedIndexVersions('live', 'v1');
         $client = $this->createMock(DocumentClientInterface::class);
         $client->expects($this->exactly(2))->method('bulk')->willReturnCallback(function (array $params): array {
             if ($params['body'][0]['delete']['_id'] === '2') {

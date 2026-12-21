@@ -101,8 +101,11 @@ try {
         throw new RuntimeException('Standalone query or cache fallback failed.');
     }
     $page = $query->paginate(1, 2);
+    $simple = $query->simplePaginate(1, 1);
     $first = $query->cursorPaginate(1);
-    if ($page->total() !== 2 || $page->items()[0]['rank'] !== 2 || $first->last_sort !== [1]) {
+    if ($page->total() !== 2 || $page->items()[0]['rank'] !== 2 || $first->last_sort !== [1]
+        || !$simple->hasMorePages() || $simple->toArray()['data'][0]['rank'] !== 1
+        || !str_contains((string) $simple->nextPageUrl(), 'page=2')) {
         throw new RuntimeException('Standalone pagination failed.');
     }
     parse_str((string) parse_url($first->nextPageUrl() ?? '', PHP_URL_QUERY), $params);

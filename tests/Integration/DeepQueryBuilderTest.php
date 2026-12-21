@@ -547,15 +547,18 @@ SQL);
         $this->qb(['max_result_window' => 50])->orderBy('id', 'asc')->paginate(5, 11);
     }
 
-    public function test_deep_pagination_degrades_to_last_servable_page(): void
+    public function test_deep_pagination_preserves_requested_page_without_repeating_rows(): void
     {
         $paginator = $this->qb(['max_result_window' => 50, 'throw_exceptions' => false])
             ->orderBy('id', 'asc')
             ->paginate(5, 11);
 
         $this->assertInstanceOf(LengthAwarePaginator::class, $paginator);
-        $this->assertSame(10, $paginator->currentPage(), '降级后应停在可服务的最后一页，而不是回到第 1 页');
-        $this->assertNotEmpty($paginator->items());
+        $this->assertSame(11, $paginator->currentPage());
+        $this->assertSame(10, $paginator->lastPage());
+        $this->assertSame(self::$total, $paginator->total());
+        $this->assertSame([], $paginator->items());
+        $this->assertNull($paginator->nextPageUrl());
     }
 
     public function test_search_after_iterator_visits_every_row_exactly_once(): void

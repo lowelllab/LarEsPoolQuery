@@ -10,6 +10,7 @@ use Lowell\EsQueryBuilder\Document\BulkManager;
 use Lowell\EsQueryBuilder\Document\DocumentManager;
 use Lowell\EsQueryBuilder\Index\IndexManager;
 use Lowell\EsQueryBuilder\Iterators\SearchAfterIterator;
+use Lowell\EsQueryBuilder\Observability\Telemetry;
 use Lowell\EsQueryBuilder\Query\QueryBuilder;
 use Lowell\EsQueryBuilder\Tests\TestCase;
 
@@ -123,6 +124,40 @@ final class DeepPaginationAndCacheTest extends TestCase
             }
         } while ($url !== null && count($ids) <= 16);
         $this->assertSame(range(1, 16), $ids);
+    }
+
+    public function test_simple_and_counted_pages_stop_at_the_real_index_window(): void
+    {
+        $this->seedIndex(18, ['max_result_window' => 5]);
+        $query = $this->query(['max_result_window' => 5, 'throw_exceptions' => false])
+            ->where('bucket', 'term', 1)->orderBy('num')->select('bucket')->withCache();
+        $operations = [];
+        Telemetry::register($this->app->make(EsClientInterface::class), [
+            'observer' => static function (array $event) use (&$operations) {
+                if ($event['type'] === 'request') {
+                    $operations[] = $event['operation'];
+                }
+            },
+        ]);
+        foreach ([1 => [1, 3], 2 => [5, 7], 3 => [9], 4 => []] as $number => $expected) {
+            $page = $query->simplePaginate(2, $number, ['num as value']);
+            $this->assertSame($expected, array_column($page->items(), 'value'));
+            $this->assertSame($number, $page->currentPage());
+            $this->assertSame($number < 3, $page->hasMorePages());
+        }
+        $this->assertSame(['search', 'search', 'search'], $operations);
+        $this->assertSame([1], $query->take(1)->get()->pluck('bucket')->all());
+        foreach ([3 => [9], 4 => []] as $number => $expected) {
+            $page = $query->paginate(2, $number, ['num']);
+            $this->assertSame($expected, array_column($page->items(), 'num'));
+            $this->assertSame($number, $page->currentPage());
+            $this->assertSame(9, $page->total());
+            $this->assertSame(3, $page->lastPage());
+            $this->assertNull($page->nextPageUrl());
+        }
+        $strict = $this->query(['max_result_window' => 5])->orderBy('num');
+        $this->assertNull($strict->paginate(2, 2)->nextPageUrl());
+        $this->assertNull($strict->simplePaginate(2, 2)->nextPageUrl());
     }
 
     public function test_interleaved_scroll_tokens_stay_bound_to_the_original_snapshot(): void

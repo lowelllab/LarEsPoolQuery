@@ -2,6 +2,7 @@
 
 namespace Lowell\EsQueryBuilder\Tests;
 
+use Illuminate\Support\Facades\Cache;
 use Lowell\EsQueryBuilder\Providers\EsQueryBuilderServiceProvider;
 use Orchestra\Testbench\TestCase as OrchestraTestCase;
 
@@ -59,5 +60,13 @@ abstract class TestCase extends OrchestraTestCase
     {
         return filter_var(getenv('ES_INTEGRATION') ?: '0', FILTER_VALIDATE_BOOLEAN)
             && !empty(getenv('ES_PASSWORD'));
+    }
+
+    /** 版本键缺失时取随机起点。要精确断言失效次数的测试预先指定基线。 */
+    protected function seedIndexVersions(string ...$indices): void
+    {
+        foreach ($indices as $index) {
+            Cache::forever('es_index_cache_version:' . $index, 0);
+        }
     }
 }

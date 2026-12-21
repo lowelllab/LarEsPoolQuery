@@ -8,6 +8,7 @@ use Illuminate\Support\Facades\Log;
 use InvalidArgumentException;
 use Lowell\EsQueryBuilder\Advanced\Capabilities;
 use Lowell\EsQueryBuilder\Cache\CachesQueries;
+use Lowell\EsQueryBuilder\Cache\ServerInfoCache;
 use Lowell\EsQueryBuilder\Client\EsClientFactory;
 use Lowell\EsQueryBuilder\Contracts\CapabilitiesInterface;
 use Lowell\EsQueryBuilder\Contracts\EsClientInterface;
@@ -48,6 +49,7 @@ class QueryBuilder
         'like_prefers_keyword_subfield' => true,
         'force_minimum_should_match' => true,
         'expected_version' => null,
+        'server_info_ttl' => null,
     ];
 
     /** @var EsClientInterface */
@@ -82,6 +84,7 @@ class QueryBuilder
         $host = self::hostConfig('elasticsearch.query_builder', []);
         $host = is_array($host) ? $host : [];
         $this->config = array_replace(self::QUERY_DEFAULTS, array_intersect_key($host, self::QUERY_DEFAULTS), $config);
+        $this->config['server_info_ttl'] = ServerInfoCache::ttl($client, $this->config['server_info_ttl']);
         $this->config['optimization'] = $this->optimizationOptions(
             $config['optimization'] ?? [],
             $host['optimization'] ?? [],
@@ -128,35 +131,42 @@ class QueryBuilder
     /** 检查 ES 版本兼容性 */
     protected function checkESVersion()
     {
+        $this->loadServerInfo(false);
+    }
+
+    private function loadServerInfo(bool $force): void
+    {
         try {
-            $versionResponse = $this->client->info();
-            $this->serverInfo = $versionResponse;
-            if (($this->config['capabilities'] ?? null) instanceof Capabilities) {
-                $this->config['capabilities']->rememberServerInfo($this->client, $versionResponse);
-            }
-            $esVersion = $versionResponse['version']['number'] ?? '';
-            if (!empty($esVersion)) {
-                $this->health = true;
-                // 复用现有 info 响应。滚动升级期间允许相邻主版本暂时共存。
-                $sdkMajor = EsClientFactory::sdkMajor($this->client);
-                if ($sdkMajor !== null && preg_match('/^(\d+)\./', $esVersion, $matches)
-                    && (int) $matches[1] !== $sdkMajor) {
-                    $this->queryLog('warning', 'Elasticsearch PHP client and server major versions differ', [
-                        'client_major' => $sdkMajor,
-                        'server_version' => self::versionForLog($esVersion),
-                    ]);
-                }
+            $info = ServerInfoCache::read(
+                $this->client, $this->config['cache_scope'], $this->config['server_info_ttl'], $force,
+            );
+            $esVersion = $info['version']['number'];
+            $this->serverInfo = $info;
+            $this->health = true;
+            // 滚动升级期间允许相邻主版本暂时共存。预期版本是构建器配置，命中缓存时也要核对。
+            $sdkMajor = EsClientFactory::sdkMajor($this->client);
+            if ($sdkMajor !== null && preg_match('/^(\d+)\./', $esVersion, $matches)
+                && (int) $matches[1] !== $sdkMajor) {
+                $this->queryLog('warning', 'Elasticsearch PHP client and server major versions differ', [
+                    'client_major' => $sdkMajor,
+                    'server_version' => self::versionForLog($esVersion),
+                ]);
             }
             $expected = $this->config['expected_version'] ?? null;
-            if (!empty($expected) && !empty($esVersion) && version_compare($esVersion, (string) $expected, '!=')) {
+            if (!empty($expected) && version_compare($esVersion, (string) $expected, '!=')) {
                 $this->queryLog('warning', 'ES version mismatch', [
                     'expected' => self::versionForLog($expected),
                     'actual' => self::versionForLog($esVersion),
                 ]);
             }
         } catch (Throwable $e) {
+            $this->serverInfo = null;
             $this->health = false;
             $this->queryFailure('query.health', $e);
+        }
+        $capabilities = $this->capabilities ?? $this->config['capabilities'] ?? null;
+        if ($capabilities instanceof Capabilities) {
+            $capabilities->rememberServerInfo($this->client, $this->serverInfo);
         }
     }
 
@@ -180,15 +190,16 @@ class QueryBuilder
         return array_replace($host, $features);
     }
 
+    /** 始终实时请求 info，同时刷新当前实例和后续构建器使用的版本信息。 */
     public function checkESHealth()
     {
-        try {
-            $versionResponse = $this->client->info();
-            return !empty($versionResponse['version']['number']);
-        } catch (Throwable $e) {
-            $this->queryFailure('query.health', $e);
-            return false;
+        $previous = $this->serverInfo['cluster_uuid'] ?? null;
+        $this->loadServerInfo(true);
+        if ($this->health && !$this->config['skip_bootstrap']
+            && $previous !== ($this->serverInfo['cluster_uuid'] ?? null)) {
+            $this->reloadFieldMapping();
         }
+        return $this->health;
     }
 
     public function getHealth()

@@ -113,6 +113,29 @@ final class QueryComplexityAnalyzerTest extends TestCase
         $this->assertSame(3, $stats['max_depth']);
     }
 
+    public function test_terms_limits_count_each_literal_list_and_their_total_including_post_filter(): void
+    {
+        $body = [
+            'query' => ['bool' => ['filter' => [
+                ['terms' => ['a' => ['private', 'private', 'other'], 'boost' => 2]],
+                ['terms' => ['b' => ['index' => 'items', 'id' => '1', 'path' => 'tags']]],
+            ]]],
+            'post_filter' => ['nested' => ['path' => 'c', 'query' => ['terms' => ['c.d' => [1, 2]]]]],
+            'aggs' => ['groups' => ['terms' => ['include' => range(1, 20)]]],
+        ];
+        $stats = QueryComplexityAnalyzer::analyze($body, $body, [
+            'max_terms_values' => '3', 'max_total_terms_values' => 5,
+        ]);
+        $this->assertSame(3, $stats['max_terms_values']);
+        $this->assertSame(5, $stats['terms_values']);
+        $this->assertSame([], $stats['warnings']);
+        $this->assertSame([
+            'max_terms_values exceeded (3 > 2)', 'max_total_terms_values exceeded (5 > 4)',
+        ], QueryComplexityAnalyzer::analyze($body, $body, [
+            'max_terms_values' => 2, 'max_total_terms_values' => '4',
+        ])['warnings']);
+    }
+
     public function test_no_query_or_empty_bool_has_no_leaf_conditions(): void
     {
         $body = ['query' => ['bool' => ['must' => [], 'filter' => [], 'should' => [], 'must_not' => []]]];
@@ -123,6 +146,8 @@ final class QueryComplexityAnalyzerTest extends TestCase
     }
 
     #[TestWith([['max_depth' => -1]])]
+    #[TestWith([['max_terms_values' => true]])]
+    #[TestWith([['max_total_terms_values' => '-1']])]
     #[TestWith([['max_clauses' => false]])]
     #[TestWith([['max_nested' => 1.1]])]
     #[TestWith([['max_dsl_bytes' => '1k']])]
