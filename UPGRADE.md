@@ -1,6 +1,6 @@
 # 升级指南
 
-## 从 1.0.0 升级到 2.0.0-RC1
+## 从 1.0.0 升级到 2.0.0
 
 **先检查子类。** `QueryBuilder` 和 `EsQueryBuilderIntegrated` 的两个方法增加了可选尾参。PHP 在加载覆盖旧签名的子类时就会报错。同步修改覆盖声明和父方法调用，保留以下参数名以兼容命名参数。检查自定义的 `metadataCacheStats()`、`readIteratorPage()`、`retryCacheInvalidation()` 是否与新增方法冲突。
 
@@ -16,7 +16,7 @@ public static function clearIndexCacheIn(string $index, \Illuminate\Contracts\Ca
 }
 ```
 
-**保留可回滚的宿主。** 同时备份应用代码、`composer.json`、`composer.lock`、环境变量和两份已发布配置。Laravel 对配置的顶层合并无法补齐已有嵌套项，请按下列步骤手动合并，避免强制覆盖应用配置。先在[隔离宿主](docs/releases/v2.0.0-RC1.md)验证。切换时重建 `config:cache` 并重启常驻进程。回滚时还原全部备份，使用原锁文件执行 `composer install --no-dev`，重新生成配置缓存并轮换相关结果缓存版本。应用回滚会保留已写入的 ES 数据。v1.0.0 要求 Illuminate 11 或 12，升级过框架的应用还需一并恢复框架版本。
+**保留可回滚的宿主。** 同时备份应用代码、`composer.json`、`composer.lock`、环境变量和两份已发布配置。Laravel 对配置的顶层合并无法补齐已有嵌套项，请按下列步骤手动合并，避免强制覆盖应用配置。先按[正式版说明](docs/releases/v2.0.0.md)在隔离宿主验证升级。切换时重建 `config:cache` 并重启常驻进程。回滚时还原全部备份，使用原锁文件执行 `composer install --no-dev`，重新生成配置缓存并轮换相关结果缓存版本。应用回滚会保留已写入的 ES 数据。v1.0.0 要求 Illuminate 11 或 12，升级过框架的应用还需一并恢复框架版本。
 
 ### 逐项检查
 
@@ -32,7 +32,7 @@ public static function clearIndexCacheIn(string $index, \Illuminate\Contracts\Ca
 10. 服务端信息默认从单个作用域改为每客户端最多 32 项，Mapping 默认最多 64 项并在 300 秒后按需刷新。已发布配置可按[元数据配置表](README.md#复用服务端信息)合并三项新配置。需要原有单作用域行为时设 `ES_SERVER_INFO_CACHE_MAX_ENTRIES=1`。按访问量和映射宽度评估额外探测，保留每个租户独立的 `cache_scope`。
 11. 如需上报嵌套规模，在 `elasticsearch.client.observability` 中加入 `'dsl_metrics' => env('ES_DSL_METRICS', false)`，并启用观测。升级后请重建配置缓存并重启常驻进程。
 12. 升级到 Laravel 13 时先确认 PHP ≥ 8.3，并选择包含 Illuminate 13 支持的本包版本。核对 `CACHE_PREFIX` 和 `REDIS_PREFIX` 在所有读写进程上的实际取值。保留 [Laravel 的缓存反序列化限制](https://laravel.com/php/docs/13.x/upgrade#cache-serializable_classes-configuration)，无需将集合类加入允许列表。自定义 `processResults()` 若需要复用缓存，请返回标准集合，行内只使用数组、标量和 `null`，并按原有要求隔离结果策略。
-13. 在独立测试集群中按[兼容范围](README.md#兼容范围与上游维护期限)核对框架、PHP 和 SDK，使用 `sh scripts/check-laravel.sh '9.6.*' 13 local --live` 验证开发版，替换为实际 SDK、框架主版本和已发布标签后可复验安装。发布前更新并检查宿主的锁文件，执行 `composer audit`，重新生成配置缓存并重启队列进程。
+13. 在独立测试集群中按[兼容范围](README.md#兼容范围与上游维护期限)核对框架、PHP 和 SDK，使用 `sh scripts/check-laravel.sh '9.6.*' 13 v2.0.0 --live` 验证正式版安装，按实际集群和宿主替换 SDK 及框架版本。发布前更新并检查宿主的锁文件，执行 `composer audit`，重新生成配置缓存并重启队列进程。
 14. 检查动态投影和无参 `select()`。需要沿用当前字段时省略读取方法的列参数，需要全字段时使用 `select('*')`。空白名单应由应用拒绝或直接返回空结果。请勿将空白名单替换为通配符。
 15. 检查原生 PIT、向量过滤里的复合条件。对同时出现 `must` 或 `filter` 和 `should` 的布尔组明确设置 `minimum_should_match`。如果复用可变日期对象，修改日期值后重新构造条件。使用外部 SDK 关闭响应异常时，仍应捕获索引缺失及 Mapping 读取异常。
 16. 统一升级共享同一缓存仓库和前缀的读写进程并重启队列。新版缓存键加入共享拓扑版本，旧条目按原 TTL 过期。核对写入账号的别名元数据读取权限，权限受限时更大范围的失效会降低命中率。补偿队列应允许保留目标 `_all`，并原样传给 `QueryBuilder::retryCacheInvalidation()`。详见[缓存失效失败与补偿](README.md#缓存失效失败与补偿)。

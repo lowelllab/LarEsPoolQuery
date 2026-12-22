@@ -12,14 +12,15 @@ work=$(mktemp -d /tmp/esqb-dist.XXXXXXXXXX)
 trap 'rm -rf "$work"' EXIT
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR
 cd "$root"
-version=2.0.0-RC1
+version=2.0.0
 name=lowell-laravel-es-query-builder-$version
 git ls-files -- src config > "$work/files"
 [ -s "$work/files" ] && [ -z "$(git ls-files --others --exclude-standard -- src config)" ] || {
     echo 'Expected tracked runtime files only. Review untracked files under src and config.' >&2
     exit 1
 }
-printf '%s\n' composer.json LICENSE README.md CHANGELOG.md UPGRADE.md docs/releases/v1.0.0.md "docs/releases/v$version.md" >> "$work/files"
+printf '%s\n' composer.json LICENSE README.md CHANGELOG.md UPGRADE.md \
+    docs/releases/v1.0.0.md docs/releases/v2.0.0-RC1.md "docs/releases/v$version.md" >> "$work/files"
 mkdir "$work/repo"
 while IFS= read -r file; do
     [ -f "$file" ] && [ ! -L "$file" ] || exit 1
@@ -42,7 +43,7 @@ export GIT_AUTHOR_DATE=2000-01-01T00:00:00Z GIT_COMMITTER_DATE=2000-01-01T00:00:
 git init -q
 git -c core.autocrlf=input add --chmod=-x .
 git commit -qm "Package v$version"
-git tag -a "v$version" -m "Local candidate v$version"
+git tag -a "v$version" -m "Local package v$version"
 revision=$(git rev-parse HEAD)
 ES_TEST_EXPECTED_COMMIT="$revision" sh "$root/scripts/verify-release-tag.sh" --offline "$PWD" "v$version" >/dev/null
 git archive --format=zip --prefix="$name/" -o "$out/$name.zip" "v$version"

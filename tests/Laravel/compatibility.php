@@ -105,7 +105,7 @@ function checkOrdinals(QueryBuilder $builder, bool $candidate): bool
     $exact = $rows->pluck('_sort.0')->all() === array_values(ORDINALS);
     if ($candidate) {
         verify($exact && $query->searchAfter($rows[1]['_sort'])->take(2)->get()->pluck('_id')->all() === ['c', 'd'],
-            'Candidate lost precision at an unsigned_long cursor boundary.');
+            'Release lost precision at an unsigned_long cursor boundary.');
     }
     return $exact;
 }
@@ -120,7 +120,7 @@ function checkProjection(QueryBuilder $builder, bool $candidate): void
             verify($candidate, 'Unexpected rejection by v1.0.0.');
             continue;
         }
-        verify(!$candidate, 'Candidate accepted an unsafe projection.');
+        verify(!$candidate, 'Release accepted an unsafe projection.');
         if (!$fields) {
             verify($query->find('a')['state'] === 'visible', 'Unexpected v1.0.0 empty projection.');
         }
@@ -221,7 +221,7 @@ function runProbe(string $phase, string $run): array
 
     $candidate = in_array($phase, ['preview', 'candidate', 'fresh'], true);
     $newConfig = in_array($phase, ['candidate', 'fresh'], true);
-    verify(ltrim($package, 'v') === ($candidate ? '2.0.0-RC1' : '1.0.0')
+    verify(ltrim($package, 'v') === ($candidate ? '2.0.0' : '1.0.0')
         && (int) Application::VERSION === ($phase === 'fresh' ? 13 : 12)
         && $app->providerIsLoaded(EsQueryBuilderServiceProvider::class)
         && ($phase !== 'fresh' || config('cache.serializable_classes') === false)

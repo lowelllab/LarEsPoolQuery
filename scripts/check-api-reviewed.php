@@ -2,7 +2,7 @@
 
 declare(strict_types=1);
 
-// v1.0.0 → v2.0.0-RC1 的逐项审核记录。每项固定 [旧签名, 新签名]，null 表示不在该版本中。
+// v1.0.0 → v2.0.0 的逐项审核记录。每项固定 [旧签名, 新签名]，null 表示不在该版本中。
 // 新增、删除、旧项恢复或签名再次变化都须重新审阅，不能按符号名直接放行。
 return static function (int $major): array {
     $reviewed = [

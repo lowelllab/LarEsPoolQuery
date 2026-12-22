@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
     inputs:
       published_tag:
-        description: 'Optional existing release tag to install on Laravel 12, e.g. v1.0.0'
+        description: 'Optional existing release tag to install on Laravel 12, e.g. v2.0.0'
         required: false
         type: string
       million_documents:
@@ -244,7 +244,7 @@ jobs:
       - name: Laravel discovery, config cache and live CRUD
         run: sh scripts/check-laravel.sh '${{ matrix.es-client }}' ${{ matrix.php == '8.5' && '13' || '12' }} local --live
 
-      - name: Install the candidate and verify Laravel upgrade or fresh installation
+      - name: Install the release ZIP and verify Laravel upgrade or fresh installation
         if: matrix.es == '7.17.29' || matrix.es == '8.19.0' || matrix.es == '9.6.0'
         run: |
           dist=$(mktemp -d)
