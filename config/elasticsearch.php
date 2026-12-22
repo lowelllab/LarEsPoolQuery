@@ -34,6 +34,9 @@ return [
             'sniff_on_start' => filter_var(env('ES_SNIFF_ON_START', false), FILTER_VALIDATE_BOOLEAN),
             // ES PHP 8.x/9.x soft sniff via GET /_nodes/http; 0 = disabled; seconds between refreshes
             'sniff_interval' => (int) env('ES_SNIFF_INTERVAL', 0),
+            // 每轮最多探测的非种子地址数，以及嗅探请求和健康探测共用的秒数。
+            'sniff_max_hosts' => env('ES_SNIFF_MAX_HOSTS', 256),
+            'sniff_timeout' => env('ES_SNIFF_TIMEOUT', 5),
         ],
     ],
 
@@ -61,6 +64,9 @@ return [
         'cache_scope' => env('ES_CACHE_SCOPE', ''),
         'cache_strategy' => env('ES_CACHE_STRATEGY', 'default'),
         'cache_full_result_threshold' => (int) env('ES_CACHE_FULL_RESULT_THRESHOLD', 1000),
+        // 按实际结果决定是否写入缓存。null 不限制，不截断查询结果。
+        'cache_max_rows' => env('ES_CACHE_MAX_ROWS'),
+        'cache_max_bytes' => env('ES_CACHE_MAX_BYTES'),
         'cache_retry_max' => (int) env('ES_CACHE_RETRY_MAX', 3),
         'cache_retry_delay' => (int) env('ES_CACHE_RETRY_DELAY', 200000),
         'lock_ttl_factor' => (float) env('ES_LOCK_TTL_FACTOR', 1.5),

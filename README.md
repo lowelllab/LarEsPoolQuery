@@ -680,6 +680,8 @@ $bulk = new BulkManager($client, visibility: 'searchable');
 
 - `get()`、`paginate()` 与 `cursorPaginate()` 共用缓存策略。`short` / `hot` 为 60 秒，`medium` 为 300 秒，`long` / `cold` 为 3600 秒。`custom` 使用 `cacheTTL()` 指定的秒数。默认策略下简单查询使用基准 TTL 的 6 倍，复杂查询用基准 TTL。第 8 版缓存键包含有效 TTL 和依赖版本。旧键按原 TTL 过期。
 - 结果缓存只保存数组、标量和 `null`，命中时重建标准集合及分页状态。可以保留 [Laravel 13 的缓存反序列化限制](https://laravel.com/php/docs/13.x/upgrade#cache-serializable_classes-configuration) `cache.serializable_classes=false`。自定义集合子类、含对象、资源或引用的结果会正常返回，但不会写入结果缓存。
+- 可给单个缓存条目配置 `cache_max_rows` 和 `cache_max_bytes`，对应 `ES_CACHE_MAX_ROWS` 和 `ES_CACHE_MAX_BYTES`。两个选项各自默认 `null`，表示不限制。接受非负整数，例如 `1000` 行和 `1048576` 字节。实际行数或字节数超过上限时完整返回查询结果，跳过写缓存。等于上限仍可缓存，行数上限为 0 时只允许空结果，字节上限为 0 时所有条目均超限。
+- 先检查行数，再校验纯数据并计算字节。字节统一按 `strlen(serialize($payload))` 计算，包括分页状态，Redis 的编码和压缩可能改变实际占用。不同上限使用不同的结果键，未配置上限时沿用旧键。这些限制控制写缓存的大小，不会改变 ES 的查询窗口，也不能限制首次读取的内存占用。
 - 单独淘汰索引版本键后，首次读取或失效都会生成新的随机版本。Redis 通过 Lua 原子初始化和递增，其他支持锁的存储在锁内复查版本。结果缓存取得锁后复查，等待耗尽时直接查 ES 且不覆盖持锁者的数据。默认最多等待 3 轮，初始 200 毫秒，逐轮翻倍，单轮上限 1 秒。可配置 `ES_CACHE_RETRY_MAX`、`ES_CACHE_RETRY_DELAY`（微秒）。
 - 多进程部署建议使用同一 Redis 缓存和锁连接。缓存驱动不支持锁、版本读取失败或缓存不可用时直接查询 ES。缓存写入失败不会重放搜索。搜索超时、分片失败和部分响应会报错，不写入缓存。
 - 宿主配置缓存后，`updateByQuery()`、`deleteByQuery()` 和 `IndexManager::refresh()` 在请求前后各读取一次别名绑定，保留原始请求的过滤和路由。结束时合并两次读到的物理索引与别名并轮换结果版本。部分失败、超时或响应丢失也会执行失效。需要写完即可搜到时请设置 `visibility=searchable` 或在目标稳定时显式刷新。
@@ -772,7 +774,7 @@ $client->info();
 | `type` | 如何解读 |
 |---|---|
 | `request` | 每次适配器调用汇总一条。`operation` 是方法名，`outcome` 为 `success`、`partial` 或 `failure`。`duration_ms` 含节点选择与重试，`took_ms` 和 `failed_shards` 来自 ES 响应，缺失时为 `null`。慢请求、部分结果和失败以 `warning` 记录，其余为 `info` |
-| `cache` | `cache.get` 和 `cache.paginate` 记录 `hit`、`miss`、`wait`、`fallback`、`error` 或主动绕过 `bypass`。等待事件包含 `wait_ms` 和 `wait_attempts`。绕过时 `reason` 表示 `dynamic_index`、`relative_time`、`dynamic_query` 或 `unresolved_lookup` |
+| `cache` | `cache.get` 和 `cache.paginate` 记录 `hit`、`miss`、`wait`、`fallback`、`error` 或主动绕过 `bypass`。等待事件包含 `wait_ms` 和 `wait_attempts`。绕过时 `reason` 表示 `dynamic_index`、`relative_time`、`dynamic_query`、`unresolved_lookup`、`max_rows` 或 `max_bytes` |
 | `cache` | `cache.invalidate` 版本更新失败时发送 `error`，`error_type` 区分 `index_version` 和 `mapping_version`。随后 `recovered` 表示已通过淘汰旧版本完成补偿，`pending` 表示仍待补偿 |
 | `query` | 查询层使用兼容性降级时记录 `fallback` 及 `error_type`。分页超出窗口且允许缩小时记录 `query.paginate` 的 `clamped` |
 
@@ -781,6 +783,17 @@ $client->info();
 开启该选项后，超过已配置的复杂度上限时还会产生 `query.complexity` 事件，携带上述数值和 `warning_count`。`warn` 表示告警，`rejected` 表示拦截。阈值检查发生在读取结果缓存之前。DSL 监控需要额外遍历和编码，默认关闭。字符串请求体、含自定义对象或无法编码的请求体会省略规模指标。事件不包含查询内容。
 
 请求事件还包括最后一次 HTTP 状态 `status`、发送次数 `attempts`、实际重试次数 `retries`、最近一次重试原因 `retry_reason`、探测次数 `probes`、探测失败数 `failed_probes` 和 `budget_exhausted`。例如 `outcome=success` 且 `retry_reason=timeout` 表示超时后恢复。统计 ES 调用量时只计 `request`，缓存命中无需再发搜索请求。
+
+写入告警建议检查 `write_confirmed === false`。此字段在写入全部确认时为 `true`，读取时为 `null`。`transport_outcome` 按最后一次 HTTP 响应记录 `success` 或 `failure`，外部 SDK 不提供状态码时按适配器有无返回判断。即使 HTTP 返回 200，也可能出现以下情况。
+
+| 响应 | 事件 | 建议处理 |
+|---|---|---|
+| 建索引已确认，但 `shards_acknowledged=false` | `partial` / `partial_response` | 检查索引是否存在、分片分配和就绪状态 |
+| Bulk 响应缺少 `items`，无法核对操作 | `failure` / `invalid_response` | 根据业务标识对账，自动 ID 写入可能已成功 |
+
+未完全确认的写入可能已经部分或全部生效，不能依据此事件自动重放。标准 Bulk 数组请求会核对动作顺序、数量和逐项状态，原始 NDJSON 字符串只验证响应结构。
+
+开启观测后，缓存命中携带实际条目的 `payload_rows`、`payload_bytes` 和 `read_ms`。读取完整缓存后本地切片时报告切片前的条目大小。耗时含缓存读取、校验和集合重建，不含锁等待、指标计算和切片。按 `outcome=bypass` 和 `reason` 汇总超限次数，行数已超限时省略字节数。开启观测或查询日志会增加计算序列化大小的开销。两者关闭且未设置字节上限时无需额外序列化。
 
 Bulk 每个请求按响应项统计 `bulk_succeeded`、`bulk_failed` 和 `bulk_failure_types`（按固定故障类别汇总）。删除缺失文档的子项 404 会计入 `not_found`，即使 HTTP 状态为 200 且顶层 `errors=false`。部分失败标为 `partial`，全部失败标为 `failure`。响应丢失或条目无法解析时不推算计数。
 
@@ -800,6 +813,9 @@ ES_HOSTS=http://es1:9200,http://es2:9200,http://es3:9200
 ES_NODE_RESURRECT=true
 # ES 8.x / 9.x 每隔 N 秒通过 /_nodes/http 刷新节点列表，0 表示关闭（默认）
 ES_SNIFF_INTERVAL=0
+# 每轮最多探测的非种子地址数、整轮嗅探的秒数
+ES_SNIFF_MAX_HOSTS=256
+ES_SNIFF_TIMEOUT=5
 # ES 7.x：原生 sniff on start
 ES_SNIFF_ON_START=false
 ```
@@ -807,7 +823,8 @@ ES_SNIFF_ON_START=false
 行为说明：
 - 读取遇到可重试的连接故障时，官方 Transport 可在 `retries` 范围内切换节点。写入见[写入重试与幂等性](#写入重试与幂等性)
 - 8.x / 9.x 在 `ES_NODE_RESURRECT=true` 时对故障节点发起 `HEAD /` 探活（支持 Basic Auth），恢复后重新加入轮询
-- `ES_SNIFF_INTERVAL>0`（8.x / 9.x）会探测集群 HTTP 发布地址并合并进节点池。探活和嗅探请求使用 Guzzle，受 `ES_PROBE_TIMEOUT` 限制，沿用主客户端的 TLS 校验配置
+- `ES_SNIFF_INTERVAL>0`（SDK 8/9）时，`client.node_pool.sniff_max_hosts` 同时限制每轮新发出的非种子地址探测数和保留的探测记录总数，默认 256，必须为正整数。可达与不可达地址共用容量，优先保留可达地址。刷新后移除已经离开拓扑的地址，发现失败时保留种子。种子不占探测缓存容量。
+- `client.node_pool.sniff_timeout` 默认 5 秒，允许 0.001 到 2147483 秒。获取节点列表和后续探活共用这段时间。内置 HTTP 客户端对每次请求取本轮剩余时间、`ES_PROBE_TIMEOUT` 和业务总预算剩余时间中的最小值。自行注入的 PSR-18 客户端需自行设置传输超时。SDK 7 沿用原生连接池。
 
 **软嗅探的适用条件**：`/_nodes/http` 返回的是集群自己看到的 `publish_address`。ES 跑在 Docker、
 k8s 或 NAT 之后时，该地址（如 `172.20.0.2:9200`）对应用侧通常不可路由。本包会在合并前对每个嗅探
@@ -833,6 +850,7 @@ php scripts/check-redis-concurrency.php # 需 ext-redis、独立测试 Redis、E
 php scripts/check-write-consistency.php redis # 多进程切换别名、模板滚动、仓库故障及补偿
 php scripts/check-write-consistency.php file  # 子进程共享临时目录中的 FileStore
 php scripts/check-nested-scale.php # 10、100、500、1000 个候选，对比展开、自动合并和 whereNestedIn
+php scripts/check-performance-baseline.php # 需测试 Redis、ES_TEST_REDIS_HOST 和 ext-redis，记录缓存命中及 DSL 构建的 P50、P95
 php scripts/benchmark-queries.php 150   # 每个场景采样 150 次，使用独立测试集群
 composer test:e2e                      # MySQL(13306) 灌数 → ES → 查询构建器全链路
 php scripts/probe-pagination.php       # 使用上一步的测试数据核对页码和游标遍历

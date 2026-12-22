@@ -47,7 +47,8 @@ $waitForGreen = static function (int $nodes, int $stableSeconds = 0) use ($healt
         sleep(2);
     } while (true);
 };
-$waitForGreen(3);
+// 启动时集群可能在安全索引建立前短暂变绿。先确认认证和分片持续就绪，再验证连接池。
+$waitForGreen(3, stableSeconds: 10);
 
 $events = [];
 $config = [

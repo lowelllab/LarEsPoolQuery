@@ -177,7 +177,9 @@ final class RequestResilienceTest extends TestCase
                 'index' => $index, 'refresh' => true, 'body' => ['sku' => $secret],
             ]));
             $this->assertSame([201], $this->statuses());
-            $this->event('index', 1, 'timeout');
+            $write = $this->event('index', 1, 'timeout');
+            $this->assertSame('failure', $write['transport_outcome']);
+            $this->assertFalse($write['write_confirmed']);
 
             $response = $client->search(['index' => $index, 'body' => ['query' => [
                 'term' => ['sku.keyword' => $secret],
@@ -185,6 +187,8 @@ final class RequestResilienceTest extends TestCase
             $this->assertSame(1, $response['hits']['total']['value']);
             $this->assertSame([201, 200], $this->statuses());
             $event = $this->event('search', 1);
+            $this->assertSame('success', $event['transport_outcome']);
+            $this->assertNull($event['write_confirmed']);
             $this->assertEquals($response['took'], $event['took_ms']);
             $this->assertSame(0, $event['failed_shards']);
             $telemetry = json_encode($this->events, JSON_THROW_ON_ERROR);
@@ -193,6 +197,84 @@ final class RequestResilienceTest extends TestCase
             }
         } finally {
             $indices->delete($index);
+        }
+    }
+
+    public function test_index_can_exist_with_successful_http_before_all_requested_shards_are_ready(): void
+    {
+        $client = $this->app->make(EsClientInterface::class);
+        $indices = $this->app->make(IndexManager::class);
+        $index = 'lowell_esqb_test_shards_' . bin2hex(random_bytes(8));
+        $previous = Telemetry::forClient($client);
+        Telemetry::register($client, ['observer' => function (array $event) {
+            if ($event['operation'] === 'createIndex') {
+                $this->events[] = $event;
+            }
+        }]);
+        try {
+            // 只允许分配到一个节点。主分片与副本不能同驻，因此等待全部分片将到期。
+            $response = $client->createIndex([
+                'index' => $index, 'wait_for_active_shards' => 'all', 'timeout' => '2s',
+                'body' => ['settings' => [
+                    'number_of_shards' => 1, 'number_of_replicas' => 1,
+                    'index.routing.allocation.include._name' => $client->info()['name'],
+                ]],
+            ]);
+            $this->assertTrue($response['acknowledged']);
+            $this->assertFalse($response['shards_acknowledged']);
+            $this->assertTrue($indices->exists($index));
+            $this->assertCount(1, $this->events);
+            $event = $this->events[0];
+            $this->assertSame('success', $event['transport_outcome']);
+            $this->assertFalse($event['write_confirmed']);
+            $this->assertSame('partial', $event['outcome']);
+            $this->assertSame('partial_response', $event['error_type']);
+            $this->assertSame(1, $event['attempts']);
+        } finally {
+            Telemetry::register($client, $previous);
+            if ($indices->exists($index)) {
+                $indices->delete($index);
+            }
+        }
+    }
+
+    public function test_filtered_bulk_response_is_unconfirmed_even_when_http_succeeds_and_the_write_commits(): void
+    {
+        $client = $this->app->make(EsClientInterface::class);
+        $indices = $this->app->make(IndexManager::class);
+        $index = 'lowell_esqb_test_confirm_' . bin2hex(random_bytes(6));
+        $previous = Telemetry::forClient($client);
+        Telemetry::register($client, ['observer' => function (array $event) {
+            if (in_array($event['operation'], ['createIndex', 'bulk', 'refreshIndex'], true)) {
+                $this->events[] = $event;
+            }
+        }]);
+        try {
+            $indices->create($index, ['settings' => ['number_of_shards' => 1, 'number_of_replicas' => 0]]);
+            // 由真实 ES 过滤掉 items。自动 ID 的写入已提交，重复请求会产生额外文档。
+            $response = $client->bulk([
+                'index' => $index, 'filter_path' => 'took,errors',
+                'body' => [['index' => (object) []], ['sku' => 'private-value']],
+            ]);
+            $this->assertArrayNotHasKey('items', $response);
+            $this->assertFalse($response['errors']);
+            $indices->refresh($index);
+            $this->assertSame(1, $client->count(['index' => $index])['count']);
+            $this->assertSame(['createIndex', 'bulk', 'refreshIndex'], array_column($this->events, 'operation'));
+            $this->assertSame(['success', 'success', 'success'], array_column($this->events, 'transport_outcome'));
+            $this->assertSame([true, false, true], array_column($this->events, 'write_confirmed'));
+            $this->assertSame(['success', 'failure', 'success'], array_column($this->events, 'outcome'));
+            $this->assertSame('invalid_response', $this->events[1]['error_type']);
+            $this->assertSame(200, $this->events[1]['status']);
+            $this->assertSame(1, $this->events[1]['attempts']);
+            $this->assertArrayNotHasKey('bulk_succeeded', $this->events[1]);
+            $this->assertArrayNotHasKey('bulk_failed', $this->events[1]);
+            $this->assertStringNotContainsString('private-value', json_encode($this->events, JSON_THROW_ON_ERROR));
+        } finally {
+            Telemetry::register($client, $previous);
+            if ($indices->exists($index)) {
+                $indices->delete($index);
+            }
         }
     }
 
@@ -223,6 +305,8 @@ final class RequestResilienceTest extends TestCase
             ];
             $this->assertSame(404, $results[3]['items'][0]['delete']['status']);
             $this->assertSame([200, 200, 200, 200], array_column($this->events, 'status'));
+            $this->assertSame(array_fill(0, 4, 'success'), array_column($this->events, 'transport_outcome'));
+            $this->assertSame([true, false, false, false], array_column($this->events, 'write_confirmed'));
             $this->assertSame(['success', 'failure', 'partial', 'failure'], array_column($this->events, 'outcome'));
             $this->assertSame(array_column($results, 'succeeded'), array_column($this->events, 'bulk_succeeded'));
             $this->assertSame(array_column($results, 'failed'), array_column($this->events, 'bulk_failed'));

@@ -118,7 +118,7 @@ trait SupportsWriteOperations
 
     public function bulk(array $params): array
     {
-        return $this->execute(__FUNCTION__, fn () => $this->sendOnce('bulk', $params));
+        return $this->execute(__FUNCTION__, fn () => $this->sendOnce('bulk', $params), $params['body'] ?? null);
     }
 
     public function indexExists(array $params): bool

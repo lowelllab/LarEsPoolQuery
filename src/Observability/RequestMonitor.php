@@ -73,7 +73,16 @@ final class RequestMonitor
             }
             if ($telemetry->enabled()) {
                 try {
-                    $event = $state->event($operation, $this->now() - $state->started, $result, $error);
+                    // Bulk 请求仅用于对照动作行。不能作为 DSL 进行分析或传给观测出口。
+                    $bulkBody = null;
+                    if ($operation === 'bulk') {
+                        if (is_array($queryBody) && array_is_list($queryBody)
+                            && ($queryBody === [] || is_array($queryBody[0]))) {
+                            $bulkBody = $queryBody;
+                        }
+                        $queryBody = null;
+                    }
+                    $event = $state->event($operation, $this->now() - $state->started, $result, $error, $bulkBody);
                     $telemetry->request($event, $queryBody);
                 } catch (Throwable) {
                     // 监控不可改变调用结果，尤其是已经提交的写入。

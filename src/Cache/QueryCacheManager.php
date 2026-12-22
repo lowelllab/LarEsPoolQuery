@@ -78,6 +78,9 @@ final class QueryCacheManager
         private readonly ?string $fullKey = null,
         private readonly ?Closure $signal = null,
         ?Repository $cache = null,
+        private readonly ?int $maxRows = null,
+        private readonly ?int $maxBytes = null,
+        private readonly bool $measure = false,
     ) {
         $this->cache = $cache ?? ClientCache::defaultRepository() ?? throw new CacheUnavailable('No cache repository.');
     }
@@ -219,17 +222,39 @@ final class QueryCacheManager
     }
 
     /** Laravel 13 可禁止反序列化任意类。只展开标准集合，不调用宿主模型的 toArray()。 */
-    private static function payload(Collection|array $result): ?array
+    private function payload(Collection|array $result, array &$metrics): ?array
     {
         $items = $result instanceof Collection ? $result : $result[0];
         if ($items::class !== Collection::class) {
             return null;
         }
         $payload = ['items' => $items->all()];
+        // 先按行数判断。大集合超限时不再遍历字段或计算字节。
+        $rows = count($payload['items']);
+        if ($this->maxRows !== null && $rows > $this->maxRows) {
+            $metrics = ['reason' => 'max_rows', 'payload_rows' => $rows];
+            return null;
+        }
         if (is_array($result)) {
             $payload['page'] = array_slice($result, 1);
         }
-        return self::plainData($payload) ? $payload : null;
+        if (!self::plainData($payload)) {
+            return null;
+        }
+        if ($this->measure || $this->maxBytes !== null) {
+            $metrics = self::dimensions($payload);
+            if ($this->maxBytes !== null && $metrics['payload_bytes'] > $this->maxBytes) {
+                $metrics['reason'] = 'max_bytes';
+                return null;
+            }
+        }
+        return $payload;
+    }
+
+    /** 仅在验证纯数据后调用。统一按 PHP 序列化大小计量，不依赖仓库压缩或编码设置。 */
+    private static function dimensions(array $payload): array
+    {
+        return ['payload_rows' => count($payload['items']), 'payload_bytes' => strlen(serialize($payload))];
     }
 
     /** 仅允许数组、标量和 null。引用可能形成环，也可能让调用方原地改写 ArrayStore 中的数据。 */
@@ -277,18 +302,25 @@ final class QueryCacheManager
     }
 
     /** null 切片回调表示分页缓存，数据为 [Collection, int, ?bool, ?array]。 */
-    private function read(?callable $slice): Collection|array|null
+    private function read(?callable $slice, array &$metrics): Collection|array|null
     {
+        $started = $this->measure ? hrtime(true) : 0;
         try {
-            $page = self::restore($this->cache->get($this->pageKey), $slice === null);
-            if ($page !== null || $slice === null || $this->fullKey === null) {
-                return $page;
+            $payload = $this->cache->get($this->pageKey);
+            $hit = self::restore($payload, $slice === null);
+            $full = $hit === null && $slice !== null && $this->fullKey !== null;
+            if ($full) {
+                $payload = $this->cache->get($this->fullKey);
+                $hit = self::restore($payload, false);
             }
-            $full = self::restore($this->cache->get($this->fullKey), false);
         } catch (Throwable $error) {
             throw new CacheUnavailable('Cannot read query cache.', 0, $error);
         }
-        return $full instanceof Collection ? $slice($full) : null;
+        if ($hit !== null && $this->measure) {
+            // 只测仓库读取与校验恢复，不把测量自身的序列化或业务切片算进去。
+            $metrics = ['read_ms' => (hrtime(true) - $started) / 1e6] + self::dimensions($payload);
+        }
+        return $full && $hit instanceof Collection ? $slice($hit) : $hit;
     }
 
     public function retry(?callable $slice, int $attempts, int $delay): Collection|array|null
@@ -297,11 +329,12 @@ final class QueryCacheManager
         $started = hrtime(true);
         $waits = 0;
         $hit = null;
+        $metrics = [];
         try {
             while ($waits < $attempts && $hit === null) {
                 ++$waits;
                 usleep($delay);
-                $hit = $this->read($slice);
+                $hit = $this->read($slice, $metrics);
                 $delay = min(1000000, $delay * 2);
             }
         } finally {
@@ -310,16 +343,17 @@ final class QueryCacheManager
                 'wait_attempts' => $waits,
             ]);
         }
-        $this->signal?->__invoke($slice === null, $hit === null ? 'fallback' : 'hit');
+        $this->signal?->__invoke($slice === null, $hit === null ? 'fallback' : 'hit', $metrics);
         return $hit;
     }
 
     /** $load 返回 [结果, 是否为完整集合]。仅缓存 I/O 故障可降级，禁止重放失败的搜索。 */
     public function remember(int $ttl, int $lockTtl, callable $load, callable $wait, ?callable $slice = null): Collection|array
     {
-        $hit = $this->read($slice);
+        $metrics = [];
+        $hit = $this->read($slice, $metrics);
         if ($hit !== null) {
-            $this->signal?->__invoke($slice === null, 'hit');
+            $this->signal?->__invoke($slice === null, 'hit', $metrics);
             return $hit;
         }
 
@@ -341,7 +375,7 @@ final class QueryCacheManager
         $cacheError = false;
         try {
             // 首次未命中到获得锁之间，前一持有者可能已写完并释放锁。
-            $hit = $this->read($slice);
+            $hit = $this->read($slice, $metrics);
             if ($hit !== null) {
                 $outcome = 'hit';
                 return $hit;
@@ -350,7 +384,10 @@ final class QueryCacheManager
             [$result, $complete] = $load();
             $key = $complete && $this->fullKey !== null ? $this->fullKey : $this->pageKey;
             try {
-                $payload = $ttl > 0 ? self::payload($result) : null;
+                $payload = $ttl > 0 ? $this->payload($result, $metrics) : null;
+                if (isset($metrics['reason'])) {
+                    $outcome = 'bypass';
+                }
                 // 超时的旧持有者不能覆盖新结果。add 也保护与其他窗口共享的 full key。
                 if ($payload !== null && hrtime(true) - $started < $lockTtl * 1000000000
                     && (!method_exists($lock, 'isOwnedByCurrentProcess') || $lock->isOwnedByCurrentProcess())) {
@@ -368,7 +405,7 @@ final class QueryCacheManager
             }
             // 先释放锁再通知观察器，避免日志和指标回调延长临界区。
             if ($outcome !== null) {
-                $this->signal?->__invoke($slice === null, $outcome);
+                $this->signal?->__invoke($slice === null, $outcome, $metrics);
             }
             if ($cacheError) {
                 $this->signal?->__invoke($slice === null, 'error');

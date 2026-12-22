@@ -258,6 +258,10 @@ jobs:
         if: matrix.php == '8.5'
         run: php scripts/check-nested-scale.php
 
+      - name: Check ArrayStore and Redis cache hits and DSL build times
+        if: matrix.php == '8.5'
+        run: php scripts/check-performance-baseline.php
+
       - name: Strict PIT load and exact document ID and sort check
         if: matrix.php == '8.5'
         run: php scripts/check-pagination-load.php ${{ inputs.million_documents && '1000000 2000' || '10017 777' }}

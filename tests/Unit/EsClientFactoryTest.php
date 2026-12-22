@@ -141,6 +141,8 @@ class EsClientFactoryTest extends TestCase
             'node_pool' => [
                 'resurrect' => 'false',
                 'sniff_interval' => 30,
+                'sniff_max_hosts' => '8',
+                'sniff_timeout' => '0.25',
             ],
         ]);
 
@@ -150,6 +152,8 @@ class EsClientFactoryTest extends TestCase
         $this->assertInstanceOf(SniffingNodePool::class, $pool);
         $this->assertInstanceOf(NoResurrect::class, (new ReflectionProperty($pool, 'resurrect'))->getValue($pool));
         $this->assertFalse((new ReflectionProperty($pool, 'sslVerification'))->getValue($pool));
+        $this->assertSame(8, (new ReflectionProperty($pool, 'maxHosts'))->getValue($pool));
+        $this->assertSame(0.25, (new ReflectionProperty($pool, 'sniffTimeout'))->getValue($pool));
 
         $noRetries = EsClientFactory::fromConfig(['retries' => '0']);
         $this->assertSame(0, $noRetries->raw()->getTransport()->getRetries());

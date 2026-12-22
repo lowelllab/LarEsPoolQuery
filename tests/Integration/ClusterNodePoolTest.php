@@ -16,15 +16,23 @@ class ClusterNodePoolTest extends TestCase
             $this->markTestSkipped('Set ES_INTEGRATION=1 and ES_PASSWORD in .env.testing');
         }
 
+        $probes = [];
         $config = [
             'hosts' => [getenv('ES_HOSTS') ?: 'http://127.0.0.1:9200'],
             'username' => getenv('ES_USERNAME') ?: 'elastic',
             'password' => getenv('ES_PASSWORD'),
             'ssl_verification' => false,
             'retries' => null,
+            'observability' => ['observer' => static function (array $event) use (&$probes) {
+                if ($event['operation'] === 'info') {
+                    $probes[] = $event['probes'];
+                }
+            }],
             'node_pool' => [
                 'resurrect' => true,
                 'sniff_interval' => 1,
+                'sniff_max_hosts' => 1,
+                'sniff_timeout' => 3,
             ],
         ];
         $client = EsClientFactory::fromConfig($config);
@@ -39,6 +47,8 @@ class ClusterNodePoolTest extends TestCase
         } else {
             $pool = $raw->getTransport()->getNodePool();
             $this->assertInstanceOf(SniffingNodePool::class, $pool);
+            $this->assertGreaterThanOrEqual(1, $probes[0]);
+            $this->assertLessThanOrEqual(2, $probes[0]);
             $pool->resetSniffTimer();
 
             // 单独用固定的种子节点验证真实 HEAD / 探活，避免定时嗅探换池掩盖探活失败。

@@ -6,9 +6,9 @@ use Lowell\EsQueryBuilder\Advanced\ResponseGuard;
 use Lowell\EsQueryBuilder\Client\EsClientFactory;
 use Lowell\EsQueryBuilder\Document\BulkManager;
 use Lowell\EsQueryBuilder\Index\IndexManager;
-use Lowell\EsQueryBuilder\Query\QueryBuilder;
 
 require dirname(__DIR__) . '/vendor/autoload.php';
+require __DIR__ . '/nested-scale-query.php';
 
 if (getenv('ES_INTEGRATION') !== '1' || !getenv('ES_HOSTS') || !getenv('ES_PASSWORD')) {
     throw new RuntimeException('Set ES_INTEGRATION=1, ES_HOSTS and ES_PASSWORD for a disposable test cluster.');
@@ -42,22 +42,6 @@ function nestedMedianMs(int $samples, callable $run): float
 $index = 'lowell_esqb_test_nested_' . bin2hex(random_bytes(8));
 $owner = bin2hex(random_bytes(16));
 $indices = new IndexManager($client);
-$build = static function (array $values, string $mode, bool $scoring = false) use ($client, $index): QueryBuilder {
-    $query = new QueryBuilder($client, $index, [
-        'skip_bootstrap' => true,
-        'optimization' => ['merge_nested_terms' => $mode === 'merged'],
-    ]);
-    $query->orderBy('rank');
-    if ($mode === 'explicit') {
-        return $query->whereNestedIn('attrs', ['code' => 'C'], 'opt', $values);
-    }
-    return $query->where(static function (QueryBuilder $group) use ($values): void {
-        foreach ($values as $value) {
-            $group->whereNested('attrs', static fn ($child) => $child
-                ->where('code', 'term', 'C')->where('opt', 'term', $value), 'should');
-        }
-    }, boolean: $scoring ? 'must' : 'filter');
-};
 
 $cases = [];
 $sizes = [10, 100, 500, 1000];
@@ -94,20 +78,10 @@ try {
         $expected[] = (string) $n;
         $values = range(1, $n);
         foreach (['expanded', 'merged', 'explicit'] as $mode) {
-            $query = $build($values, $mode);
-            $stats = $query->queryStats();
+            $query = nestedScaleQuery($client, $index, $values, $mode);
+            $case = nestedScaleShape($query, $mode, $n, $cases[$n]['expanded']['bytes'] ?? null);
             $expanded = $mode === 'expanded';
-            if ($stats['nested_count'] !== ($expanded ? $n : 1)
-                || $stats['terms_count'] !== ($expanded ? 0 : 1)
-                || $stats['terms_values'] !== ($expanded ? 0 : $n)
-                || (!$expanded && $stats['optimized_bytes'] >= $cases[$n]['expanded']['bytes'])) {
-                throw new RuntimeException("Unexpected {$mode} DSL for {$n} candidates.");
-            }
-            $case = [
-                'bytes' => $stats['optimized_bytes'], 'nested' => $stats['nested_count'],
-                'terms_values' => $stats['terms_values'],
-                'build_ms' => nestedMedianMs(11, static fn () => $build($values, $mode)->toDslJson()),
-            ];
+            $case['build_ms'] = nestedMedianMs(11, static fn () => nestedScaleQuery($client, $index, $values, $mode)->toDslJson());
             // 先通过构建器验证实际执行路径。只允许展开组的 ES 子句数上限阻止对照查询。
             try {
                 $ids = $query->get()->pluck('_id')->all();
@@ -140,7 +114,7 @@ try {
     // 计分时两个独立的 nested 命中对同一主文档有叠加贡献，不能被一个 terms 取代。
     $scoring = [];
     foreach (['expanded', 'merged'] as $mode) {
-        $query = $build(range(1, 10), $mode, true);
+        $query = nestedScaleQuery($client, $index, range(1, 10), $mode, true);
         $body = json_decode($query->toDslJson(), true, 512, JSON_THROW_ON_ERROR);
         $body['track_scores'] = true;
         $response = $client->search(['index' => $index, 'body' => $body]);

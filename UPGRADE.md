@@ -21,6 +21,9 @@
 16. 统一升级共享同一缓存仓库和前缀的读写进程并重启队列。新版缓存键加入共享拓扑版本，旧条目按原 TTL 过期。核对写入账号的别名元数据读取权限，权限受限时更大范围的失效会降低命中率。补偿队列应允许保留目标 `_all`，并原样传给 `QueryBuilder::retryCacheInvalidation()`。详见[缓存失效失败与补偿](README.md#缓存失效失败与补偿)。
 17. 普通 PIT 调用保留原有行为。若子类覆盖了 `pitIterator()`，请在签名末尾加入 `bool $strict = false` 并向父类传递该选项。用于对账时，先将业务时间和允许固化的名单转成固定值，再启用[严格导出](README.md#严格导出)。检查首屏精确计数成本与导出失败时的临时文件清理。
 18. 已有 `whereNestedIn()` 调用无需更改。若要自动合并符合条件的 nested 过滤组，将 `'merge_nested_terms' => env('ES_DSL_MERGE_NESTED_TERMS', false)` 合并到 `elasticsearch.query_builder.optimization`，按[DSL 优化与复杂度](README.md#dsl-优化与复杂度)核对候选上限和命中集合后再启用。
+19. 如果已发布配置，可在 `elasticsearch.client.node_pool` 合并 `sniff_max_hosts`（默认 256）和 `sniff_timeout`（默认 5 秒），仅启用 SDK 8/9 定期嗅探时生效。节点数很多或网络较慢时先核对探测预算。更新配置缓存并重启常驻进程。Scroll 的结果处理器现在绑定到请求副本，需跨请求保留的状态请存入共享服务。
+20. 如需控制大条目，在 `elasticsearch.query_builder` 合并 `cache_max_rows` 和 `cache_max_bytes`，默认均为 `null`。设限后使用独立的缓存键，留意切换时的短期回源量。可在测试集群用 `php scripts/check-performance-baseline.php` 记录当前基线。
+21. 更新[告警规则](README.md#接入日志或指标)。通过 `write_confirmed === false` 识别未完全确认的写入，同时保留 `outcome` 和 `error_type` 以区分部分成功、超时和异常响应。收到告警后先核对实际写入，避免自动重试。
 
 ## 升级到 1.0.0
 

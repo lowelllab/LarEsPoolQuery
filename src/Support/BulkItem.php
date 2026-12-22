@@ -4,9 +4,62 @@ declare(strict_types=1);
 
 namespace Lowell\EsQueryBuilder\Support;
 
+use Closure;
+use UnexpectedValueException;
+
 /** @internal 批量写入和请求观测共享逐项判定，出错时不读取原始错误文本。 */
 final class BulkItem
 {
+    /**
+     * 逐项核对动作和结果，只访问请求中的动作行，避免额外复制操作列表或遍历文档内容。
+     * @param null|Closure(string): void $onSuccess 通知管理器失效实际写入的索引。
+     * @param null|Closure(int): void $onFailure 观测端只接收状态码。
+     * @return int 失败项数
+     */
+    public static function inspect(
+        array $response,
+        ?array $requestBody,
+        ?Closure $onSuccess = null,
+        ?Closure $onFailure = null,
+    ): int {
+        $items = $response['items'] ?? null;
+        if (!is_bool($response['errors'] ?? null) || !is_int($response['took'] ?? null)
+            || !is_array($items) || !array_is_list($items) || $items === []) {
+            throw new UnexpectedValueException('Incomplete Elasticsearch bulk response.');
+        }
+        $line = $failed = 0;
+        foreach ($items as $i => $item) {
+            $detail = self::detail($item);
+            if ($detail === null) {
+                throw new UnexpectedValueException("Invalid Elasticsearch bulk response at offset {$i}.");
+            }
+            if ($requestBody !== null) {
+                $action = array_key_first($item);
+                $metadata = $requestBody[$line] ?? null;
+                if (!is_array($metadata) || count($metadata) !== 1 || array_key_first($metadata) !== $action) {
+                    throw new UnexpectedValueException("Mismatched Elasticsearch bulk action at offset {$i}.");
+                }
+                $line += $action === 'delete' ? 1 : 2;
+            }
+            if (self::failed($detail)) {
+                ++$failed;
+                $onFailure?->__invoke($detail['status']);
+                continue;
+            }
+            if (!is_string($detail['_index'] ?? null) || $detail['_index'] === '' || !isset($detail['_id'])) {
+                throw new UnexpectedValueException("Missing bulk document metadata at offset {$i}.");
+            }
+            $onSuccess?->__invoke($detail['_index']);
+        }
+        if ($requestBody !== null && $line !== count($requestBody)) {
+            throw new UnexpectedValueException('Incomplete Elasticsearch bulk response.');
+        }
+        if ($response['errors'] && !$failed) {
+            throw new UnexpectedValueException('Elasticsearch reported bulk errors without a failed item.');
+        }
+        return $failed;
+    }
+
     public static function detail(mixed $item, ?string $expectedAction = null): ?array
     {
         if (!is_array($item) || count($item) !== 1) {

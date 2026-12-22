@@ -9,6 +9,7 @@ use Lowell\EsQueryBuilder\Cache\WriteCacheInvalidator;
 use Lowell\EsQueryBuilder\Contracts\IndexClientInterface;
 use Lowell\EsQueryBuilder\Support\QueryStructure;
 use Lowell\EsQueryBuilder\Support\WriteGuard;
+use Lowell\EsQueryBuilder\Support\WriteResponse;
 use RuntimeException;
 use UnexpectedValueException;
 
@@ -165,7 +166,7 @@ final class AliasManager
             // 部分失败或响应丢失时也可能已有动作生效。
             WriteCacheInvalidator::metadataChanged($this->client, ...$targets);
         }
-        if (($response['errors'] ?? false) !== false || ($response['acknowledged'] ?? null) !== true) {
+        if (!WriteResponse::aliases($response)) {
             throw new RuntimeException('Alias update failed or was not acknowledged. Check the aliases before retrying.');
         }
         return $response;

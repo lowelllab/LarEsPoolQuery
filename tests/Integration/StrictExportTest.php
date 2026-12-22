@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Lowell\EsQueryBuilder\Tests\Integration;
 
+use Fiber;
 use InvalidArgumentException;
 use Lowell\EsQueryBuilder\Advanced\PointInTime;
 use Lowell\EsQueryBuilder\Contracts\EsClientInterface;
@@ -73,6 +74,39 @@ final class StrictExportTest extends TestCase
     private function lookup(): array
     {
         return ['index' => $this->list, 'id' => 'batch', 'path' => 'allowed'];
+    }
+
+    public function test_suspended_reads_project_their_own_fields_after_another_fiber_changes_the_builder(): void
+    {
+        $client = $this->app->make(EsClientInterface::class);
+        $previous = Telemetry::forClient($client);
+        Telemetry::register($client, ['observer' => static function (array $event): void {
+            // 真实搜索已经返回，构建器尚未执行 processResults()。
+            if ($event['operation'] === 'search' && Fiber::getCurrent() !== null) {
+                Fiber::suspend('searched');
+            }
+        }]);
+        try {
+            foreach (['uncached', 'cached', 'scroll'] as $mode) {
+                $query = (clone $this->query)->withCache($mode === 'cached')->select('sku as original');
+                $read = new Fiber(static fn () => $mode === 'scroll'
+                    ? $query->scrollPaginate(4, '1m', static fn ($id) => null)->items()
+                    : $query->get()->all());
+                $this->assertSame('searched', $read->start(), $mode);
+                $query->select('sku as later');
+                $read->resume();
+                $rows = $read->getReturn();
+                $this->assertSame(['item-A', 'item-B', 'item-C', 'item-D'], array_column($rows, '_id'));
+                $this->assertSame(['A', 'B', 'C', 'D'], array_column($rows, 'original'));
+                $this->assertSame([], array_column($rows, 'later'));
+                if ($mode === 'cached') {
+                    $query->select('sku as original');
+                    $this->assertSame($rows, $query->get()->all());
+                }
+            }
+        } finally {
+            Telemetry::register($client, $previous);
+        }
     }
 
     public function test_strict_mode_rejects_dynamic_inputs_before_opening_the_snapshot(): void

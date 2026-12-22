@@ -9,6 +9,7 @@ use Lowell\EsQueryBuilder\Advanced\ResponseGuard;
 use Lowell\EsQueryBuilder\Cache\WriteCacheInvalidator;
 use Lowell\EsQueryBuilder\Contracts\IndexClientInterface;
 use Lowell\EsQueryBuilder\Support\WriteGuard;
+use Lowell\EsQueryBuilder\Support\WriteResponse;
 use RuntimeException;
 use stdClass;
 
@@ -79,7 +80,7 @@ final class IndexManager
         } finally {
             WriteCacheInvalidator::invalidateSnapshot($this->client, $index, $before);
         }
-        if (($response['_shards']['failed'] ?? null) !== 0) {
+        if (!WriteResponse::refreshed($response)) {
             throw new RuntimeException("Elasticsearch did not confirm a successful refresh for {$index}.");
         }
         ResponseGuard::assertComplete($response);
@@ -135,15 +136,15 @@ final class IndexManager
         } finally {
             // 集群状态更新超时仍可能已生效，不能继续复用旧缓存。
             if ($creating) {
-                WriteCacheInvalidator::indexCreated($this->client, $targets, ($response['acknowledged'] ?? null) === true);
+                WriteCacheInvalidator::indexCreated($this->client, $targets, WriteResponse::acknowledged($response ?? []));
             } else {
                 WriteCacheInvalidator::metadataChanged($this->client, ...$targets);
             }
         }
-        if (($response['acknowledged'] ?? null) !== true) {
+        if (!WriteResponse::acknowledged($response)) {
             throw new RuntimeException("Index change not acknowledged for {$targets[0]}. Check the cluster before retrying.");
         }
-        if (($response['shards_acknowledged'] ?? true) !== true) {
+        if (!WriteResponse::shardsReady($response)) {
             throw new RuntimeException("Index {$targets[0]} was created but the requested shards are not ready.");
         }
         return $response;

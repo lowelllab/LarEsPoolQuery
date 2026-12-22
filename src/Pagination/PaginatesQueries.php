@@ -404,6 +404,12 @@ trait PaginatesQueries
     /** 默认使用 session 中独立的滚动快照，后续请求请沿用 nextPageUrl()。 */
     public function scrollPaginate(int $perPage = 15, string $scroll = '1m', $storeScrollIdCallback = null)
     {
+        // 搜索期间其他 Fiber 可能更改字段投影，结果处理器必须绑定到发起请求时的副本。
+        return (clone $this)->scrollRequest($perPage, $scroll, $storeScrollIdCallback);
+    }
+
+    private function scrollRequest(int $perPage, string $scroll, $storeScrollIdCallback)
+    {
         $context = PaginationContext::resolve($this->config['pagination_context'] ?? null);
         $page = SearchAfterPaginator::positiveInt($context->input('page', 1), 'page');
         if ($perPage < 1 || $perPage > $this->maxResultWindow()) {

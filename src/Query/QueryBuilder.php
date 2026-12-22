@@ -43,6 +43,8 @@ class QueryBuilder
         'cache_scope' => '',
         'cache_strategy' => 'default',
         'cache_full_result_threshold' => 1000,
+        'cache_max_rows' => null,
+        'cache_max_bytes' => null,
         'cache_retry_max' => 3,
         'cache_retry_delay' => 200000,
         'lock_ttl_factor' => 1.5,
@@ -96,6 +98,11 @@ class QueryBuilder
         $this->config['server_info_ttl'] = ServerInfoCache::ttl($client, $this->config['server_info_ttl']);
         foreach (['server_info_cache_max_entries', 'mapping_cache_max_entries', 'mapping_cache_ttl'] as $key) {
             $this->config[$key] = MetadataCache::nonNegativeInt($this->config[$key], $key);
+        }
+        foreach (['cache_max_rows', 'cache_max_bytes'] as $key) {
+            if ($this->config[$key] !== null) {
+                $this->config[$key] = MetadataCache::nonNegativeInt($this->config[$key], $key);
+            }
         }
         $this->config['optimization'] = $this->optimizationOptions(
             $config['optimization'] ?? [],

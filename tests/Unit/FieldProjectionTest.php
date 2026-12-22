@@ -126,6 +126,37 @@ final class FieldProjectionTest extends TestCase
         $this->assertArrayNotHasKey('later', $read->getReturn());
     }
 
+    public function test_overlapping_scroll_requests_keep_their_own_field_aliases(): void
+    {
+        $client = new class extends FakeEsClient {
+            public function search(array $params): array
+            {
+                $id = Fiber::suspend($params['_source']);
+                return ['_scroll_id' => $id, 'hits' => [
+                    'total' => ['value' => 1, 'relation' => 'eq'],
+                    'hits' => [['_id' => $id, '_source' => ['name' => 'book']]],
+                ]];
+            }
+        };
+        $query = new QueryBuilder($client, 'test_index', ['skip_bootstrap' => true]);
+        $read = fn () => $query->scrollPaginate(1, '1m', static fn ($id) => null)->items()[0];
+        $query->select('name as first');
+        $first = new Fiber($read);
+        $this->assertSame(['name'], $first->start());
+        $query->select('name as second');
+        $second = new Fiber($read);
+        $this->assertSame(['name'], $second->start());
+        $query->select('name as third');
+        $second->resume('b');
+        $first->resume('a');
+        foreach ([[$first, 'first', 'a'], [$second, 'second', 'b']] as [$fiber, $alias, $id]) {
+            $row = $fiber->getReturn();
+            $this->assertSame($id, $row['_id']);
+            $this->assertSame('book', $row[$alias] ?? null);
+            $this->assertArrayNotHasKey('third', $row);
+        }
+    }
+
     #[TestWith([['person' => null, 'name' => 'Ada']])]
     #[TestWith([['name' => null, 'person' => 'Ada']])]
     public function test_unexpected_source_collisions_are_detected_in_either_order(array $source): void

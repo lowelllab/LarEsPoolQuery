@@ -50,7 +50,9 @@ class EsClientFactory
      *     node_pool?: array{
      *         resurrect?: bool|string,
      *         sniff_on_start?: bool|string,
-     *         sniff_interval?: int
+     *         sniff_interval?: int,
+     *         sniff_max_hosts?: int|string,
+     *         sniff_timeout?: int|float|string
      *     }
      * } $config
      * @return EsClientInterface&DocumentClientInterface&IndexClientInterface&PointInTimeClientInterface&SqlClientInterface
@@ -91,10 +93,8 @@ class EsClientFactory
             $sniffOnStart = filter_var($nodePoolCfg['sniff_on_start'] ?? false, FILTER_VALIDATE_BOOLEAN);
             $client = self::buildV7($hosts, $username, $password, $sslVerification, $retries, $sniffOnStart, $monitor);
         } else {
-            $resurrect = filter_var($nodePoolCfg['resurrect'] ?? true, FILTER_VALIDATE_BOOLEAN);
-            $sniffInterval = (int) ($nodePoolCfg['sniff_interval'] ?? 0);
             $client = self::buildModern(
-                $hosts, $username, $password, $sslVerification, $retries, $resurrect, $sniffInterval, $monitor,
+                $hosts, $username, $password, $sslVerification, $retries, $nodePoolCfg, $monitor,
             );
         }
 
@@ -199,10 +199,11 @@ class EsClientFactory
         ?string $password,
         bool $sslVerification,
         int $retries,
-        bool $resurrect,
-        int $sniffInterval,
+        array $nodePoolCfg,
         RequestMonitor $monitor,
     ): ModernClient {
+        $resurrect = filter_var($nodePoolCfg['resurrect'] ?? true, FILTER_VALIDATE_BOOLEAN);
+        $sniffInterval = (int) ($nodePoolCfg['sniff_interval'] ?? 0);
         $resurrectImpl = $resurrect
             ? new BasicAuthElasticsearchResurrect($username, $password, $sslVerification, $monitor)
             : new \Elastic\Transport\NodePool\Resurrect\NoResurrect();
@@ -210,6 +211,7 @@ class EsClientFactory
         if ($sniffInterval > 0) {
             $nodePool = new SniffingNodePool(
                 $resurrectImpl, $sniffInterval, $username, $password, $sslVerification, monitor: $monitor,
+                options: $nodePoolCfg,
             );
         } else {
             $nodePool = new \Elastic\Transport\NodePool\SimpleNodePool(

@@ -228,7 +228,7 @@ final class RequestMonitorTest extends TestCase
     #[TestWith([['errors' => true, 'items' => [['private-data']]], 'partial', 'partial_response'])]
     #[TestWith([['failures' => [['private-error']]], 'partial', 'partial_response'])]
     #[TestWith([['acknowledged' => false], 'failure', 'server'])]
-    #[TestWith([['took' => 0], 'success', null])]
+    #[TestWith([['took' => 0], 'failure', 'invalid_response'])]
     public function test_http_success_can_still_report_partial_or_failed_results(array $body, string $outcome, ?string $type): void
     {
         $monitor = $this->monitor();

@@ -69,18 +69,20 @@ final class BulkManager
         $options = $this->visibility->options($options, self::OPTIONS);
         $target = PhysicalBulkTarget::fromOptions($this->client, $index, $options);
         unset($options['require_physical_index']);
-        $body = $actions = [];
+        $body = [];
+        $count = 0;
 
         foreach ($operations as $operation) {
-            $actions[] = $this->append($body, $operation);
+            $this->append($body, $operation);
             // delete 只占一行，其余操作占两行。按操作数切分，保证元数据与文档同批。
-            if (count($actions) === $chunkSize) {
-                yield $this->submit($index, $options, $body, $actions, $target);
-                $body = $actions = [];
+            if (++$count === $chunkSize) {
+                yield $this->submit($index, $options, $body, $target);
+                $body = [];
+                $count = 0;
             }
         }
-        if ($actions !== []) {
-            yield $this->submit($index, $options, $body, $actions, $target);
+        if ($count > 0) {
+            yield $this->submit($index, $options, $body, $target);
         }
     }
 
@@ -88,7 +90,6 @@ final class BulkManager
         string $index,
         array $options,
         array $body,
-        array $actions,
         ?PhysicalBulkTarget $target,
     ): array {
         $aliases = $target?->verify();
@@ -98,7 +99,7 @@ final class BulkManager
             fn () => $this->client->bulk(['index' => $index, 'body' => $body] + $options),
             ...($aliases ?? []),
         );
-        $failed = $this->checkBatch($index, $actions, $response, $aliases);
+        $failed = $this->checkBatch($index, $body, $response, $aliases);
         return self::summary($response['items'], $response['took'], $failed);
     }
 
@@ -157,7 +158,7 @@ final class BulkManager
         }
     }
 
-    private function append(array &$body, mixed $operation): string
+    private function append(array &$body, mixed $operation): void
     {
         if (!is_array($operation) || !in_array($operation['action'] ?? null, self::ACTIONS, true)) {
             throw new InvalidArgumentException('Expected a bulk index, create, update, upsert or delete operation.');
@@ -185,7 +186,7 @@ final class BulkManager
                 throw new InvalidArgumentException('A bulk delete cannot contain a document.');
             }
             $body[] = ['delete' => $metadata];
-            return 'delete';
+            return;
         }
 
         $document = $operation['document'] ?? null;
@@ -201,41 +202,19 @@ final class BulkManager
             'upsert' => ['doc' => $document, 'doc_as_upsert' => true],
             default => $document,
         };
-        return $verb;
     }
 
     /**
      * 每批立即失效缓存，即使后续批次中断也不会遗漏已写入的数据。
      * @param list<string>|null $aliases 已核验物理索引的别名。null 表示允许通过别名写入。
      */
-    private function checkBatch(string $index, array $actions, array $response, ?array $aliases): int
+    private function checkBatch(string $index, array $body, array $response, ?array $aliases): int
     {
         $written = [];
-        $failed = 0;
         try {
-            $items = $response['items'] ?? null;
-            if (!is_bool($response['errors'] ?? null) || !is_int($response['took'] ?? null)
-                || !is_array($items) || !array_is_list($items) || count($items) !== count($actions)) {
-                throw new UnexpectedValueException('Incomplete Elasticsearch bulk response.');
-            }
-            foreach ($items as $i => $item) {
-                $action = $actions[$i];
-                $detail = BulkItem::detail($item, $action);
-                if ($detail === null) {
-                    throw new UnexpectedValueException("Invalid Elasticsearch bulk response for {$action} at offset {$i}.");
-                }
-                if (BulkItem::failed($detail)) {
-                    ++$failed;
-                    continue;
-                }
-                if (!is_string($detail['_index'] ?? null) || $detail['_index'] === '' || !isset($detail['_id'])) {
-                    throw new UnexpectedValueException("Missing bulk document metadata at offset {$i}.");
-                }
-                $written[] = $detail['_index'];
-            }
-            if ($response['errors'] && !$failed) {
-                throw new UnexpectedValueException('Elasticsearch reported bulk errors without a failed item.');
-            }
+            $failed = BulkItem::inspect($response, $body, onSuccess: static function (string $target) use (&$written) {
+                $written[] = $target;
+            });
             // 处理完整批次后再报错，保证所有成功项实际写入的索引都能失效。
             if ($aliases !== null && array_diff($written, [$index])) {
                 throw new UnexpectedValueException('Bulk wrote to a different physical index. Check the results before retrying.');

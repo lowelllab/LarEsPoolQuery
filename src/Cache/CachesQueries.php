@@ -79,9 +79,7 @@ trait CachesQueries
         }
 
         return $this->withCacheSnapshot($requests, function () use ($page, $perPage, $load) {
-            $cache = new QueryCacheManager(
-                $this->getPaginateCacheKey($page, $perPage), signal: $this->cacheSignal(...), cache: $this->activeCache,
-            );
+            $cache = $this->resultCache($this->getPaginateCacheKey($page, $perPage));
             return $cache->remember(
                 $this->cacheSnapshot['ttl'],
                 $this->determineLockTTL(),
@@ -160,7 +158,16 @@ trait CachesQueries
         }
     }
 
-    /** 缓存键可能包含业务前缀。对外只提供操作类型、缓存结果与等待指标。 */
+    private function resultCache(string $pageKey, ?string $fullKey = null): QueryCacheManager
+    {
+        return new QueryCacheManager(
+            $pageKey, $fullKey, $this->cacheSignal(...), $this->activeCache,
+            $this->config['cache_max_rows'], $this->config['cache_max_bytes'],
+            $this->config['log_queries'] || Telemetry::forClient($this->client)->enabled(),
+        );
+    }
+
+    /** 只记录状态、原因和数值指标，键和结果可能包含业务数据。 */
     private function cacheSignal(bool $page, string $outcome, array $metrics = []): void
     {
         $operation = $page ? 'cache.paginate' : 'cache.get';
@@ -176,7 +183,7 @@ trait CachesQueries
         $cacheKey = $this->generateCacheKey();
         // 游标或子类改写的分页窗口无法用构建器的 offset / limit 在本地切片。
         $fullKey = $this->canSliceFullResult($params) ? $this->generateFullResultCacheKey() : null;
-        $cache = new QueryCacheManager($cacheKey, $fullKey, $this->cacheSignal(...), $this->activeCache);
+        $cache = $this->resultCache($cacheKey, $fullKey);
         return $cache->remember(
             $this->cacheSnapshot['ttl'],
             $this->determineLockTTL(),
@@ -192,7 +199,7 @@ trait CachesQueries
 
     protected function retryGetCache(string $cacheKey, ?string $fullKey = null)
     {
-        $hit = (new QueryCacheManager($cacheKey, $fullKey, $this->cacheSignal(...), $this->activeCache))->retry(
+        $hit = $this->resultCache($cacheKey, $fullKey)->retry(
             $this->applyPaginationToCachedResult(...),
             $this->config['cache_retry_max'],
             $this->config['cache_retry_delay'],
@@ -262,6 +269,10 @@ trait CachesQueries
             'version' => $this->version,
             'aliases' => $this->fieldAliases,
         ] + $requests;
+        // 避免更严格的策略读入其他进程写入的大条目。未配置限制时沿用原键。
+        if ($this->config['cache_max_rows'] !== null || $this->config['cache_max_bytes'] !== null) {
+            $data['payload_limits'] = [$this->config['cache_max_rows'], $this->config['cache_max_bytes']];
+        }
         if ($this->fieldAliases) {
             // 带别名的旧缓存可能忽略了点路径，或已经覆盖了同名字段。
             $data['projection_version'] = 2;

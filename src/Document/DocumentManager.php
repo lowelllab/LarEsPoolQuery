@@ -8,6 +8,7 @@ use InvalidArgumentException;
 use Lowell\EsQueryBuilder\Cache\WriteCacheInvalidator;
 use Lowell\EsQueryBuilder\Contracts\DocumentClientInterface;
 use Lowell\EsQueryBuilder\Support\WriteGuard;
+use Lowell\EsQueryBuilder\Support\WriteResponse;
 use UnexpectedValueException;
 
 /** 单文档操作使用明确的索引或别名。保留 ES 的 _id、_version、_seq_no 等元数据。 */
@@ -132,7 +133,7 @@ final class DocumentManager
         } else {
             WriteCacheInvalidator::invalidateResolved($this->client, $index);
         }
-        if (!in_array($response['result'] ?? null, ['created', 'updated', 'deleted', 'noop'], true)) {
+        if (!WriteResponse::document($response)) {
             throw new UnexpectedValueException('Unconfirmed Elasticsearch document write. Check the document before retrying.');
         }
         return $response;
@@ -166,8 +167,7 @@ final class DocumentManager
             // 别名可能在批次间切换，超时或中止也可能已经写入旧索引。
             WriteCacheInvalidator::invalidateSnapshot($this->client, $params['index'], $before);
         }
-        if (!is_int($response[$counter] ?? null) || ($response['timed_out'] ?? true)
-            || ($response['failures'] ?? null) !== []) {
+        if (!WriteResponse::byQuery($response, $counter)) {
             throw new ByQueryException($response);
         }
         return $response;
