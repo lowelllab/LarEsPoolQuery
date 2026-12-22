@@ -3,7 +3,7 @@ name: CI
 on:
   push:
     branches: [main, master]
-    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+    tags: ['v[0-9]+.[0-9]+.[0-9]+', 'v[0-9]+.[0-9]+.[0-9]+-RC[0-9]+']
   pull_request:
   workflow_dispatch:
     inputs:
@@ -35,6 +35,8 @@ jobs:
           php-version: '8.2'
           extensions: curl, json, mbstring, redis
           coverage: none
+      - name: Test release tag and Composer lock verification offline
+        run: sh scripts/test-release-tag.sh
       - name: Install analysis dependencies and check src
         run: |
           composer require --no-interaction --no-progress --prefer-dist 'elasticsearch/elasticsearch:9.6.*'
@@ -193,7 +195,7 @@ jobs:
       - uses: shivammathur/setup-php@v2
         with:
           php-version: ${{ matrix.php }}
-          extensions: curl, json, mbstring, pdo_mysql, redis
+          extensions: curl, json, mbstring, pdo_mysql, redis, zip
           coverage: none
 
       - name: Install matching framework and SDK
@@ -242,12 +244,19 @@ jobs:
       - name: Laravel discovery, config cache and live CRUD
         run: sh scripts/check-laravel.sh '${{ matrix.es-client }}' ${{ matrix.php == '8.5' && '13' || '12' }} local --live
 
+      - name: Install the candidate and verify Laravel upgrade or fresh installation
+        if: matrix.es == '7.17.29' || matrix.es == '8.19.0' || matrix.es == '9.6.0'
+        run: |
+          dist=$(mktemp -d)
+          sh scripts/build-candidate.sh "$dist"
+          sh scripts/check-release.sh '${{ matrix.es-client }}' ${{ matrix.php == '8.5' && '13' || '12' }} "$dist" --live
+
       - name: Install and verify the published GitHub tag in a clean Laravel app
         if: startsWith(github.ref, 'refs/tags/') || (github.event_name == 'workflow_dispatch' && inputs.published_tag != '' && matrix.php == '8.2')
         env:
           RELEASE_TAG: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || inputs.published_tag }}
         run: |
-          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 2
+          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-RC[1-9][0-9]*)?$ ]] || exit 2
           if [[ "$GITHUB_REF" == refs/tags/* ]]; then
             ES_TEST_EXPECTED_COMMIT="$(git rev-parse HEAD)"
             export ES_TEST_EXPECTED_COMMIT

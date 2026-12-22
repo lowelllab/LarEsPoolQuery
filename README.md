@@ -4,6 +4,8 @@ Laravel 风格的 Elasticsearch 查询构建器，支持链式 DSL、分页、�
 
 ## 安装
 
+**正在验证 [v2.0.0-RC1 本地候选包](docs/releases/v2.0.0-RC1.md)**。本文档覆盖候选功能。覆盖过 `pitIterator()` 或 `clearIndexCacheIn()` 的应用请先核对[迁移要求](UPGRADE.md)。
+
 首个稳定版 [v1.0.0](https://github.com/lowelllab/LarEsPoolQuery/releases/tag/v1.0.0) 通过 GitHub 标签发布。已有应用请先查看[升级与回滚指南](UPGRADE.md)和[变更记录](CHANGELOG.md)。若应用的 Composer 源尚未收录本包，先配置 GitHub VCS 仓库。
 
 ```bash
@@ -874,6 +876,7 @@ E2E 会在 `estest` 库创建 `esqb_product*` 表并写入 12 条商品，同步
 | PHPStan | `sh scripts/check-phpstan.sh` 在安装 SDK 9.6 及开发依赖后检查 `src/`，等级 3 |
 | 独立应用 | `sh scripts/check-consumer.sh '8.19.*' 12 --live` 创建临时应用，通过 Composer 安装本包副本和指定 SDK、Illuminate，验证读写、缓存失效及分页。省略 `--live` 只验证安装和加载 |
 | Laravel 宿主 | `sh scripts/check-laravel.sh '9.6.*' 13 local --live` 在空目录安装完整框架和当前工作树副本，验证包发现、配置发布与缓存、容器解析、文档增删改查和文件缓存。省略 `--live` 可在不连接 ES 的情况下检查安装和启动 |
+| 候选版分发 | [构建 ZIP 并用真实宿主升级和回滚](docs/releases/v2.0.0-RC1.md)。对比 v1.0.0 和候选包的 API，检查旧配置、新配置以及回滚后的文件缓存和索引数据 |
 | 已发布标签 | `sh scripts/check-laravel.sh '8.19.*' 12 v1.0.0 --live` 通过 Git 从 GitHub 安装该标签，核对来源、版本及提交，再运行宿主检查。可用 `ES_TEST_EXPECTED_COMMIT` 指定预期的完整提交哈希 |
 | 严格 PIT 压测 | `php scripts/check-pagination-load.php 1000000 2000` 写入 100 万条文档，以严格模式按每页 2000 条遍历并逐条核对 ID 和排序值，输出耗时、请求数、PHP 峰值内存及请求延迟分位数 |
 | 常驻进程 | `php scripts/check-long-running.php 500` 在同一个 Laravel 容器中模拟连续请求，检查两种作用域、别名切换、对象释放、缓存命中并报告内存变化 |

@@ -1,6 +1,9 @@
 # Changelog
 
-## 未发布
+## 2.0.0-RC1（本地候选，未发布）
+
+- **子类兼容性**。两个构建器的 `pitIterator()` 和 `clearIndexCacheIn()` 新增可选尾参。旧子类覆盖签名需同步调整，详见[升级指南](UPGRADE.md)。
+- 增加[候选 ZIP 构建和分发验证](docs/releases/v2.0.0-RC1.md)，核对标签、API 差异、Composer 来源、Laravel 12 升级与回滚及 Laravel 13 新装。
 
 - SDK 8/9 定期嗅探限制探测缓存、每轮地址数量和耗时，淘汰已离开拓扑的地址。Scroll 分页独立保存请求投影，避免并发 Fiber 串用字段别名。
 - 请求事件新增 `transport_outcome` 和 `write_confirmed`，按管理器的确认条件识别分片未就绪、Bulk 缺项和响应不完整，保留写入防重放策略。
