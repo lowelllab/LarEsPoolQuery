@@ -647,12 +647,16 @@ $bulk = new BulkManager($client, visibility: 'searchable');
 - 结果缓存只保存数组、标量和 `null`，命中时重建标准集合及分页状态。可以保留 [Laravel 13 的缓存反序列化限制](https://laravel.com/php/docs/13.x/upgrade#cache-serializable_classes-configuration) `cache.serializable_classes=false`。自定义集合子类、含对象、资源或引用的结果会正常返回，但不会写入结果缓存。
 - 单独淘汰索引版本键后，首次读取或失效都会生成新的随机版本。Redis 通过 Lua 原子初始化和递增，其他支持锁的存储在锁内复查版本。结果缓存取得锁后复查，等待耗尽时直接查 ES 且不覆盖持锁者的数据。默认最多等待 3 轮，初始 200 毫秒，逐轮翻倍，单轮上限 1 秒。可配置 `ES_CACHE_RETRY_MAX`、`ES_CACHE_RETRY_DELAY`（微秒）。
 - 多进程部署建议使用同一 Redis 缓存和锁连接。缓存驱动不支持锁、版本读取失败或缓存不可用时直接查询 ES。缓存写入失败不会重放搜索。搜索超时、分片失败和部分响应会报错，不写入缓存。
-- 按条件写入和刷新通过索引元数据解析别名。缺少元数据读取权限时只能保证请求名失效。使用原生客户端、跳过映射加载或在包外切换别名时，请对相关名称调用 `QueryBuilder::clearIndexCache($name)` 和 `QueryBuilder::clearMappingCache($name)`。跳过映射加载时须显式覆盖读别名及物理写入目标。
+- 宿主配置缓存后，`updateByQuery()`、`deleteByQuery()` 和 `IndexManager::refresh()` 在请求前后各读取一次别名绑定，保留原始请求的过滤和路由。结束时合并两次读到的物理索引与别名并轮换结果版本。部分失败、超时或响应丢失也会执行失效。需要写完即可搜到时请设置 `visibility=searchable` 或在目标稳定时显式刷新。
+- `IndexManager::create()` 创建后读取实际绑定，将模板自动添加的别名和请求中的别名一起纳入结果与 Mapping 失效。建议授予元数据读取权限。绑定不完整、建索引结果未确认，或按条件写入和刷新期间检测到目标的映射版本变化时，会轮换同一缓存仓库和前缀下的共享版本。这会让无关索引的旧结果也失效，不会清空 Redis 或 FileStore。
+- 两次检查之间的多次切换依赖本包管理器更新共享版本。包外切换、跨仓库写入、传输超时后仍在 ES 运行的任务无法靠这两次检查保证最终可见性。应协调切换时间，待任务完成并刷新后对受影响的物理索引和别名调用 `QueryBuilder::clearIndexCache($name)` 和 `QueryBuilder::clearMappingCache($name)`。使用 `skip_bootstrap` 跳过映射加载时，普通文档或批量写入也应显式覆盖其他读别名。
 - 工厂创建的适配器可直接传给四个管理器的构造函数。`EsClientInterface` 保持原样。自定义只读客户端可继续用于查询，需要写入时可在 Laravel 中另行绑定 `Contracts\DocumentClientInterface` 和 `Contracts\IndexClientInterface`。
 
 #### 缓存失效失败与补偿
 
-管理器在更新版本失败后尝试删除版本键。若删除也失败，本进程会标记该缓存仓库的待补偿键，再次读取前先尝试恢复，仍失败就直接查询 ES。进程退出会丢失本地标记，其他进程也无法看到该标记。需要跨进程恢复的应用，请把目标名交给独立于故障缓存的持久化队列，恢复期间关闭相关查询的结果缓存。
+管理器更新版本失败后会尝试删除版本键。若删除也失败，本进程会标记该仓库的待补偿键。若 Laravel 已绑定 `cache` 服务但无法解析默认仓库，则按写入客户端记录待补偿目标，并发出 `cache.invalidate` 事件，错误类型为 `repository`。该客户端再次取得仓库后，先补偿未确认的版本，仍有失败时绕过结果缓存。未配置缓存的独立宿主无需提供补偿回调。
+
+本地标记不会同步到其他进程，客户端销毁后也可能丢失。需要跨进程恢复时，请把目标名交给独立于故障缓存的持久化队列，恢复期间关闭相关查询的结果缓存。回调可能收到保留值 `_all`，它仅表示共享缓存版本，应原样传给下方补偿方法。切勿把回调参数传给 ES 写入或删除接口。
 
 ```php
 use Lowell\EsQueryBuilder\Cache\ClientCache;
@@ -791,6 +795,8 @@ composer test:unit
 # 测试其他集群版本时，在独立测试副本中执行 composer require "elasticsearch/elasticsearch:8.19.*" -W 等
 composer test:integration              # Docker ES @9200
 php scripts/check-redis-concurrency.php # 需 ext-redis、独立测试 Redis、ES_TEST_REDIS_HOST，可指定 ES_TEST_REDIS_PORT
+php scripts/check-write-consistency.php redis # 多进程切换别名、模板滚动、仓库故障及补偿
+php scripts/check-write-consistency.php file  # 子进程共享临时目录中的 FileStore
 php scripts/benchmark-queries.php 150   # 每个场景采样 150 次，使用独立测试集群
 composer test:e2e                      # MySQL(13306) 灌数 → ES → 查询构建器全链路
 php scripts/probe-pagination.php       # 使用上一步的测试数据核对页码和游标遍历

@@ -156,13 +156,15 @@ final class DocumentManager
 
     private function runByQuery(array $params, string $counter): array
     {
+        // 仅用快照标记待失效目标，写入仍走原别名以保留过滤与路由。
+        $before = WriteCacheInvalidator::snapshot($this->client, $params['index']);
         try {
             $response = $counter === 'updated'
                 ? $this->client->updateByQuery($params)
                 : $this->client->deleteByQuery($params);
         } finally {
-            // 多批操作即使超时或中止也可能已写入部分文档。
-            WriteCacheInvalidator::invalidateResolved($this->client, $params['index']);
+            // 别名可能在批次间切换，超时或中止也可能已经写入旧索引。
+            WriteCacheInvalidator::invalidateSnapshot($this->client, $params['index'], $before);
         }
         if (!is_int($response[$counter] ?? null) || ($response['timed_out'] ?? true)
             || ($response['failures'] ?? null) !== []) {

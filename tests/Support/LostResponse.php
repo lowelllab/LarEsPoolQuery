@@ -23,7 +23,7 @@ final class LostResponse implements ClientInterface
     public int $attempts = 0;
     public bool $dropped = false;
 
-    public function __construct(private readonly bool $live = false)
+    public function __construct(private readonly bool $live = false, private readonly ?string $method = null)
     {
     }
 
@@ -47,6 +47,9 @@ final class LostResponse implements ClientInterface
 
     public function sendRequest(RequestInterface $request): ResponseInterface
     {
+        if ($this->live && $this->method !== null && $this->method !== $request->getMethod()) {
+            return (new Client(['timeout' => 15]))->sendRequest($request);
+        }
         ++$this->attempts;
         if ($this->live) {
             $response = (new Client(['timeout' => 15]))->sendRequest($request);
@@ -62,6 +65,9 @@ final class LostResponse implements ClientInterface
     {
         $send = LegacyBuilder::singleHandler();
         return function (array $request) use ($send) {
+            if ($this->live && $this->method !== null && $this->method !== $request['http_method']) {
+                return $send($request);
+            }
             ++$this->attempts;
             $result = $this->live ? $send($request) : new CompletedFutureArray([
                 'status' => 200, 'body' => '', 'effective_url' => 'http://es.invalid:9200',

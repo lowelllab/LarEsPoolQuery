@@ -83,12 +83,14 @@ final class WriteRetryTest extends TestCase
 
     private function loseResponse(callable $write): void
     {
-        $loss = new LostResponse(live: true);
+        // 自动 ID 写入与按条件删除都使用 POST，前后的别名元数据 GET 必须正常返回。
+        $loss = new LostResponse(live: true, method: 'POST');
         $docs = new DocumentManager($loss->client());
         try {
             $write($docs);
         } catch (Throwable $error) {
             $this->assertTrue($loss->dropped, $error->getMessage());
+            $this->assertSame(1, $loss->attempts, 'Only one write may reach ES.');
             return;
         }
         $this->fail('The write returned success even though the original response was lost.');

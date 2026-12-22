@@ -61,7 +61,7 @@ final class IndexManager
         if ($body !== []) {
             $params['body'] = $body;
         }
-        return $this->change($targets, fn () => $this->client->createIndex($params));
+        return $this->change($targets, fn () => $this->client->createIndex($params), creating: true);
     }
 
     public function delete(string $index): array
@@ -73,10 +73,11 @@ final class IndexManager
     public function refresh(string $index): array
     {
         WriteGuard::target($index);
+        $before = WriteCacheInvalidator::snapshot($this->client, $index);
         try {
             $response = $this->client->refreshIndex(['index' => $index]);
         } finally {
-            WriteCacheInvalidator::invalidateResolved($this->client, $index);
+            WriteCacheInvalidator::invalidateSnapshot($this->client, $index, $before);
         }
         if (($response['_shards']['failed'] ?? null) !== 0) {
             throw new RuntimeException("Elasticsearch did not confirm a successful refresh for {$index}.");
@@ -127,13 +128,17 @@ final class IndexManager
         return [$index, ...array_map('strval', array_keys($metadata[$index]['aliases']))];
     }
 
-    private function change(array $targets, callable $request): array
+    private function change(array $targets, callable $request, bool $creating = false): array
     {
         try {
             $response = $request();
         } finally {
             // 集群状态更新超时仍可能已生效，不能继续复用旧缓存。
-            WriteCacheInvalidator::metadataChanged($this->client, ...$targets);
+            if ($creating) {
+                WriteCacheInvalidator::indexCreated($this->client, $targets, ($response['acknowledged'] ?? null) === true);
+            } else {
+                WriteCacheInvalidator::metadataChanged($this->client, ...$targets);
+            }
         }
         if (($response['acknowledged'] ?? null) !== true) {
             throw new RuntimeException("Index change not acknowledged for {$targets[0]}. Check the cluster before retrying.");

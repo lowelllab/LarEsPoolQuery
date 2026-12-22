@@ -33,7 +33,7 @@ trait FieldMapping
     protected static $mappingCache = null;
     private static int $mappingRevision = 0;
     private ?int $loadedMappingRevision = null;
-    private ?int $mappingGeneration = null;
+    private ?array $mappingGeneration = null;
     private bool $mappingCheckedForConditions = false;
     private float $mappingExpires = INF;
     /** 自动加载未成功时保留重试标志，与主动跳过引导、手动映射区分。 */
@@ -86,9 +86,12 @@ trait FieldMapping
         $cache = $this->activeCache ?? ClientCache::resolve($this->client);
         $generation = null;
         $reusable = QueryDependencies::singleIndex($this->index);
-        if ($reusable && $cache !== null) {
+        if ($cache === null && ClientCache::hasCache($this->client)) {
+            // 仓库未恢复，无法区分旧绑定与尚未建立版本的映射。
+            $reusable = false;
+        } elseif ($reusable && $cache !== null) {
             try {
-                $generation = QueryCacheManager::mappingVersion($this->index, $cache, $this->useCache);
+                $generation = QueryCacheManager::mappingGeneration($this->index, $cache, $this->useCache);
             } catch (CacheUnavailable $error) {
                 if ($this->activeCache !== null) {
                     throw $error;

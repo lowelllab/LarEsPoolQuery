@@ -271,6 +271,10 @@ trait CachesQueries
             $this->bootstrapFieldMapping();
             $data['mapping_versions'][$this->index] = $this->mappingGeneration;
         }
+        // 普通共享映射已包含拓扑版本，跳过引导或仅有进程内映射时单独核对。
+        if ($this->config['skip_bootstrap'] || $this->mappingGeneration === null) {
+            $data['topology_version'] = $this->versionForIndex(WriteCacheInvalidator::TOPOLOGY);
+        }
         $sources = $this->mappingSources;
         $targets = $lookupIndices;
         foreach ($requests as $params) {
@@ -347,7 +351,7 @@ trait CachesQueries
 
     protected static function indexCacheVersionKey(string $index): string
     {
-        return 'es_index_cache_version:' . $index;
+        return QueryCacheManager::indexKey($index);
     }
 
     public static function clearIndexCache(string $index)
@@ -365,8 +369,9 @@ trait CachesQueries
         if ($cache === null) {
             return false;
         }
-        self::clearMappingCache($index);
-        $mapping = QueryCacheManager::invalidate($index, QueryCacheManager::mappingKey($index), $cache);
+        self::clearMappingCache($index === WriteCacheInvalidator::TOPOLOGY ? null : $index);
+        $mapping = $index === WriteCacheInvalidator::TOPOLOGY
+            || QueryCacheManager::invalidate($index, QueryCacheManager::mappingKey($index), $cache);
         $result = QueryCacheManager::invalidate($index, self::indexCacheVersionKey($index), $cache);
         return $mapping && $result;
     }

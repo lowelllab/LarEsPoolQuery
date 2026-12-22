@@ -10,10 +10,7 @@ use Illuminate\Cache\TaggedCache;
 use Illuminate\Contracts\Cache\LockProvider;
 use Illuminate\Contracts\Cache\Repository;
 use Illuminate\Support\Collection;
-use Illuminate\Support\Facades\Log;
 use InvalidArgumentException;
-use Lowell\EsQueryBuilder\Contracts\EsClientInterface;
-use Lowell\EsQueryBuilder\Observability\Telemetry;
 use Lowell\EsQueryBuilder\Pagination\SearchAfterPaginator;
 use ReflectionReference;
 use stdClass;
@@ -27,31 +24,52 @@ final class QueryCacheManager
     /** @var WeakMap<Repository, array<string, stdClass>>|null 未补偿的版本不能用于读写结果。 */
     private static ?WeakMap $pending = null;
 
+    public static function indexKey(string $index): string
+    {
+        return 'es_index_cache_version:' . $index;
+    }
+
     public static function mappingKey(string $index): string
     {
         return 'es_mapping_cache_version:' . $index;
     }
 
-    /** 未开启结果缓存时仅观察已经存在的映射代次，不初始化缓存键。 */
+    /** 未开启结果缓存时只观察已存在的映射版本。 */
     public static function mappingVersion(string $index, Repository $cache, bool $initialize): ?int
     {
-        $key = self::mappingKey($index);
+        return self::mappingGeneration($index, $cache, $initialize)[0] ?? null;
+    }
+
+    /** @return array{?int,?int}|null 同时追踪单个目标和元数据不完整时的共享版本。 */
+    public static function mappingGeneration(string $index, Repository $cache, bool $initialize): ?array
+    {
         try {
             // ArrayStore 只在当前进程使用，本地 revision 已覆盖初始化和失效。
-            if ($cache->getStore() instanceof ArrayStore) {
+            $store = $cache->getStore();
+            if ($store instanceof ArrayStore) {
                 return null;
             }
-            if ($initialize) {
-                return self::version($key, $cache);
-            }
-            if (isset(self::$pending[$cache][$key])) {
-                throw new CacheUnavailable('Pending mapping invalidation.');
-            }
-            $value = $cache->get($key);
-            return $value === null ? null : self::parseVersion($value);
+            return [
+                self::observeVersion(self::mappingKey($index), $cache, $initialize),
+                $store instanceof LockProvider
+                    ? self::observeVersion(self::indexKey(WriteCacheInvalidator::TOPOLOGY), $cache, $initialize)
+                    : null,
+            ];
         } catch (Throwable $error) {
-            throw new CacheUnavailable('Cannot read mapping version.', 0, $error);
+            throw new CacheUnavailable('Cannot read mapping generation.', 0, $error);
         }
+    }
+
+    private static function observeVersion(string $key, Repository $cache, bool $initialize): ?int
+    {
+        if ($initialize) {
+            return self::version($key, $cache);
+        }
+        if (isset(self::$pending[$cache][$key])) {
+            throw new CacheUnavailable('Pending mapping invalidation.');
+        }
+        $value = $cache->get($key);
+        return $value === null ? null : self::parseVersion($value);
     }
 
     /** @param null|Closure(bool, string, array=): void $signal */
@@ -158,14 +176,19 @@ final class QueryCacheManager
         }
     }
 
-    public static function invalidate(string $index, string $key, ?Repository $cache = null, ?object $client = null): bool
-    {
+    public static function invalidate(
+        string $index,
+        string $key,
+        ?Repository $cache = null,
+        ?object $client = null,
+        bool $wait = true,
+    ): bool {
         try {
             $cache ??= ClientCache::defaultRepository();
             $store = $cache?->getStore();
             if ($store instanceof LockProvider) {
                 $ticket = self::$pending[$cache][$key] ?? null;
-                self::updateVersion($cache, $store, $key, true);
+                self::updateVersion($cache, $store, $key, true, $wait);
                 if ($ticket !== null) {
                     self::resolvePending($cache, $key, $ticket);
                 }
@@ -188,21 +211,9 @@ final class QueryCacheManager
                 // 保留待补偿标记，绝不重放 ES 写入。
             }
             $pending = isset(self::$pending[$cache][$key]);
-            if ($client instanceof EsClientInterface) {
-                $monitor = Telemetry::forClient($client);
-                $monitor->signal('cache.invalidate', 'error', [
-                    'error_type' => $key === self::mappingKey($index) ? 'mapping_version' : 'index_version',
-                ]);
-                $monitor->signal('cache.invalidate', $pending ? 'pending' : 'recovered');
-            }
-            try {
-                Log::warning('Failed to bump index cache version', ['pending' => $pending]);
-            } catch (Throwable) {
-                // 独立的静态失效入口可能没有可用的日志服务。
-            }
-            if ($pending && $client !== null) {
-                ClientCache::reportFailure($client, $index);
-            }
+            ClientCache::reportInvalidation(
+                $index, $key === self::mappingKey($index) ? 'mapping_version' : 'index_version', $pending, $client,
+            );
             return !$pending;
         }
     }

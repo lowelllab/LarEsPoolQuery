@@ -110,11 +110,14 @@ final class WriteRefreshTest extends TestCase
     ): void {
         $this->seedIndexVersions('live', 'v1', 'v2', 'reader');
         $client = $this->createMock(IndexClientInterface::class);
-        $client->expects($this->once())->method('refreshIndex')->willReturn($response);
-        $client->expects($this->once())->method('getAlias')->with(['index' => 'live'])->willReturn([
-            'v1' => ['aliases' => ['live' => [], 'reader' => []]],
-            'v2' => ['aliases' => ['live' => []]],
-        ]);
+        $client->expects($this->once())->method('refreshIndex')->with(['index' => 'live'])->willReturn($response);
+        $client->expects($this->exactly(2))->method('getAlias')->with(['index' => 'live'])->willReturn(
+            [
+                'v1' => ['aliases' => ['live' => [], 'reader' => []]],
+                'v2' => ['aliases' => ['live' => []]],
+            ],
+            ['v2' => ['aliases' => ['live' => []]]],
+        );
         try {
             (new IndexManager($client))->refresh('live');
             $this->assertTrue($success);

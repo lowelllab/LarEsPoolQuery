@@ -11,7 +11,7 @@ use Throwable;
 /** @internal 一个客户端的一类元数据。PHP 有序数组的首项是最近最少使用项，包括尚未返回的请求。 */
 final class MetadataCache
 {
-    /** @var array<string, array{ticket:int, started:float, expires:float, generation:?int, value:?array}> */
+    /** @var array<string, array{ticket:int, started:float, expires:float, generation:array|int|null, value:?array}> */
     private array $entries = [];
     private int $misses = 0;
     private int $hits = 0;
@@ -33,7 +33,7 @@ final class MetadataCache
      * 读取和写入时采用较短的 TTL，命中仅改变顺序。闭包只在调用期间使用，不能通过弱引用表持有客户端。
      * @return array{value:array, expires:float}
      */
-    public function remember(string $key, int $capacity, int $ttl, Closure $load, ?int $generation = null): array
+    public function remember(string $key, int $capacity, int $ttl, Closure $load, array|int|null $generation = null): array
     {
         if ($capacity < 0 || $ttl < 0) {
             throw new InvalidArgumentException('Metadata cache capacity and TTL must be non-negative.');

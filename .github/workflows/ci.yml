@@ -208,7 +208,7 @@ jobs:
 
       - name: Wait for Elasticsearch
         run: |
-          for i in $(seq 1 30); do
+          for _ in $(seq 1 30); do
             if curl -sf -u elastic:ci-elastic-pass "$ES_HOSTS/_cluster/health?wait_for_status=yellow&timeout=5s" >/dev/null; then
               exit 0
             fi
@@ -222,6 +222,11 @@ jobs:
 
       - name: Redis concurrency with live Elasticsearch
         run: php scripts/check-redis-concurrency.php
+
+      - name: Alias switching and write recovery with Redis and FileStore
+        run: |
+          php scripts/check-write-consistency.php redis
+          php scripts/check-write-consistency.php file
 
       - name: Long-running Laravel application
         run: php scripts/check-long-running.php 500
@@ -244,7 +249,8 @@ jobs:
         run: |
           [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 2
           if [[ "$GITHUB_REF" == refs/tags/* ]]; then
-            export ES_TEST_EXPECTED_COMMIT="$(git rev-parse HEAD)"
+            ES_TEST_EXPECTED_COMMIT="$(git rev-parse HEAD)"
+            export ES_TEST_EXPECTED_COMMIT
           fi
           sh scripts/check-laravel.sh '${{ matrix.es-client }}' ${{ matrix.php == '8.5' && '13' || '12' }} "$RELEASE_TAG" --live
 
