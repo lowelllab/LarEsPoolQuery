@@ -5,8 +5,11 @@ declare(strict_types=1);
 namespace Lowell\EsQueryBuilder\Cache;
 
 use Lowell\EsQueryBuilder\Contracts\DocumentClientInterface;
+use Lowell\EsQueryBuilder\Contracts\EsClientInterface;
 use Lowell\EsQueryBuilder\Contracts\IndexClientInterface;
+use Lowell\EsQueryBuilder\Observability\Telemetry;
 use Lowell\EsQueryBuilder\Query\QueryBuilder;
+use Lowell\EsQueryBuilder\Support\WriteGuard;
 use Throwable;
 
 /** @internal 写入可能触发动态映射。请求名和 ES 实际写入的物理索引都要失效。 */
@@ -15,15 +18,29 @@ final class WriteCacheInvalidator
     /** 保留名仅用于共享缓存版本，绝不发送给 ES。 */
     public const TOPOLOGY = '_all';
 
-    /** @return list<string>|null 无法确认完整绑定时仍保留调用方已知的目标。 */
-    private static function bindings(DocumentClientInterface|IndexClientInterface $client, string $target): ?array
-    {
-        if (!$client instanceof IndexClientInterface) {
+    /**
+     * @param string[] $names
+     * @return list<string>|null 无法确认完整绑定时仍保留调用方已知的目标。
+     */
+    private static function bindings(
+        DocumentClientInterface|IndexClientInterface $client,
+        array $names,
+        bool $physical = false,
+    ): ?array {
+        if (!$client instanceof IndexClientInterface || !$names) {
             return null;
         }
         try {
+            foreach ($names as $name) {
+                WriteGuard::target($name);
+            }
             $targets = [];
-            foreach ($client->getAlias(['index' => $target]) as $index => $info) {
+            $response = $client->getAlias(['index' => implode(',', $names)]);
+            // 别名恰好同名也不能证明物理索引仍存在。批量请求必须覆盖全部物理目标。
+            if ($physical && (count($response) !== count($names) || array_diff($names, array_keys($response)))) {
+                return null;
+            }
+            foreach ($response as $index => $info) {
                 if ((string) $index === '' || !is_array($info['aliases'] ?? null)) {
                     return null;
                 }
@@ -49,10 +66,10 @@ final class WriteCacheInvalidator
             return null;
         }
         $version = self::bindingVersion($client, $target);
-        return ['targets' => self::bindings($client, $target), 'version' => $version];
+        return ['targets' => self::bindings($client, [$target]), 'version' => $version];
     }
 
-    private static function bindingVersion(object $client, string $target): ?int
+    public static function bindingVersion(object $client, string $target): ?int
     {
         try {
             $cache = ClientCache::resolve($client);
@@ -72,7 +89,7 @@ final class WriteCacheInvalidator
             self::invalidateFor($client, $target);
             return;
         }
-        $after = self::bindings($client, $target);
+        $after = self::bindings($client, [$target]);
         $targets = [$target, ...($before['targets'] ?? []), ...($after ?? [])];
         // 两个端点无法列出中间绑定。只在版本变化、元数据不可读时扩大失效范围。
         if (!isset($before['targets'], $before['version']) || $after === null
@@ -85,16 +102,36 @@ final class WriteCacheInvalidator
     /** 模板可能添加请求中没有声明的别名。响应丢失时也尝试读取实际绑定。 */
     public static function indexCreated(IndexClientInterface $client, array $targets, bool $confirmed): void
     {
+        self::createdTargets($client, $targets, [$targets[0]], $confirmed);
+    }
+
+    /**
+     * 新文档可能触发自动建索引。每批一次解析实际索引，包含管道改写的目标和模板添加的别名。
+     * @param list<string> $targets
+     * @param list<string> $physical
+     */
+    public static function createdTargets(
+        DocumentClientInterface|IndexClientInterface $client,
+        array $targets,
+        array $physical,
+        bool $confirmed = true,
+    ): void {
         if (!ClientCache::hasCache($client)) {
             // 没有共享缓存也可能存在本地别名 Mapping。
             QueryBuilder::clearMappingCache();
             return;
         }
-        $bindings = self::bindings($client, $targets[0]);
-        if (!$confirmed || $bindings === null || !in_array($targets[0], $bindings, true)) {
+        $physical = array_unique($physical);
+        $bindings = self::bindings($client, $physical, $confirmed);
+        if (!$confirmed || $bindings === null) {
             $targets[] = self::TOPOLOGY;
+            if ($client instanceof EsClientInterface) {
+                Telemetry::forClient($client)->signal('cache.invalidate', 'fallback', [
+                    'reason' => $confirmed ? 'unresolved_bindings' : 'unconfirmed_write',
+                ]);
+            }
         }
-        self::metadataChanged($client, ...$targets, ...($bindings ?? []));
+        self::clearTargets($client, true, [...$targets, ...$physical, ...($bindings ?? [])]);
     }
 
     /** 文档或批量写入响应不完整时，解析实际索引和别名。 */
@@ -103,11 +140,8 @@ final class WriteCacheInvalidator
         string $target,
         string ...$knownTargets,
     ): void {
-        $targets = [$target, ...$knownTargets];
-        if (ClientCache::hasCache($client)) {
-            array_push($targets, ...(self::bindings($client, $target) ?? [self::TOPOLOGY]));
-        }
-        self::invalidateFor($client, ...$targets);
+        // 请求名可以是别名，失败时也可能已经应用了模板，或只返回了部分实际目标。
+        self::createdTargets($client, [$target, ...$knownTargets], [$target], false);
     }
 
     /** 响应丢失时服务端可能已经写入。明确的版本冲突未写入，不增加额外请求。 */

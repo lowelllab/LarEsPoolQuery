@@ -211,21 +211,33 @@ final class BulkManager
     private function checkBatch(string $index, array $body, array $response, ?array $aliases): int
     {
         $written = [];
+        $created = [];
         try {
-            $failed = BulkItem::inspect($response, $body, onSuccess: static function (string $target) use (&$written) {
-                $written[] = $target;
-            });
+            $failed = BulkItem::inspect(
+                $response,
+                $body,
+                onSuccess: static function (string $target) use (&$written): void {
+                    $written[$target] = $target;
+                },
+                // 严格物理模式已在本批写入前核验索引身份和别名。
+                onCreation: $aliases !== null ? null : static function (?string $target) use (&$created, $index): void {
+                    $target ??= $index;
+                    $created[$target] = $target;
+                },
+            );
             // 处理完整批次后再报错，保证所有成功项实际写入的索引都能失效。
             if ($aliases !== null && array_diff($written, [$index])) {
                 throw new UnexpectedValueException('Bulk wrote to a different physical index. Check the results before retrying.');
             }
         } catch (UnexpectedValueException $e) {
             // 不完整的响应可能缺少已写入的物理索引，尽量通过别名补全。
-            WriteCacheInvalidator::invalidateResolved($this->client, $index, ...$written, ...($aliases ?? []));
+            WriteCacheInvalidator::invalidateResolved($this->client, $index, ...array_values($written + $created), ...($aliases ?? []));
             throw $e;
         }
-        if ($written !== []) {
-            WriteCacheInvalidator::invalidateFor($this->client, $index, ...$written, ...($aliases ?? []));
+        if ($created !== []) {
+            WriteCacheInvalidator::createdTargets($this->client, [$index, ...array_values($written)], array_values($created));
+        } elseif ($written !== []) {
+            WriteCacheInvalidator::invalidateFor($this->client, $index, ...array_values($written), ...($aliases ?? []));
         }
         return $failed;
     }

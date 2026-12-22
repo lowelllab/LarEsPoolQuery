@@ -255,10 +255,13 @@ try {
     // 模拟已有的物理索引，首次读取时 Redis 尚无映射代次，结果缓存默认关闭。
     $mappingKey = QueryCacheManager::mappingKey($index);
     Cache::forget($mappingKey);
+    $resultVersion = Cache::get($key);
     $existing = new QueryBuilder($client, $index);
-    checkConcurrency(!Cache::has($mappingKey), 'An uncached read initialized the mapping version.');
+    $initial = Cache::get($mappingKey);
+    checkConcurrency((int) $initial > 0 && Cache::get($key) === $resultVersion,
+        'An uncached read must establish the mapping version without changing the result version.');
     $write('first-mapping-change');
-    checkConcurrency(Cache::has($mappingKey), 'Mapping update did not publish the first generation.');
+    checkConcurrency((int) Cache::get($mappingKey) === (int) $initial + 1, 'Mapping update did not rotate the generation.');
     $checkMapping = static function (QueryBuilder $reader): void {
         $reader->where('num', 'term', 42)->where('caption', 'like', '%Red Fox%');
         checkConcurrency(str_contains($reader->toDslJson(), '"caption.keyword"')

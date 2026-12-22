@@ -6,6 +6,7 @@ namespace Lowell\EsQueryBuilder\Tests\Unit;
 
 use Illuminate\Cache\Repository;
 use Illuminate\Contracts\Cache\Store;
+use InvalidArgumentException;
 use Lowell\EsQueryBuilder\Cache\ClientCache;
 use Lowell\EsQueryBuilder\Cache\QueryCacheManager;
 use Lowell\EsQueryBuilder\Query\QueryBuilder;
@@ -61,10 +62,25 @@ final class SharedMappingVersionTest extends TestCase
         $this->assertStringNotContainsString('caption.keyword', $reader->toDslJson());
     }
 
-    public function test_an_empty_group_does_not_prevent_later_version_detection(): void
+    public function test_empty_and_explicit_groups_do_not_consume_the_first_version_check(): void
+    {
+        $reader = $this->reader(null, 1);
+        $reader->where(static function (): void {});
+        $reader->where(fn ($child) => $child->where('tenant', 'term', 'A'));
+        $reader->whereNestedIn('items', [], 'sku', ['A', 'B']);
+        $reader->where('caption', 'like', 'Red%');
+        $this->assertStringContainsString('caption.keyword', $reader->toDslJson());
+    }
+
+    public function test_rejected_condition_does_not_pin_the_wrong_generation(): void
     {
         $reader = $this->reader(null, null, 1);
-        $reader->where(static function (): void {});
+        try {
+            $reader->where('caption', ['Red', 'Blue']);
+            $this->fail('Equality on a text field must reject a list.');
+        } catch (InvalidArgumentException $error) {
+            $this->assertStringContainsString('caption', $error->getMessage());
+        }
         $reader->where('caption', 'like', 'Red%');
         $this->assertStringContainsString('caption.keyword', $reader->toDslJson());
     }

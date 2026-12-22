@@ -34,7 +34,7 @@ final class QueryCacheManager
         return 'es_mapping_cache_version:' . $index;
     }
 
-    /** 未开启结果缓存时只观察已存在的映射版本。 */
+    /** 映射代次独立于结果缓存。 */
     public static function mappingVersion(string $index, Repository $cache, bool $initialize): ?int
     {
         return self::mappingGeneration($index, $cache, $initialize)[0] ?? null;
@@ -49,22 +49,24 @@ final class QueryCacheManager
             if ($store instanceof ArrayStore) {
                 return null;
             }
+            $key = self::mappingKey($index);
+            if (!$initialize && !$store instanceof LockProvider) {
+                // 只读仓库仍可观察宿主发布的版本。
+                return [self::observeVersion($key, $cache), null];
+            }
+            // 关闭结果缓存时仍会复用进程内 Mapping。缺失的代次必须有新的起点，
+            // 否则首次写入后又被逐出的版本键与从未初始化的键都会读到 null。
             return [
-                self::observeVersion(self::mappingKey($index), $cache, $initialize),
-                $store instanceof LockProvider
-                    ? self::observeVersion(self::indexKey(WriteCacheInvalidator::TOPOLOGY), $cache, $initialize)
-                    : null,
+                self::version($key, $cache),
+                self::version(self::indexKey(WriteCacheInvalidator::TOPOLOGY), $cache),
             ];
         } catch (Throwable $error) {
             throw new CacheUnavailable('Cannot read mapping generation.', 0, $error);
         }
     }
 
-    private static function observeVersion(string $key, Repository $cache, bool $initialize): ?int
+    private static function observeVersion(string $key, Repository $cache): ?int
     {
-        if ($initialize) {
-            return self::version($key, $cache);
-        }
         if (isset(self::$pending[$cache][$key])) {
             throw new CacheUnavailable('Pending mapping invalidation.');
         }

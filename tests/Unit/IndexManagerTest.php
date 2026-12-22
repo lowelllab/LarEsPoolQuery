@@ -5,7 +5,10 @@ declare(strict_types=1);
 namespace Lowell\EsQueryBuilder\Tests\Unit;
 
 use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\Facade;
 use InvalidArgumentException;
+use Lowell\EsQueryBuilder\Cache\QueryCacheManager;
+use Lowell\EsQueryBuilder\Cache\WriteCacheInvalidator;
 use Lowell\EsQueryBuilder\Contracts\IndexClientInterface;
 use Lowell\EsQueryBuilder\Index\IndexManager;
 use Lowell\EsQueryBuilder\Query\QueryBuilder;
@@ -70,7 +73,8 @@ final class IndexManagerTest extends TestCase
         $this->seedIndexVersions('products', 'catalog', 'writer');
         $client = $this->createMock(IndexClientInterface::class);
         $client->expects($this->never())->method('getAlias');
-        $client->expects($this->exactly(3))->method('getIndex')->with([
+        // 配置更新在提交前后各读一次。删除只使用提交前的绑定。
+        $client->expects($this->exactly(5))->method('getIndex')->with([
             'index' => 'products', 'filter_path' => '*.settings.index.uuid,*.aliases',
         ])->willReturn([
             'products' => [
@@ -96,6 +100,129 @@ final class IndexManagerTest extends TestCase
         $this->assertSame($ack, $manager->delete('products'));
         foreach (['products', 'catalog', 'writer'] as $target) {
             $this->assertSame(3, Cache::get('es_index_cache_version:' . $target));
+        }
+    }
+
+    private static function physical(string $uuid, string ...$aliases): array
+    {
+        return ['products' => [
+            'settings' => ['index' => ['uuid' => $uuid]],
+            'aliases' => array_fill_keys($aliases, []),
+        ]];
+    }
+
+    #[TestWith(['putMapping', ['properties' => ['stock' => ['type' => 'long']]]])]
+    #[TestWith(['putSettings', ['refresh_interval' => '5s']])]
+    public function test_configuration_change_invalidates_both_alias_sets_once(string $operation, array $body): void
+    {
+        $targets = ['products', 'previous', 'both', 'new', 'unrelated'];
+        $this->seedIndexVersions(WriteCacheInvalidator::TOPOLOGY, ...$targets);
+        foreach ($targets as $name) {
+            Cache::forever(QueryCacheManager::mappingKey($name), 0);
+        }
+        $client = $this->createMock(IndexClientInterface::class);
+        $submitted = false;
+        $client->expects($this->exactly(2))->method('getIndex')->willReturnCallback(
+            static function () use (&$submitted): array {
+                return self::physical('uuid', 'both', $submitted ? 'new' : 'previous');
+            }
+        );
+        $client->expects($this->once())->method($operation)->willReturnCallback(
+            static function () use (&$submitted): array {
+                $submitted = true;
+                return ['acknowledged' => true];
+            }
+        );
+        (new IndexManager($client))->$operation('products', $body);
+        foreach ($targets as $name) {
+            $expected = $name === 'unrelated' ? 0 : 1;
+            $this->assertSame($expected, Cache::get(QueryCacheManager::mappingKey($name)), $name);
+            $this->assertSame($expected, Cache::get(QueryCacheManager::indexKey($name)), $name);
+        }
+        $this->assertSame(0, Cache::get(QueryCacheManager::indexKey(WriteCacheInvalidator::TOPOLOGY)));
+    }
+
+    #[TestWith(['changed_during_preflight'])]
+    #[TestWith(['invalid_version'])]
+    #[TestWith(['evicted'])]
+    #[TestWith(['rebuilt'])]
+    #[TestWith(['incomplete'])]
+    #[TestWith(['denied'])]
+    #[TestWith(['timeout'])]
+    #[TestWith(['timeout_and_denied'])]
+    #[TestWith(['unconfirmed'])]
+    public function test_uncertain_configuration_change_expires_unknown_bindings_without_masking_the_outcome(string $case): void
+    {
+        $this->seedIndexVersions('products', 'previous', 'new', WriteCacheInvalidator::TOPOLOGY);
+        $key = QueryCacheManager::mappingKey('products');
+        Cache::forever($key, $case === 'invalid_version' ? 'invalid' : 0);
+        $client = $this->createMock(IndexClientInterface::class);
+        $reads = 0;
+        $client->expects($this->exactly(2))->method('getIndex')->willReturnCallback(
+            static function () use ($case, $key, &$reads): array {
+                if (++$reads === 1) {
+                    // 元数据请求尚未返回时发生别名往返，前后读取的绑定可以完全相同。
+                    if ($case === 'changed_during_preflight') {
+                        Cache::forever($key, 2);
+                    } elseif ($case === 'invalid_version') {
+                        // 仓库恢复后仍不能把本次变更前的未知版本视作可信。
+                        Cache::forever($key, 0);
+                    }
+                    return self::physical('uuid', 'previous');
+                }
+                return match ($case) {
+                    'changed_during_preflight' => self::physical('uuid', 'previous'),
+                    'rebuilt' => self::physical('other-uuid', 'new'),
+                    'incomplete' => ['products' => ['aliases' => []]],
+                    'denied', 'timeout_and_denied' => throw new RuntimeException('Metadata forbidden', 403),
+                    default => self::physical('uuid', 'new'),
+                };
+            }
+        );
+        $timeout = new RuntimeException('Response lost', 504);
+        $client->expects($this->once())->method('putSettings')->willReturnCallback(
+            static function () use ($case, $key, $timeout): array {
+                if ($case === 'evicted') {
+                    Cache::forget($key);
+                }
+                if (str_starts_with($case, 'timeout')) {
+                    throw $timeout;
+                }
+                return ['acknowledged' => $case !== 'unconfirmed'];
+            }
+        );
+
+        try {
+            $response = (new IndexManager($client))->putSettings('products', ['refresh_interval' => '5s']);
+            $this->assertTrue($response['acknowledged']);
+            $this->assertNotContains($case, ['timeout', 'timeout_and_denied', 'unconfirmed']);
+        } catch (RuntimeException $error) {
+            if ($case === 'unconfirmed') {
+                $this->assertStringContainsString('not acknowledged', $error->getMessage());
+            } else {
+                $this->assertSame($timeout, $error);
+                $this->assertStringStartsWith('timeout', $case);
+            }
+        }
+        foreach (['products', 'previous', WriteCacheInvalidator::TOPOLOGY] as $name) {
+            $this->assertSame(1, Cache::get(QueryCacheManager::indexKey($name)), $name);
+        }
+        if (in_array($case, ['rebuilt', 'timeout', 'unconfirmed', 'evicted', 'invalid_version'], true)) {
+            $this->assertSame(1, Cache::get(QueryCacheManager::indexKey('new')));
+        }
+    }
+
+    public function test_configuration_change_without_cache_only_reads_preflight_metadata(): void
+    {
+        $client = $this->createMock(IndexClientInterface::class);
+        $client->expects($this->once())->method('getIndex')->willReturn(self::physical('uuid'));
+        $client->expects($this->once())->method('putSettings')->willReturn(['acknowledged' => true]);
+        $app = Facade::getFacadeApplication();
+        try {
+            Facade::setFacadeApplication(null);
+            (new IndexManager($client))->putSettings('products', ['refresh_interval' => '5s']);
+        } finally {
+            Facade::setFacadeApplication($app);
         }
     }
 

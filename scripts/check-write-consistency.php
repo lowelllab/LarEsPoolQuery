@@ -16,6 +16,7 @@ use Lowell\EsQueryBuilder\Cache\ClientCache;
 use Lowell\EsQueryBuilder\Cache\QueryCacheManager;
 use Lowell\EsQueryBuilder\Client\EsClientFactory;
 use Lowell\EsQueryBuilder\Contracts\IndexClientInterface;
+use Lowell\EsQueryBuilder\Document\BulkManager;
 use Lowell\EsQueryBuilder\Document\DocumentManager;
 use Lowell\EsQueryBuilder\Index\IndexManager;
 use Lowell\EsQueryBuilder\Query\QueryBuilder;
@@ -24,6 +25,7 @@ use Symfony\Component\Process\Process;
 require dirname(__DIR__) . '/vendor/autoload.php';
 require __DIR__ . '/load-env.php';
 require __DIR__ . '/by-query-switch.php';
+require __DIR__ . '/metadata-switch.php';
 
 function verifyWrite(bool $ok, string $message): void
 {
@@ -82,6 +84,21 @@ if ($mode !== null) {
         case 'by-update':
         case 'by-delete':
             writeDuringSwitch($client, $prefix, $mode);
+            break;
+        case 'mapping-race':
+        case 'settings-race':
+        case 'mapping-evicted':
+            writeMetadata($client, $prefix, $dir, $mode);
+            break;
+        case 'implicit-single':
+            $response = $docs->index($logs . '4', 4, ['rank' => 4]);
+            verifyWrite($response['result'] === 'created', 'Implicit single write failed.');
+            break;
+        case 'implicit-bulk':
+            $response = (new BulkManager($client, defaultRefresh: true))->indexMany($logs . '5', [
+                ['id' => 5, 'document' => ['rank' => 5]],
+            ]);
+            verifyWrite(!$response['errors'] && $response['succeeded'] === 1, 'Implicit bulk write failed.');
             break;
         case 'template':
         case 'unknown':
@@ -191,21 +208,28 @@ try {
     checkByQuerySwitch($client, $prefix, $start, static function () use (&$hits): int {
         return $hits;
     });
+    checkMetadataSwitch($client, $cache, $prefix, $dir, $start, $join);
     $api = $client->raw()->indices();
     $api->putIndexTemplate(['name' => $template, 'body' => [
         'index_patterns' => [$logs . '*'],
-        'template' => ['aliases' => [$alias => new stdClass()]],
+        'template' => ['settings' => $settings, 'aliases' => [$alias => new stdClass()]],
     ]]);
     try {
         $indices->create($logs . '1', ['settings' => $settings]);
         $created[] = $logs . '1';
         $docs->create($logs . '1', 1, ['rank' => 1]);
-        $warm = (new QueryBuilder($client, $alias))->orderBy('rank');
+        $warm = (new QueryBuilder($client, $alias))->orderBy('rank')->cacheFullResult();
         $check($warm, ['1']);
-        foreach (['template' => 2, 'unknown' => 3] as $mode => $id) {
+        foreach (['template' => 2, 'unknown' => 3, 'implicit-single' => 4, 'implicit-bulk' => 5] as $mode => $id) {
+            verifyWrite(!$indices->exists($logs . $id), "Unexpected {$mode} target before write.");
+            // 新文档将出现在已缓存的全集末尾。先确认切片确实来自该全集。
+            $tail = (clone $warm)->withCache()->skip($id - 1)->take(1);
+            $before = $hits;
+            verifyWrite($tail->get()->isEmpty() && $hits === $before + 1, "Missing warm {$mode} slice.");
             $created[] = $logs . $id;
             $join($start($mode));
             $expected = array_map('strval', range(1, $id));
+            verifyWrite($tail->get()->pluck('_id')->all() === [(string) $id], "Stale {$mode} slice.");
             $check($warm, $expected);
             $check((new QueryBuilder($client, $alias))->orderBy('rank'), $expected);
             // 之后只改新物理索引，验证缓存依赖已更新，并非仅第一次回源碰巧正确。

@@ -128,12 +128,16 @@ final class DocumentManager
     private function write(string $index, callable $write): array
     {
         $response = WriteCacheInvalidator::submit($this->client, $index, $write);
-        if (is_string($response['_index'] ?? null) && $response['_index'] !== '') {
-            WriteCacheInvalidator::invalidateFor($this->client, $index, $response['_index']);
-        } else {
+        $actual = $response['_index'] ?? null;
+        $confirmed = WriteResponse::document($response);
+        if (!is_string($actual) || $actual === '') {
             WriteCacheInvalidator::invalidateResolved($this->client, $index);
+        } elseif (!$confirmed || $response['result'] === 'created') {
+            WriteCacheInvalidator::createdTargets($this->client, [$index], [$actual], $confirmed);
+        } else {
+            WriteCacheInvalidator::invalidateFor($this->client, $index, $actual);
         }
-        if (!WriteResponse::document($response)) {
+        if (!$confirmed) {
             throw new UnexpectedValueException('Unconfirmed Elasticsearch document write. Check the document before retrying.');
         }
         return $response;

@@ -135,7 +135,7 @@ $page = $query->withCache()->orderBy('id')->paginate(20);
 | `mapping_cache_ttl` | `ES_MAPPING_CACHE_TTL` | 300 秒。过期后按需重新获取，手动载入的字段规则不受影响 |
 | `mapping_cache_max_entries` | `ES_MAPPING_CACHE_MAX_ENTRIES` | 每客户端 64 项，另区分集群 UUID 和索引名或别名 |
 
-以上设置接受非负整数。容量或 TTL 设为 `0` 时关闭对应的跨构建器复用。TTL 从请求开始计算，读取时取写入与当前配置中较短的期限，命中不续期。容量按每次访问的配置执行，同一客户端建议使用相同限额。宽映射可以调小容量，条目数不能直接换算成内存上限。跨进程版本校验与写后失效仍生效，已编译的条件不会自动改写。
+以上设置接受非负整数。容量或 TTL 设为 `0` 时关闭对应的跨构建器复用。禁用 Mapping 复用后，`newQuery()` 首次推断字段时才重新加载，后续普通条件、闭包和 `whereArray()` 共享这次加载。显式 `term` 等不触发推断。TTL 从请求开始计算，读取时取写入与当前配置中较短的期限，命中不续期。容量按每次访问的配置执行，同一客户端建议使用相同限额。宽映射可以调小容量，条目数不能直接换算成内存上限。跨进程版本校验与写后失效仍生效，已编译的条件不会自动改写。
 
 ```php
 $stats = QueryBuilder::metadataCacheStats($client);
@@ -223,7 +223,8 @@ $doubleStock = $row['_fields']['double_stock'][0] ?? null;
 - `text` 字段的 `=` 使用 `match`，`!=` 和 `<>` 否定同一匹配条件，可能包含缺失该字段的文档。需要精确比较时使用映射中的 `keyword` 字段。默认 `match` 交给 ES 按字段的 `search_analyzer` 解析，需要指定分析器时显式传 `['query' => $text, 'analyzer' => 'standard']`。
 - `in` 和 `not in` 根据迭代顺序取值，稀疏数组、关联键和迭代器中的重复键都不会丢失候选值。`whereIn()` 和 `whereNotIn()` 接受数组，迭代器用 `where('id', 'in', $values)` 或 `whereArray()`。空列表、非标量或非有限数会在请求前被拒绝。含 `index` 或 `path` 键的输入按原生 terms lookup 校验，须提供 `index`、`id`、`path`，可选 `routing`。`whereArray()` 中任一条件无效时不会写入整批条件。
 - 多索引别名按字段合并映射。字段类型冲突会阻止依赖类型推断的 `=`、`!=`、`<>`、`match_phrase`。开启自动选择子字段时，类型或 `.keyword` 配置冲突也会阻止 `like` 和 `not like`。其他兼容字段仍可查询。应优先统一映射，或明确指定业务需要的字段和 `term`、`match` 等操作符。显式操作符不能保证不同映射拥有相同的检索语义。
-- 共享同一缓存仓库和前缀时，即使结果缓存关闭，新查询首次推断字段也会检查映射版本，包括其他进程首次通过 `putMapping()` 生成版本键的情况。先添加显式 `term` 不影响这次检查。已生成的条件不会自动重写，切换别名或修改映射后请用 `newQuery()` 重新构造条件，并重新应用业务过滤。
+- 字段推断使用当前 ES Mapping。调用 `loadFieldMapping()` 会用手动规则替换自动映射。两种模式下，当前映射缺少的字段均可由 Laravel 的 `es-fields` 配置补充。先按完整索引名或别名选择配置项，没有对应项时才尝试去掉 `elasticsearch.prefix`。例如 `'products' => ['sku' => ['type' => 'keyword']]`。可用完整点路径或嵌套的 `properties` 和 `fields`，已知的映射冲突仍需显式处理。
+- Redis、FileStore 等支持锁的共享仓库会初始化 Mapping 及拓扑版本，即使关闭结果缓存也会在首次推断时核对版本。版本键被逐出后会生成新值，避免把过期前后的两次缺失当作同一版本。此过程不写入搜索结果。已编译的条件不会自动重写，切换别名或修改映射后请用 `newQuery()` 重新构造条件，并重新应用业务过滤。
 
 ## 重要行为
 
@@ -685,7 +686,7 @@ $bulk = new BulkManager($client, visibility: 'searchable');
 
 - 结果缓存默认关闭。启用后解析最终搜索和计数请求中的 `terms lookup`，一起追踪主索引、外部名单及各自的物理来源。名单可用别名，读取其映射需要元数据权限。无法解析名单、明确使用 `skip_bootstrap` 的 lookup、动态索引、相对时间如 `now-1d/d`、随机评分及无法可靠分析的查询都会绕过结果缓存。该规则也适用于完整结果切片和分页。
 - 解析器只能看到请求内容。若相对时间或外部数据依赖隐藏在 ES 端过滤别名、lookup 文档值、脚本或宿主处理器中，请对相关查询使用 `withCache(false)` 或在依赖变更时显式失效。结果缓存不能代替授权校验。
-- 使用相同缓存仓库和前缀的进程可共享映射版本。通过本包修改索引、映射和别名后，其他进程会在新建构建器、空查询首次推断字段或构建缓存快照时重新检查版本。普通文档写入仅更新结果版本并清理当前进程的映射。已经按旧字段类型编译的条件不会被改写，映射变化后请用 `newQuery()` 重新添加条件。
+- 使用相同缓存仓库和前缀的进程可共享映射版本。通过本包修改索引、映射和别名后，其他进程会在新建构建器、空查询首次推断字段或构建缓存快照时重新检查版本。更新已有文档或删除文档时，管理器更新结果版本并清理本进程的映射。
 
 - `get()`、`paginate()` 与 `cursorPaginate()` 共用缓存策略。`short` / `hot` 为 60 秒，`medium` 为 300 秒，`long` / `cold` 为 3600 秒。`custom` 使用 `cacheTTL()` 指定的秒数。默认策略下简单查询使用基准 TTL 的 6 倍，复杂查询用基准 TTL。第 9 版结果缓存键包含最终字段投影、有效 TTL 和依赖版本。旧键按原 TTL 过期。
 - 结果缓存只保存数组、标量和 `null`，命中时重建标准集合及分页状态。可以保留 [Laravel 13 的缓存反序列化限制](https://laravel.com/php/docs/13.x/upgrade#cache-serializable_classes-configuration) `cache.serializable_classes=false`。自定义集合子类、含对象、资源或引用的结果会正常返回，但不会写入结果缓存。
@@ -694,7 +695,8 @@ $bulk = new BulkManager($client, visibility: 'searchable');
 - 单独淘汰索引版本键后，首次读取或失效都会生成新的随机版本。Redis 通过 Lua 原子初始化和递增，其他支持锁的存储在锁内复查版本。结果缓存取得锁后复查，等待耗尽时直接查 ES 且不覆盖持锁者的数据。默认最多等待 3 轮，初始 200 毫秒，逐轮翻倍，单轮上限 1 秒。可配置 `ES_CACHE_RETRY_MAX`、`ES_CACHE_RETRY_DELAY`（微秒）。
 - 多进程部署建议使用同一 Redis 缓存和锁连接。缓存驱动不支持锁、版本读取失败或缓存不可用时直接查询 ES。缓存写入失败不会重放搜索。搜索超时、分片失败和部分响应会报错，不写入缓存。
 - 宿主配置缓存后，`updateByQuery()`、`deleteByQuery()` 和 `IndexManager::refresh()` 在请求前后各读取一次别名绑定，保留原始请求的过滤和路由。结束时合并两次读到的物理索引与别名并轮换结果版本。部分失败、超时或响应丢失也会执行失效。需要写完即可搜到时请设置 `visibility=searchable` 或在目标稳定时显式刷新。
-- `IndexManager::create()` 创建后读取实际绑定，将模板自动添加的别名和请求中的别名一起纳入结果与 Mapping 失效。建议授予元数据读取权限。绑定不完整、建索引结果未确认，或按条件写入和刷新期间检测到目标的映射版本变化时，会轮换同一缓存仓库和前缀下的共享版本。这会让无关索引的旧结果也失效，不会清空 Redis 或 FileStore。
+- 配置缓存仓库后，`IndexManager::create()` 和可能触发自动建索引的文档写入都会核对绑定，使请求名、实际物理索引和模板添加的别名对应的结果与 Mapping 一起失效。`result=created` 只能确认文档是新增的，因此即使物理索引已存在，新增文档也会多一次 `getAlias()`。普通 Bulk 每批合并去重后查询一次，严格物理模式复用该批预检。即使 ES 拒绝整批文档，也可能已建立空索引。
+- `putMapping()`、`putSettings()` 在配置缓存仓库时会在提交后再读取一次物理索引元数据，合并前后两次看到的别名。删除只使用预检时的绑定。建议授予元数据读取权限。无法核实绑定、索引 UUID 改变、写入未确认或检测到并发切换时，管理器可能轮换同一仓库和前缀下的共享版本。无关索引的旧结果也会失效。已有的 Redis 或 FileStore 数据不会被整体清空。
 - 两次检查之间的多次切换依赖本包管理器更新共享版本。包外切换、跨仓库写入、传输超时后仍在 ES 运行的任务无法靠这两次检查保证最终可见性。应协调切换时间，待任务完成并刷新后对受影响的物理索引和别名调用 `QueryBuilder::clearIndexCache($name)` 和 `QueryBuilder::clearMappingCache($name)`。使用 `skip_bootstrap` 跳过映射加载时，普通文档或批量写入也应显式覆盖其他读别名。
 - 工厂创建的适配器可直接传给四个管理器的构造函数。`EsClientInterface` 保持原样。自定义只读客户端可继续用于查询，需要写入时可在 Laravel 中另行绑定 `Contracts\DocumentClientInterface` 和 `Contracts\IndexClientInterface`。
 
@@ -784,7 +786,7 @@ $client->info();
 |---|---|
 | `request` | 每次适配器调用汇总一条。`operation` 是方法名，`outcome` 为 `success`、`partial` 或 `failure`。`duration_ms` 含节点选择与重试，`took_ms` 和 `failed_shards` 来自 ES 响应，缺失时为 `null`。慢请求、部分结果和失败以 `warning` 记录，其余为 `info` |
 | `cache` | `cache.get` 和 `cache.paginate` 记录 `hit`、`miss`、`wait`、`fallback`、`error` 或主动绕过 `bypass`。等待事件包含 `wait_ms` 和 `wait_attempts`。绕过时 `reason` 表示 `dynamic_index`、`relative_time`、`dynamic_query`、`unresolved_lookup`、`max_rows` 或 `max_bytes` |
-| `cache` | `cache.invalidate` 版本更新失败时发送 `error`，`error_type` 区分 `index_version` 和 `mapping_version`。随后 `recovered` 表示已通过淘汰旧版本完成补偿，`pending` 表示仍待补偿 |
+| `cache` | `cache.invalidate` 版本更新失败时发送 `error`，`error_type` 区分 `index_version` 和 `mapping_version`。随后 `recovered` 表示已通过淘汰旧版本完成补偿，`pending` 表示仍待补偿。建索引时扩大失效范围会发送 `fallback`，`reason` 为 `unresolved_bindings` 或 `unconfirmed_write` |
 | `query` | 查询层使用兼容性降级时记录 `fallback` 及 `error_type`。分页超出窗口且允许缩小时记录 `query.paginate` 的 `clamped` |
 
 打开观测后，可另外设置 `client.observability.dsl_metrics=true` 或 `ES_DSL_METRICS=true`。工厂客户端的 `search`、`count` 请求事件将附带 `nested_count`、`bool_count`、`leaf_count`、`max_depth`、`term_count`、`terms_count`、`terms_values`、`max_terms_values` 和 `dsl_bytes`。节点统计范围与 `queryStats()` 一致，字节数按该次调用最终 body 的紧凑 JSON 计算，包含运行时 PIT 游标。预览和结果缓存命中不会产生搜索事件，SDK 内部重试也不会重复计数。
@@ -856,7 +858,7 @@ composer test:unit
 # 测试其他集群版本时，在独立测试副本中执行 composer require "elasticsearch/elasticsearch:8.19.*" -W 等
 composer test:integration              # Docker ES @9200
 php scripts/check-redis-concurrency.php # 需 ext-redis、独立测试 Redis、ES_TEST_REDIS_HOST，可指定 ES_TEST_REDIS_PORT
-php scripts/check-write-consistency.php redis # 多进程切换别名、模板滚动、仓库故障及补偿
+php scripts/check-write-consistency.php redis # 多进程验证别名切换、隐式建索引、Mapping 变更与版本逐出、故障补偿
 php scripts/check-write-consistency.php file  # 子进程共享临时目录中的 FileStore
 php scripts/check-nested-scale.php # 10、100、500、1000 个候选，对比展开、自动合并和 whereNestedIn
 php scripts/check-performance-baseline.php # 需测试 Redis、ES_TEST_REDIS_HOST 和 ext-redis，记录缓存命中及 DSL 构建的 P50、P95

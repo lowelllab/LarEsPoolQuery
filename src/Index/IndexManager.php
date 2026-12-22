@@ -6,12 +6,14 @@ namespace Lowell\EsQueryBuilder\Index;
 
 use InvalidArgumentException;
 use Lowell\EsQueryBuilder\Advanced\ResponseGuard;
+use Lowell\EsQueryBuilder\Cache\ClientCache;
 use Lowell\EsQueryBuilder\Cache\WriteCacheInvalidator;
 use Lowell\EsQueryBuilder\Contracts\IndexClientInterface;
 use Lowell\EsQueryBuilder\Support\WriteGuard;
 use Lowell\EsQueryBuilder\Support\WriteResponse;
 use RuntimeException;
 use stdClass;
+use Throwable;
 
 /** 管理明确命名的索引。删除和配置更新只接受单个物理索引。 */
 final class IndexManager
@@ -62,13 +64,25 @@ final class IndexManager
         if ($body !== []) {
             $params['body'] = $body;
         }
-        return $this->change($targets, fn () => $this->client->createIndex($params), creating: true);
+        try {
+            $response = $this->client->createIndex($params);
+        } finally {
+            WriteCacheInvalidator::indexCreated($this->client, $targets, WriteResponse::acknowledged($response ?? []));
+        }
+        return self::confirmed($index, $response);
     }
 
     public function delete(string $index): array
     {
-        $targets = $this->physicalTargets($index);
-        return $this->change($targets, fn () => $this->client->deleteIndex(['index' => $index]));
+        WriteGuard::target($index);
+        $before = PhysicalIndex::resolve($this->client, $index);
+        try {
+            $response = $this->client->deleteIndex(['index' => $index]);
+        } finally {
+            // 删除后同名目标可能已经不存在或已被重建，只使用预检时取得的绑定。
+            WriteCacheInvalidator::metadataChanged($this->client, $index, ...$before->aliases);
+        }
+        return self::confirmed($index, $response);
     }
 
     public function refresh(string $index): array
@@ -99,8 +113,7 @@ final class IndexManager
         if (array_is_list($mapping)) {
             throw new InvalidArgumentException('Mapping must be a non-empty object.');
         }
-        $targets = $this->physicalTargets($index);
-        return $this->change($targets, fn () => $this->client->putMapping(['index' => $index, 'body' => $mapping]));
+        return $this->configure($index, fn () => $this->client->putMapping(['index' => $index, 'body' => $mapping]));
     }
 
     public function getSettings(string $index): array
@@ -114,35 +127,44 @@ final class IndexManager
         if (array_is_list($settings)) {
             throw new InvalidArgumentException('Settings must be a non-empty object.');
         }
-        $targets = $this->physicalTargets($index);
-        return $this->change($targets, fn () => $this->client->putSettings(['index' => $index, 'body' => $settings]));
+        return $this->configure($index, fn () => $this->client->putSettings(['index' => $index, 'body' => $settings]));
     }
 
-    /** 修改前记录别名，确保删除后仍可让相关查询和 mapping 缓存失效。 */
-    private function physicalTargets(string $index): array
+    private function configure(string $index, callable $request): array
     {
         WriteGuard::target($index);
-        $physical = PhysicalIndex::resolve($this->client, $index);
-        return [$index, ...$physical->aliases];
-    }
-
-    private function change(array $targets, callable $request, bool $creating = false): array
-    {
+        // 在第一次 getIndex 前读取版本，才能发现预检期间发生的别名往返。
+        $version = WriteCacheInvalidator::bindingVersion($this->client, $index);
+        $before = PhysicalIndex::resolve($this->client, $index);
         try {
             $response = $request();
         } finally {
-            // 集群状态更新超时仍可能已生效，不能继续复用旧缓存。
-            if ($creating) {
-                WriteCacheInvalidator::indexCreated($this->client, $targets, WriteResponse::acknowledged($response ?? []));
-            } else {
-                WriteCacheInvalidator::metadataChanged($this->client, ...$targets);
+            // 集群更新超时也可能生效。复查失败时保留原写入结果或异常。
+            $after = null;
+            if (ClientCache::hasCache($this->client)) {
+                try {
+                    $after = PhysicalIndex::resolve($this->client, $index);
+                } catch (Throwable) {
+                    // 下方轮换共享版本。无共享仓库的进程只清理本地映射。
+                }
             }
+            $targets = [$index, ...$before->aliases, ...($after->aliases ?? [])];
+            if (!WriteResponse::acknowledged($response ?? []) || $before->uuid !== $after?->uuid
+                || $version === null || $version !== WriteCacheInvalidator::bindingVersion($this->client, $index)) {
+                $targets[] = WriteCacheInvalidator::TOPOLOGY;
+            }
+            WriteCacheInvalidator::metadataChanged($this->client, ...$targets);
         }
+        return self::confirmed($index, $response);
+    }
+
+    private static function confirmed(string $index, array $response): array
+    {
         if (!WriteResponse::acknowledged($response)) {
-            throw new RuntimeException("Index change not acknowledged for {$targets[0]}. Check the cluster before retrying.");
+            throw new RuntimeException("Index change not acknowledged for {$index}. Check the cluster before retrying.");
         }
         if (!WriteResponse::shardsReady($response)) {
-            throw new RuntimeException("Index {$targets[0]} was created but the requested shards are not ready.");
+            throw new RuntimeException("Index {$index} was created but the requested shards are not ready.");
         }
         return $response;
     }

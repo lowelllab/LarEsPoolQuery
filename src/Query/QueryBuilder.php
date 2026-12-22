@@ -242,9 +242,11 @@ class QueryBuilder
         $target = clone $this;
         $target->index = $index;
         $target->indexCacheVersion = null;
+        $target->loadFieldsConfig();
         $target->reloadFieldMapping();
         $this->index = $index;
         $this->indexCacheVersion = null;
+        $this->fieldsConfig = $target->fieldsConfig;
         $this->copyFieldMappingFrom($target);
         return $this;
     }
@@ -285,7 +287,6 @@ class QueryBuilder
      */
     protected function newSubBuilder(): self
     {
-        $this->refreshInvalidatedMapping();
         $config = $this->config;
         $config['skip_bootstrap'] = true;
         $sub = $this->createChildQuery($config);
@@ -304,7 +305,12 @@ class QueryBuilder
      */
     public function newQuery()
     {
-        return $this->freshQuery($this->config);
+        $query = $this->freshQuery($this->config);
+        // 禁用缓存或绕过 LRU 时，自动映射的 INF 仅在原查询内有效。首次推断才重新加载。
+        if (!$query->hasManualMapping() && $query->mappingExpires === INF) {
+            $query->mappingExpires = 0;
+        }
+        return $query;
     }
 
     /** 宿主构造参数可能与基类不同，clone 保留子类状态且不触发额外的 ES 请求。 */

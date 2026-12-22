@@ -163,6 +163,7 @@ trait BuildsConditions
         $context = $path === null ? "{$method}() closure" : sprintf('whereNested("%s") closure', $path);
         $this->assertShouldSemanticsAreExplicit($bool, $context);
 
+        $this->acceptConditionMapping($sub);
         $query = ['bool' => $bool];
         $this->dsl['query']['bool'][$boolean][] = $path === null
             ? $query
@@ -210,8 +211,10 @@ trait BuildsConditions
         if ($operator === 'like' || $operator === 'not like') {
             $field = $this->wildcardTargetField($field, $rule);
         }
-        $rule['type'] ??= $this->fieldsConfig[$field]['type'] ?? null;
-        return QueryCompiler::condition($field, $operator, $value, $rule);
+        $condition = QueryCompiler::condition($field, $operator, $value, $rule);
+        // 校验或编译失败没有留下条件，下一次推断仍要检查共享映射版本。
+        $this->mappingCheckedForConditions = true;
+        return $condition;
     }
 
     /**
@@ -416,6 +419,7 @@ trait BuildsConditions
             }
             $query->where($field, $operator, $value, $boolean);
         }
+        $this->acceptConditionMapping($query);
         $this->dsl = $query->dsl;
         return $this;
     }

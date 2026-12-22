@@ -47,21 +47,20 @@ trait FieldMapping
     /** 旧实例按需重新访问共享缓存，未失效的条目不会重新请求 ES。 */
     private function refreshInvalidatedMapping(): void
     {
-        if ($this->config['skip_bootstrap'] || $this->hasManualMapping()) {
+        // skip_bootstrap 的独立查询没有自动映射；闭包则可能继承父查询尚未检查的自动映射。
+        if ($this->hasManualMapping()) {
             return;
         }
-        // 显式 term 等条件不依赖映射。首次推断仍要检查代次，后续 where 复用同一份映射。
-        // 空闭包没有留下任何条件，不能阻止后续重新检查。进程内失效和失败重试始终优先。
+        // 仅实际推断字段的条件检查代次。进程内失效和失败重试始终优先。
         if ($this->loadedMappingRevision !== self::$mappingRevision) {
             $this->bootstrapFieldMapping();
-        } elseif (!$this->mappingCheckedForConditions || !array_filter($this->dsl['query']['bool'] ?? [])) {
+        } elseif (!$this->mappingCheckedForConditions) {
             if (hrtime(true) / 1e9 >= $this->mappingExpires) {
                 $this->bootstrapFieldMapping();
             } elseif (QueryDependencies::singleIndex($this->index)) {
                 $this->resolveFieldMapping(checkGenerationOnly: true);
             }
         }
-        $this->mappingCheckedForConditions = true;
     }
 
     /**
@@ -100,7 +99,7 @@ trait FieldMapping
                 $reusable = false;
             }
         }
-        // 未开启结果缓存时，共享版本键可能在首次 putMapping 后才出现。
+        // 支持共享锁的仓库即使关闭结果缓存也维护代次，其余仓库可能在首次写入后才有版本键。
         // 复用刚读到的代次，未变化时不访问 LRU，也不重复请求 Mapping。
         if ($checkGenerationOnly && $reusable && $revision === self::$mappingRevision
             && $generation === $this->mappingGeneration) {
@@ -177,7 +176,7 @@ trait FieldMapping
 
     private function copyFieldMappingFrom(self $source): void
     {
-        $this->mappingCheckedForConditions = false;
+        $this->mappingCheckedForConditions = $source->mappingCheckedForConditions;
         $this->mappingGeneration = $source->mappingGeneration;
         $this->mappingExpires = $source->mappingExpires;
         $this->loadedMappingRevision = $source->loadedMappingRevision;
@@ -186,6 +185,16 @@ trait FieldMapping
         $this->fieldAnalyzers = $source->fieldAnalyzers;
         $this->mappingSources = $source->mappingSources;
         $this->mappingConflicts = $source->mappingConflicts;
+    }
+
+    /** 闭包和批量条件成功后复用本次推断的映射，避免后续条件重复加载或混用不同代次。 */
+    private function acceptConditionMapping(self $query): void
+    {
+        if ((!$this->mappingCheckedForConditions || $this->loadedMappingRevision !== $query->loadedMappingRevision)
+            && $query->mappingCheckedForConditions && !$query->hasManualMapping() && !$this->hasManualMapping()
+            && $this->index === $query->index && $this->client === $query->client) {
+            $this->copyFieldMappingFrom($query);
+        }
     }
 
     private function resetFieldMapping(): void
@@ -225,7 +234,15 @@ trait FieldMapping
      */
     protected function loadFieldsConfig()
     {
-        $this->fieldsConfig = self::hostConfig('es-fields.products', []);
+        // 索引名可含点号，不能将索引名拼到 Laravel 配置路径中。
+        $config = self::hostConfig('es-fields', []);
+        $config = is_array($config) ? $config : [];
+        $target = $this->index;
+        $prefix = self::hostConfig('elasticsearch.prefix', '');
+        if (!isset($config[$target]) && is_string($prefix) && $prefix !== '' && str_starts_with($target, $prefix)) {
+            $target = substr($target, strlen($prefix));
+        }
+        $this->fieldsConfig = is_array($config[$target] ?? null) ? $config[$target] : [];
     }
 
     /**
@@ -297,21 +314,33 @@ trait FieldMapping
      */
     protected function getFieldMapping(string $field): array
     {
-        $fieldParts = explode('.', $field);
-        $currentMapping = $this->esFieldMapping;
-        foreach ($fieldParts as $part) {
-            if (isset($currentMapping['properties'][$part])) {
-                $currentMapping = $currentMapping['properties'][$part];
-            } elseif (isset($currentMapping['fields'][$part])) {
-                // multi-fields 子字段，如 uniqid.keyword
-                $currentMapping = $currentMapping['fields'][$part];
-            } else {
-                $this->queryLog('warning', 'Field not found in ES mapping');
-                return [];
+        $parts = explode('.', $field);
+        $mapped = self::findMappedField($this->esFieldMapping, $parts);
+        if ($mapped !== null) {
+            return $mapped;
+        }
+        // 仅在缺失字段时按完整字段名查找后备，不修改共享的 ES 映射或冲突记录。
+        if ($this->fieldsConfig) {
+            $configured = $this->fieldsConfig[$field]
+                ?? self::findMappedField(['properties' => $this->fieldsConfig], $parts);
+            if (is_array($configured) && is_string($configured['type'] ?? null)) {
+                return $configured;
             }
         }
+        $this->queryLog('warning', 'Field not found in ES mapping');
+        return [];
+    }
 
-        return $currentMapping;
+    /** 同时支持 properties 下的对象字段与 fields 下的 multi-fields。 */
+    private static function findMappedField(array $mapping, array $parts): ?array
+    {
+        foreach ($parts as $part) {
+            $mapping = $mapping['properties'][$part] ?? $mapping['fields'][$part] ?? null;
+            if (!is_array($mapping)) {
+                return null;
+            }
+        }
+        return $mapping;
     }
 
     /**
