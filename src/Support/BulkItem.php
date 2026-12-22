@@ -13,7 +13,7 @@ final class BulkItem
     /**
      * 逐项核对动作和结果，只访问请求中的动作行，避免额外复制操作列表或遍历文档内容。
      * @param null|Closure(string): void $onSuccess 通知管理器失效实际写入的索引。
-     * @param null|Closure(int): void $onFailure 观测端只接收状态码。
+     * @param null|Closure(int, int): void $onFailure 状态码和本批从零开始的操作下标。
      * @param null|Closure(?string): void $onCreation 新文档或可能已建索引的失败项。
      * @return int 失败项数
      */
@@ -23,6 +23,7 @@ final class BulkItem
         ?Closure $onSuccess = null,
         ?Closure $onFailure = null,
         ?Closure $onCreation = null,
+        ?WriteEffects $effects = null,
     ): int {
         $items = $response['items'] ?? null;
         if (!is_bool($response['errors'] ?? null) || !is_int($response['took'] ?? null)
@@ -35,19 +36,20 @@ final class BulkItem
             if ($detail === null) {
                 throw new UnexpectedValueException("Invalid Elasticsearch bulk response at offset {$i}.");
             }
+            $action = array_key_first($item);
             if ($requestBody !== null) {
-                $action = array_key_first($item);
                 $metadata = $requestBody[$line] ?? null;
                 if (!is_array($metadata) || count($metadata) !== 1 || array_key_first($metadata) !== $action) {
                     throw new UnexpectedValueException("Mismatched Elasticsearch bulk action at offset {$i}.");
                 }
                 $line += $action === 'delete' ? 1 : 2;
             }
+            $effects?->record($action, $detail, $detail['status']);
             if (self::failed($detail)) {
                 ++$failed;
-                $onFailure?->__invoke($detail['status']);
+                $onFailure?->__invoke($detail['status'], $i);
                 // ES 可能先建索引，再因 Mapping 拒绝文档。删除和版本冲突无需检查。
-                if ($onCreation && $detail['status'] !== 409 && array_key_first($item) !== 'delete') {
+                if ($onCreation && $detail['status'] !== 409 && $action !== 'delete') {
                     $name = $detail['_index'] ?? null;
                     $onCreation(is_string($name) && $name !== '' ? $name : null);
                 }

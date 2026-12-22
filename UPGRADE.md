@@ -11,6 +11,9 @@
 7. `SearchAfterIterator` 会保留传入的起始游标。以前依靠自动清空断点从头导出的代码，请先调用 `clearSearchAfter()->skip(0)`。自动分页的后续 Scroll 请求必须携带 `nextPageUrl()` 中的 `scroll_token`。直接调用 `scrollPaginate()` 的单窗口兼容行为不变。
 8. 若子类自定义了 `withIndexMetadata()` 或 `findUnique()`，请检查签名兼容性。默认返回字段和 `find()` 语义保持不变。启用物理索引来源时，结果处理器应保留 `_index`，避免投影占用同名键。唯一查找使用搜索接口，需考虑写入后的刷新延迟。
 9. 严格 PIT 在仅按 `_shard_doc` 排序时拒绝乱序。SQL 遍历连续收到 32 个仍可续读的空页会中止并尝试清理。请将异常导出视为未完成。
+10. 检查 `query` 与 `post_filter` 内的原生 `knn.filter`。布尔组同时使用必选项和 `should` 时，显式设置 `minimum_should_match`。过滤条件会增加子句、嵌套深度和候选计数，已有复杂度阈值可能触发告警或拦截。
+11. 单文档和 Bulk 的默认返回结构不变。若监控按固定结构接收请求事件，请允许新增的 `write_effects`，并在整批响应不可信时接受 `null`。统计实际变更用 `applied`，只统计新增用 `created`。管理器返回相同统计需传 `include_write_effects=true`。
+12. Bulk 可选 `max_bytes`，使用标准 SDK 编码。自定义客户端或序列化器应保留动作数组，原样发送已编码正文，每行以单个 LF 结束。流式输入可能预读一项，请按已交付批次保存进度，从 0 开始记录位置。失败和效果未知的操作应先对账再决定是否重试。详见[批量操作说明](README.md#批量与按条件操作)。
 
 ## 从 1.0.0 升级到 2.0.0
 

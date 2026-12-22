@@ -122,7 +122,8 @@ final class QueryComplexityAnalyzer
             ++$stats[$type . '_count'];
         }
         $children = QueryStructure::childKeys($type);
-        if (!$children) {
+        // kNN 自身是向量匹配条件，即使省略预过滤器也要计入子句预算。
+        if (!$children || $type === 'knn') {
             ++$stats['leaf_count'];
         }
         foreach ($children as $key) {

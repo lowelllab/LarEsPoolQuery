@@ -13,7 +13,7 @@ final class QueryStructure
         return match ($type) {
             'bool' => ['must', 'filter', 'should', 'must_not'],
             'nested', 'has_parent', 'has_child', 'script_score', 'function_score' => ['query'],
-            'constant_score' => ['filter'],
+            'constant_score', 'knn' => ['filter'],
             'dis_max' => ['queries'],
             'boosting' => ['positive', 'negative'],
             'pinned' => ['organic'],

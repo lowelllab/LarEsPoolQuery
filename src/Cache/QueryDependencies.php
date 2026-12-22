@@ -148,7 +148,8 @@ final class QueryDependencies
         }
         $type = array_key_first($query);
         $options = (array) $query[$type];
-        if (count($query) !== 1 || $type === 'script_score') {
+        // 可遍历 knn.filter，但向量来源可能依赖独立的推理端点，仍需绕过缓存和严格导出。
+        if (count($query) !== 1 || $type === 'script_score' || $type === 'knn') {
             return 'dynamic_query';
         }
         // inner_hits 有独立脚本、排序与字段选项，严格导出不接受未经检查的子请求。

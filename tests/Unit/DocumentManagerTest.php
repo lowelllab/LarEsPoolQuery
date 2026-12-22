@@ -79,6 +79,24 @@ final class DocumentManagerTest extends TestCase
         $this->assertSame([['doc' => $changes], ['doc' => $changes, 'doc_as_upsert' => true]], $bodies);
     }
 
+    public function test_single_write_effects_use_the_wire_action_and_never_add_a_read(): void
+    {
+        $client = $this->createMock(DocumentClientInterface::class);
+        $client->expects($this->never())->method('exists');
+        $client->expects($this->never())->method('get');
+        $target = ['index' => 'catalog', 'id' => '1'];
+        $patch = ['doc' => ['qty' => 1], 'doc_as_upsert' => true];
+        $client->expects($this->once())->method('update')->with($target + ['body' => $patch])
+            ->willReturn(['_index' => 'catalog', 'result' => 'noop']);
+        $deleted = ['_index' => 'catalog', 'result' => 'deleted'];
+        $client->expects($this->once())->method('delete')->with($target)->willReturn($deleted);
+        $manager = new DocumentManager($client);
+        $result = $manager->upsert('catalog', 1, ['qty' => 1], ['include_write_effects' => 'true']);
+        $this->assertSame(1, $result['write_effects']['noop_by_action']['update']);
+        $this->assertSame(0, $result['write_effects']['applied']);
+        $this->assertSame($deleted, $manager->delete('catalog', 1, ['include_write_effects' => 'false']));
+    }
+
     #[TestWith([''])]
     #[TestWith([' '])]
     #[TestWith(['*'])]
@@ -100,6 +118,9 @@ final class DocumentManagerTest extends TestCase
     #[TestWith([['body' => ['match_all' => []]]])]
     #[TestWith([['id' => 9]])]
     #[TestWith([['refresh' => 'yes']])]
+    #[TestWith([['include_write_effects' => null]])]
+    #[TestWith([['include_write_effects' => 'yes']])]
+    #[TestWith([['max_bytes' => 1024]])]
     #[TestWith([['if_seq_no' => 0]])]
     #[TestWith([['if_primary_term' => 1]])]
     #[TestWith([['if_primary_term' => 1, 'if_seq_no' => -1]])]

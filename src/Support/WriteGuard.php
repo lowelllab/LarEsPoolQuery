@@ -35,6 +35,19 @@ final class WriteGuard
         }
     }
 
+    /** 管理器专用选项，不进入官方 SDK 的请求参数。 */
+    public static function includeWriteEffects(array $options): bool
+    {
+        if (!array_key_exists('include_write_effects', $options)) {
+            return false;
+        }
+        $value = $options['include_write_effects'];
+        if (!in_array($value, [true, false, 'true', 'false'], true)) {
+            throw new InvalidArgumentException('include_write_effects must be a boolean.');
+        }
+        return filter_var($value, FILTER_VALIDATE_BOOLEAN);
+    }
+
     /** 只接收明确的查询子句。空 bool、纯排除条件和 match_all 可能意外改写整个索引。 */
     public static function query(array $query): void
     {

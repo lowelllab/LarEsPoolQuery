@@ -436,6 +436,8 @@ $control = (clone $query)->optimizeDsl(false);   // 按原始结构执行对照�
 
 `queryStats()` 顶层计数对应优化后结果，`before` 包含优化前计数。`bool_count`、`nested_count`、`term_count`、`terms_count` 统计查询节点，`terms_values` 统计候选值个数，`leaf_count` 统计叶子子句，`max_depth` 从根查询的 1 开始。只遍历 `query` 与 `post_filter` 的已知查询结构，未知扩展按一个叶子统计。一个显式 `terms` 列表算一个叶子。计数不预测分词、外部 lookup 或 Lucene 重写后的成本。
 
+原生 `knn` 子查询自身算一个叶子，`knn.filter` 中的单个过滤条件或条件列表另行计数。过滤组内 `must` 或 `filter` 与 `should` 共存时，须显式填写 `minimum_should_match`。例如传给 `whereDisMax()` 的向量查询中，`filter` 下的 `terms` 包含两种颜色，`terms_values` 就增加 2。向量坐标、脚本参数和同名业务字段不计入候选数。这个检查限于 `query` 和 `post_filter` 内的查询节点。原生 kNN 仍绕过结果缓存，严格 PIT 仍拒绝该查询。
+
 `dsl_bytes` 和 `optimized_bytes` 分别为优化前后整个 `body` 的紧凑 JSON 字节数，包括构建器放入 body 的排序和聚合。外层 SDK 参数、HTTP 头、压缩和 PIT 运行时游标不计入。`warnings` 仅包含超限指标与数字。预览普通搜索时不拦截、不记录告警。实际执行时按各自请求体检查，分页的计数和搜索分别检查。
 
 配置位于 `elasticsearch.query_builder.optimization`。已发布配置的应用请合并新增配置。也可在构造器第三个参数中局部覆盖。下列阈值仅演示配置方式。
@@ -654,6 +656,36 @@ if ($result['errors']) {
 - 单一操作可用 `indexMany/createMany/updateMany/upsertMany`，每行省略 `action`。`deleteMany` 直接接收 ID 列表。
 - 默认每 500 条提交一次。大批量导入可将生成器传给 `executeBatches`，用 `foreach` 逐批消费结果，开始迭代才会发送请求。逐项失败会继续下一批，参数或传输异常中断执行，已成功的写入不会回滚。
 
+**限制请求体大小并核对写入效果。** 以下示例将每批限制为 500 项和 5 MiB，两个上限同时生效。选项仅由管理器消费。
+
+```php
+$options = ['max_bytes' => 5 * 1024 * 1024, 'include_write_effects' => true];
+foreach ($bulk->executeBatches($alias, $operations, $options, chunkSize: 500) as $batch) {
+    $effects = $batch['write_effects'];
+    printf("起点 %d，字节 %d，生效 %d，无变更 %d，效果未知 %d\n",
+        $batch['input_offset'], $batch['ndjson_bytes'],
+        $effects['applied'], $effects['noop'], $effects['unknown']);
+    foreach ($batch['failed_offsets'] as $offset) {
+        $item = $batch['items'][$offset - $batch['input_offset']];
+        printf("输入位置 %d，状态 %d\n", $offset, reset($item)['status']);
+    }
+}
+```
+
+- `max_bytes` 可用于全部 Bulk 入口，只接受正整数，默认不限制字节数。按未压缩 NDJSON 计量，含元数据、正文、JSON 转义及每行末尾的换行符。恰好达到上限时立即提交。判断能否放入当前批次时最多预读一项，停止迭代不会提交预读项。自定义客户端须原样透传已编码的 JSON 正文行，保留动作行数组。
+- 启用字节限制后，`ndjson_bytes` 为本批或全部批次的字节数。启用任一选项后，`failed_offsets` 记录失败项在整个输入中的位置，从 0 开始，忽略迭代器键。`executeBatches()` 另返回每批的 `input_offset`。单项超限、编码或参数错误会抛出 `InvalidArgumentException`，指出出错位置与首个未提交位置。当前批尚未提交，先前批次不会重放。传输中断时应先核对实际结果。
+- 单文档的 `index/create/update/upsert/delete` 和所有 Bulk 入口可传 `include_write_effects=true`，在原有返回值中增加 `write_effects`。两项都关闭时维持原返回结构。统计只读取响应，不会额外调用 `exists()`。
+
+| `write_effects` 字段 | 统计口径 |
+|---|---|
+| `created`、`updated`、`deleted`、`applied` | 前三项分别统计创建、更新和删除，三者之和为 `applied`。同一 ID 多次生效会多次计数 |
+| `noop`、`noop_by_action` | 无变更总数及按 ES 动作拆分的 `index`、`create`、`update` 次数。管道丢弃可产生前两种，原值更新可产生最后一种。`upsert` 归入 `update`。不能据此判断文档是否存在 |
+| `failed`、`conflicts` | 明确失败及其中的 409 冲突。原始 Bulk 的 `failed` 和 `failed_offsets` 仍按逐项错误及 HTTP 状态统计 |
+| `unknown` | 超时、5xx、成功项缺少可信 `result` 等无法确定效果的操作，应先对账 |
+| `failed_shards` | 响应明确报告的失败分片次数，可能与已生效操作同时出现 |
+
+在结构完整的批次中，`applied + noop + failed + unknown` 等于操作数。若统计新增文档动作，请看 `created`。原有 `succeeded` 包括已确认的 `noop`。
+
 **分批导入时固定物理索引。** `require_alias=true` 要求每个请求都写入别名。若两个请求之间切换别名，它们仍可能写入不同索引。全量重建时建议先创建唯一命名的物理索引，将同一个物理名传给所有工作进程。
 
 ```php
@@ -844,6 +876,8 @@ $client->info();
 | Bulk 响应缺少 `items`，无法核对操作 | `failure` / `invalid_response` | 根据业务标识对账，自动 ID 写入可能已成功 |
 
 未完全确认的写入可能已经部分或全部生效，不能依据此事件自动重放。标准 Bulk 数组请求会核对动作顺序、数量和逐项状态，原始 NDJSON 字符串只验证响应结构。
+
+开启观测后，单文档写入和 Bulk 请求事件自动附带上文所述的 `write_effects`，无需设置管理器的返回选项。整批响应缺失或不可信时取 `null`。例如 ingest 管道丢弃新文档时，可能同时出现 `write_confirmed=true`、`noop=1` 和 `applied=0`。事件仅包含分类和计数，不携带文档、ID 或错误正文。
 
 开启观测后，缓存命中携带实际条目的 `payload_rows`、`payload_bytes` 和 `read_ms`。读取完整缓存后本地切片时报告切片前的条目大小。耗时含缓存读取、校验和集合重建，不含锁等待、指标计算和切片。按 `outcome=bypass` 和 `reason` 汇总超限次数，行数已超限时省略字节数。开启观测或查询日志会增加计算序列化大小的开销。两者关闭且未设置字节上限时无需额外序列化。
 

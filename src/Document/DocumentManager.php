@@ -7,6 +7,7 @@ namespace Lowell\EsQueryBuilder\Document;
 use InvalidArgumentException;
 use Lowell\EsQueryBuilder\Cache\WriteCacheInvalidator;
 use Lowell\EsQueryBuilder\Contracts\DocumentClientInterface;
+use Lowell\EsQueryBuilder\Support\WriteEffects;
 use Lowell\EsQueryBuilder\Support\WriteGuard;
 use Lowell\EsQueryBuilder\Support\WriteResponse;
 use UnexpectedValueException;
@@ -15,6 +16,7 @@ use UnexpectedValueException;
 final class DocumentManager
 {
     private const WRITE = ['routing', 'refresh', 'timeout', 'wait_for_active_shards'];
+    private const SINGLE = [...self::WRITE, 'include_write_effects'];
     private const CONCURRENCY = ['if_seq_no', 'if_primary_term'];
     private const READ = ['routing', 'preference', 'realtime'];
     private readonly WriteVisibility $visibility;
@@ -44,9 +46,9 @@ final class DocumentManager
     {
         WriteGuard::document($document);
         $params = $this->target($index, $id)
-            + $this->visibility->options($options, [...self::WRITE, 'pipeline']);
+            + $this->visibility->options($options, [...self::SINGLE, 'pipeline']);
         $params['body'] = $document;
-        return $this->write($index, fn () => $this->client->create($params));
+        return $this->write('create', $params);
     }
 
     /** 完整替换。显式传入 null 作为 ID 时由 Elasticsearch 生成 ID。 */
@@ -58,12 +60,12 @@ final class DocumentManager
         if ($id !== null) {
             $params['id'] = WriteGuard::id($id);
         }
-        $allowed = [...self::WRITE, 'pipeline', 'require_alias'];
+        $allowed = [...self::SINGLE, 'pipeline', 'require_alias'];
         if ($id !== null) {
             $allowed = [...$allowed, ...self::CONCURRENCY];
         }
         $params += $this->visibility->options($options, $allowed);
-        return $this->write($index, fn () => $this->client->index($params));
+        return $this->write('index', $params);
     }
 
     /** 仅合并给出的字段，缺失文档不会自动创建。 */
@@ -81,8 +83,8 @@ final class DocumentManager
     public function delete(string $index, string|int $id, array $options = []): array
     {
         $params = $this->target($index, $id)
-            + $this->visibility->options($options, [...self::WRITE, ...self::CONCURRENCY]);
-        return $this->write($index, fn () => $this->client->delete($params));
+            + $this->visibility->options($options, [...self::SINGLE, ...self::CONCURRENCY]);
+        return $this->write('delete', $params);
     }
 
     /** 对匹配文档替换指定的顶层字段。值使用参数传递，不拼入脚本。 */
@@ -113,7 +115,7 @@ final class DocumentManager
     {
         WriteGuard::document($changes);
         $params = $this->target($index, $id);
-        $allowed = [...self::WRITE, 'retry_on_conflict', 'require_alias'];
+        $allowed = [...self::SINGLE, 'retry_on_conflict', 'require_alias'];
         if (!$upsert) {
             $allowed = [...$allowed, ...self::CONCURRENCY];
         }
@@ -122,12 +124,16 @@ final class DocumentManager
         if ($upsert) {
             $params['body']['doc_as_upsert'] = true;
         }
-        return $this->write($index, fn () => $this->client->update($params));
+        return $this->write('update', $params);
     }
 
-    private function write(string $index, callable $write): array
+    /** @param 'index'|'create'|'update'|'delete' $action */
+    private function write(string $action, array $params): array
     {
-        $response = WriteCacheInvalidator::submit($this->client, $index, $write);
+        $index = $params['index'];
+        $includeEffects = WriteGuard::includeWriteEffects($params);
+        unset($params['include_write_effects']);
+        $response = WriteCacheInvalidator::submit($this->client, $index, fn () => $this->client->$action($params));
         $actual = $response['_index'] ?? null;
         $confirmed = WriteResponse::document($response);
         if (!is_string($actual) || $actual === '') {
@@ -139,6 +145,9 @@ final class DocumentManager
         }
         if (!$confirmed) {
             throw new UnexpectedValueException('Unconfirmed Elasticsearch document write. Check the document before retrying.');
+        }
+        if ($includeEffects) {
+            $response['write_effects'] = WriteEffects::document($action, $response);
         }
         return $response;
     }

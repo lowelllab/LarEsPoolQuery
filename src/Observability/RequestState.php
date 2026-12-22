@@ -6,6 +6,7 @@ namespace Lowell\EsQueryBuilder\Observability;
 
 use Lowell\EsQueryBuilder\Advanced\ResponseGuard;
 use Lowell\EsQueryBuilder\Support\BulkItem;
+use Lowell\EsQueryBuilder\Support\WriteEffects;
 use Lowell\EsQueryBuilder\Support\WriteResponse;
 use Throwable;
 use UnexpectedValueException;
@@ -78,6 +79,12 @@ final class RequestState
             $reason = 'invalid_response';
         }
 
+        $metrics = $bulk ?? [];
+        if ($operation === 'bulk') {
+            $metrics['write_effects'] = $transportOk && !isset($body['error']) ? ($bulk['write_effects'] ?? null) : null;
+        } elseif (in_array($operation, ['index', 'create', 'update', 'delete'], true)) {
+            $metrics['write_effects'] = WriteEffects::document($operation, $body, $status);
+        }
         return [
             'type' => 'request',
             'operation' => $operation,
@@ -95,18 +102,19 @@ final class RequestState
             'probes' => $this->probes,
             'failed_probes' => $this->failedProbes,
             'budget_exhausted' => $this->exhausted,
-        ] + ($bulk ?? []);
+        ] + $metrics;
     }
 
     /** 只聚合当前响应中的固定分类与数量。无法判定时不推测写入结果。 */
     private static function bulkMetrics(array $body, ?array $requestBody): ?array
     {
         $types = [];
+        $effects = new WriteEffects();
         try {
             $failed = BulkItem::inspect($body, $requestBody, onFailure: static function (int $status) use (&$types) {
                 $type = $status >= 400 && $status <= 599 ? FailureClassifier::http($status) : 'invalid_response';
                 $types[$type] = ($types[$type] ?? 0) + 1;
-            });
+            }, effects: $effects);
         } catch (UnexpectedValueException) {
             return null;
         }
@@ -114,6 +122,7 @@ final class RequestState
             'bulk_succeeded' => count($body['items']) - $failed,
             'bulk_failed' => $failed,
             'bulk_failure_types' => $types,
+            'write_effects' => $effects->summary(),
         ];
     }
 }
