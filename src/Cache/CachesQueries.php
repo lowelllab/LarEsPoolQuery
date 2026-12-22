@@ -16,11 +16,18 @@ trait CachesQueries
     protected $version = '1.0';
     protected $cacheStrategy = 'default';
     protected $cacheFullResult = false;
+    // 未显式指定时保留旧行为，可读取其他查询写入的完整结果。
+    private bool $allowFullResultRead = true;
 
     /** 保留原有的受保护属性，供子类指定索引版本。 */
     protected $indexCacheVersion = null;
 
-    /** 本次调用的请求和版本快照，供原有受保护的缓存键、重试钩子使用。 */
+    /**
+     * 本次调用的请求和版本快照，供原有受保护的缓存键、重试钩子使用。
+     * @var array{ttl:int, search:array, count?:array, index_cache_version:int,
+     *     mapping_versions?:array<array{?int,?int}|null>, topology_version?:int,
+     *     source_versions?:array<int>, ...}|null
+     */
     private ?array $cacheSnapshot = null;
     private ?Repository $activeCache = null;
 
@@ -47,7 +54,7 @@ trait CachesQueries
      */
     public function cacheFullResult(bool $cacheFull = true)
     {
-        $this->cacheFullResult = $cacheFull;
+        $this->cacheFullResult = $this->allowFullResultRead = $cacheFull;
         return $this;
     }
 
@@ -182,7 +189,8 @@ trait CachesQueries
     {
         $cacheKey = $this->generateCacheKey();
         // 游标或子类改写的分页窗口无法用构建器的 offset / limit 在本地切片。
-        $fullKey = $this->canSliceFullResult($params) ? $this->generateFullResultCacheKey() : null;
+        $fullKey = $this->allowFullResultRead && $this->cacheStrategy !== 'no_full' && $this->canSliceFullResult($params)
+            ? $this->generateFullResultCacheKey() : null;
         $cache = $this->resultCache($cacheKey, $fullKey);
         return $cache->remember(
             $this->cacheSnapshot['ttl'],
@@ -254,7 +262,11 @@ trait CachesQueries
         );
     }
 
-    /** 缓存身份取决于子类处理后的请求，含 routing、动态过滤及分页计数请求。 */
+    /**
+     * 缓存身份取决于子类处理后的请求，含 routing、动态过滤及分页计数请求。
+     * @param array{search:array, count?:array} $requests
+     * @param list<string>|null $lookupIndices
+     */
     private function cacheKeyData(array $requests, ?string $identity = null, ?array $lookupIndices = null): array
     {
         $lookupIndices ??= QueryDependencies::analyze($requests)['indices'];
@@ -296,15 +308,22 @@ trait CachesQueries
                 }
             }
         }
-        foreach (array_unique($targets) as $target) {
-            if ($target === $this->index) {
-                continue;
-            }
+        $targets = array_values(array_diff(array_unique($targets), [$this->index]));
+        // 主映射已经核对拓扑代次。只有本次请求的依赖副本复用它，后续查询重新检查。
+        $topology = $this->mappingGeneration[1] ?? null;
+        $generations = [];
+        if ($targets && $topology !== null && $this->activeCache !== null && !$this->config['skip_bootstrap']) {
+            $generations = QueryCacheManager::versions(array_map(QueryCacheManager::mappingKey(...), $targets), $this->activeCache);
+        }
+        foreach ($targets as $target) {
             $sources[] = $target;
             if (!$this->config['skip_bootstrap']) {
                 // lookup 和改写后的目标也可以是别名。只在映射代次变化时解析其物理来源。
                 $dependency = clone $this;
                 $dependency->index = $target;
+                if ($generations) {
+                    $dependency->dependencyGeneration = [$generations[QueryCacheManager::mappingKey($target)], $topology];
+                }
                 try {
                     $dependency->bootstrapFieldMapping();
                 } catch (Throwable $error) {
@@ -315,8 +334,15 @@ trait CachesQueries
                 array_push($sources, ...$dependency->mappingSources);
             }
         }
-        foreach (array_unique($sources) as $index) {
-            $data['source_versions'][$index] = $this->versionForIndex($index);
+        if ($sources) {
+            $sources = array_values(array_unique($sources));
+            $keys = array_map(self::indexCacheVersionKey(...), $sources);
+            $cache = $this->activeCache ?? ClientCache::resolve($this->client)
+                ?? throw new CacheUnavailable('No cache repository.');
+            $versions = QueryCacheManager::versions($keys, $cache);
+            foreach ($sources as $i => $index) {
+                $data['source_versions'][$index] = $versions[$keys[$i]];
+            }
         }
         return $data;
     }

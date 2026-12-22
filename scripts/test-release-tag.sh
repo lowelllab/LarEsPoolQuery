@@ -3,6 +3,7 @@ set -eu
 
 # 全程使用临时 Git 仓库，不改动工作树或发布标签，支持 --network none。
 verify=$(CDPATH= cd "$(dirname "$0")" && pwd)/verify-release-tag.sh
+php "$(dirname "$verify")/test-packagist.php"
 work=$(mktemp -d /tmp/esqb-tags.XXXXXXXXXX)
 trap 'rm -rf "$work"' EXIT
 repo=$work/repo

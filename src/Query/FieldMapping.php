@@ -33,7 +33,10 @@ trait FieldMapping
     protected static $mappingCache = null;
     private static int $mappingRevision = 0;
     private ?int $loadedMappingRevision = null;
+    /** @var array{?int,?int}|null */
     private ?array $mappingGeneration = null;
+    /** @var array{int,int}|null 仅供解析本次查询中其他目标的临时副本消费一次。 */
+    private ?array $dependencyGeneration = null;
     private bool $mappingCheckedForConditions = false;
     private float $mappingExpires = INF;
     /** 自动加载未成功时保留重试标志，与主动跳过引导、手动映射区分。 */
@@ -90,7 +93,9 @@ trait FieldMapping
             $reusable = false;
         } elseif ($reusable && $cache !== null) {
             try {
-                $generation = QueryCacheManager::mappingGeneration($this->index, $cache, $this->useCache);
+                $generation = $this->dependencyGeneration
+                    ?? QueryCacheManager::mappingGeneration($this->index, $cache, $this->useCache);
+                $this->dependencyGeneration = null;
             } catch (CacheUnavailable $error) {
                 if ($this->activeCache !== null) {
                     throw $error;

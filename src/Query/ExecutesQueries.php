@@ -77,7 +77,11 @@ trait ExecutesQueries
         });
     }
 
-    /** GET 与搜索命中共用字段别名。响应中的 ID 优先于文档内同名字段。 */
+    /**
+     * GET 与搜索命中共用字段别名。响应中的 ID 优先于文档内同名字段。
+     * @param array{_id:string|int, _index?:mixed, _source?:array|null, fields?:array, ...} $hit
+     * @return array{_id:string|int, ...}
+     */
     private function documentSource(array $hit): array
     {
         $source = $hit['_source'] ?? [];

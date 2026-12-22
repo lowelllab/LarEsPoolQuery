@@ -3,7 +3,7 @@ set -eu
 
 # 在全新的应用中安装依赖。发布标签从官方 GitHub 仓库解析，不能回退到工作树副本。
 usage() {
-    echo "Usage: sh scripts/check-laravel.sh '9.6.*' 13 [local|vX.Y.Z|vX.Y.Z-RCN] [--live | --prepare /empty/directory]" >&2
+    echo "Usage: sh scripts/check-laravel.sh '9.6.*' 13 [local|vX.Y.Z|vX.Y.Z-RCN|packagist:vX.Y.Z] [--live | --prepare /empty/directory]" >&2
     exit 2
 }
 [ "$#" -ge 2 ] || usage
@@ -31,6 +31,10 @@ cp "$root/tests/Laravel/artisan" "$root/tests/Laravel/check.php" "$work/app/"
 cp "$root/tests/Laravel/bootstrap/app.php" "$work/app/bootstrap/"
 cd "$work/app"
 unset COMPOSER COMPOSER_VENDOR_DIR
+public=false
+case "$source" in
+    packagist:v*) public=true; source=${source#packagist:} ;;
+esac
 if [ "$source" = local ]; then
     [ -z "${ES_TEST_EXPECTED_COMMIT:-}" ] || usage
     mkdir ../package
@@ -40,17 +44,26 @@ if [ "$source" = local ]; then
     reference=local
 else
     reference=$(sh "$root/scripts/verify-release-tag.sh" "$source")
-    # 直接通过 Git 读取公开标签，避免并行任务耗尽匿名 GitHub API 配额。
-    repository='{"type":"git","url":"https://github.com/lowelllab/LarEsPoolQuery.git","only":["lowell/laravel-es-query-builder"]}'
+    if [ "$public" = true ]; then
+        # 要求 Packagist 自己列出目标版本，禁用已有 Composer 仓库、缓存和 VCS 后备。
+        unset COMPOSER_REPO_PACKAGIST COMPOSER_REPOSITORIES
+        export COMPOSER_HOME="$work/home" COMPOSER_CACHE_DIR="$work/cache" GIT_ALLOW_PROTOCOL=none
+        php "$root/tests/Laravel/packagist.php" metadata "$source" "$reference"
+        repository=''
+    else
+        # 直接通过 Git 读取公开标签，避免并行任务耗尽匿名 GitHub API 配额。
+        repository='{"type":"git","url":"https://github.com/lowelllab/LarEsPoolQuery.git","only":["lowell/laravel-es-query-builder"]}'
+    fi
     version=$source
 fi
+if [ -n "$repository" ]; then repository="\"repositories\": [$repository],"; fi
 php_version=${ES_TEST_PHP_VERSION:-$(php -r 'echo PHP_VERSION;')}
 case "$php_version" in *[!0-9.]*) usage ;; esac
 cat >composer.json <<EOF
 {
     "name": "lowell/es-query-builder-laravel-host",
     "type": "project",
-    "repositories": [$repository],
+    $repository
     "require": {
         "laravel/framework": "^$laravel.0",
         "elasticsearch/elasticsearch": "$sdk",
@@ -63,6 +76,9 @@ EOF
 composer update --no-dev --no-interaction --no-plugins --no-scripts --prefer-dist --no-progress --optimize-autoloader
 if [ "$source" != local ]; then
     ES_TEST_EXPECTED_COMMIT="$reference" sh "$root/scripts/verify-release-tag.sh" "$source" composer.lock >/dev/null
+fi
+if [ "$public" = true ]; then
+    php "$root/tests/Laravel/packagist.php" installed "$source" "$reference"
 fi
 case "${1:-}" in
     --prepare)

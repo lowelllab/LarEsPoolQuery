@@ -26,6 +26,7 @@ require dirname(__DIR__) . '/vendor/autoload.php';
 require __DIR__ . '/load-env.php';
 require __DIR__ . '/by-query-switch.php';
 require __DIR__ . '/metadata-switch.php';
+require __DIR__ . '/dependency-switch.php';
 
 function verifyWrite(bool $ok, string $message): void
 {
@@ -89,6 +90,11 @@ if ($mode !== null) {
         case 'settings-race':
         case 'mapping-evicted':
             writeMetadata($client, $prefix, $dir, $mode);
+            break;
+        case 'dependency-1':
+        case 'dependency-2':
+        case 'dependency-3':
+            readDuringDependencySwitch($client, $cache, $prefix, $dir, $mode);
             break;
         case 'implicit-single':
             $response = $docs->index($logs . '4', 4, ['rank' => 4]);
@@ -209,6 +215,7 @@ try {
         return $hits;
     });
     checkMetadataSwitch($client, $cache, $prefix, $dir, $start, $join);
+    checkDependencySwitch($client, $cache, $prefix, $dir, $start, $join);
     $api = $client->raw()->indices();
     $api->putIndexTemplate(['name' => $template, 'body' => [
         'index_patterns' => [$logs . '*'],

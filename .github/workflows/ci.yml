@@ -271,6 +271,10 @@ jobs:
         if: matrix.php == '8.5'
         run: php scripts/check-performance-baseline.php
 
+      - name: Verify alias cache hits, dependency eviction and writes
+        if: matrix.php == '8.5'
+        run: ES_ALIAS_SIZES=1,4 ES_ALIAS_SAMPLES=5 ES_ALIAS_MUTATIONS=1 ES_ALIAS_ASSERT_BATCH=1 php scripts/check-alias-cache.php
+
       - name: Strict PIT load and exact document ID and sort check
         if: matrix.php == '8.5'
         run: php scripts/check-pagination-load.php ${{ inputs.million_documents && '1000000 2000' || '10017 777' }}

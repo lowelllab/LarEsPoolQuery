@@ -12,7 +12,11 @@ work=$(mktemp -d /tmp/esqb-dist.XXXXXXXXXX)
 trap 'rm -rf "$work"' EXIT
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR
 cd "$root"
-version=2.0.0
+version=$(php -r '
+    require $argv[1];
+    if (isset(RELEASE_COMMITS[CANDIDATE_VERSION])) exit(1);
+    echo CANDIDATE_VERSION;
+' "$root/tests/Laravel/releases.php")
 name=lowell-laravel-es-query-builder-$version
 git ls-files -- src config > "$work/files"
 [ -s "$work/files" ] && [ -z "$(git ls-files --others --exclude-standard -- src config)" ] || {
@@ -20,7 +24,7 @@ git ls-files -- src config > "$work/files"
     exit 1
 }
 printf '%s\n' composer.json LICENSE README.md CHANGELOG.md UPGRADE.md \
-    docs/releases/v1.0.0.md docs/releases/v2.0.0-RC1.md "docs/releases/v$version.md" >> "$work/files"
+    docs/releases/v1.0.0.md docs/releases/v2.0.0-RC1.md docs/releases/v2.0.0.md >> "$work/files"
 mkdir "$work/repo"
 while IFS= read -r file; do
     [ -f "$file" ] && [ ! -L "$file" ] || exit 1

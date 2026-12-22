@@ -154,14 +154,16 @@ function isolatedSnapshot(string $autoload): array
 function compare(array $baseline, array $candidate): array
 {
     $major = $baseline['sdk_major'];
-    if (!in_array($baseline['package'], ['v1.0.0', '1.0.0'], true)) {
-        throw new InvalidArgumentException('Expected v1.0.0 as baseline.');
-    }
+    $version = match ($baseline['package']) {
+        'v1.0.0', '1.0.0' => '1.0.0',
+        'v2.0.0', '2.0.0' => '2.0.0',
+        default => throw new InvalidArgumentException('Expected v1.0.0 or v2.0.0 as baseline.'),
+    };
     if ($candidate['sdk_major'] !== $major) {
         throw new InvalidArgumentException('Both installations must use the same Elasticsearch PHP major version.');
     }
     $reviews = require __DIR__ . '/check-api-reviewed.php';
-    $reviewed = $reviews($major);
+    $reviewed = $reviews($major, $version);
     $symbols = array_keys($baseline['api'] + $candidate['api']);
     sort($symbols);
     $added = $removed = $changed = $extensions = $incompatible = $contracts = $unreviewed = [];

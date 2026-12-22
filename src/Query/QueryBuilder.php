@@ -328,6 +328,8 @@ class QueryBuilder
         $query->searchAfter = null;
         $query->cursorPage = false;
         $query->cacheFullResult = false;
+        $query->allowFullResultRead = true;
+        $query->dependencyGeneration = null;
         $query->version = $this->initialCacheVersion;
         $query->indexCacheVersion = null;
         $query->cacheSnapshot = null;

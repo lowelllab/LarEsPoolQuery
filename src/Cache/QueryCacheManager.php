@@ -4,11 +4,14 @@ namespace Lowell\EsQueryBuilder\Cache;
 
 use Closure;
 use Illuminate\Cache\ArrayStore;
+use Illuminate\Cache\FileStore;
 use Illuminate\Cache\RedisStore;
 use Illuminate\Cache\Repository as CacheRepository;
 use Illuminate\Cache\TaggedCache;
 use Illuminate\Contracts\Cache\LockProvider;
 use Illuminate\Contracts\Cache\Repository;
+use Illuminate\Redis\Connections\PhpRedisConnection;
+use Illuminate\Redis\Connections\PredisConnection;
 use Illuminate\Support\Collection;
 use InvalidArgumentException;
 use Lowell\EsQueryBuilder\Pagination\SearchAfterPaginator;
@@ -56,10 +59,9 @@ final class QueryCacheManager
             }
             // 关闭结果缓存时仍会复用进程内 Mapping。缺失的代次必须有新的起点，
             // 否则首次写入后又被逐出的版本键与从未初始化的键都会读到 null。
-            return [
-                self::version($key, $cache),
-                self::version(self::indexKey(WriteCacheInvalidator::TOPOLOGY), $cache),
-            ];
+            $topology = self::indexKey(WriteCacheInvalidator::TOPOLOGY);
+            $versions = self::versions([$key, $topology], $cache);
+            return [$versions[$key], $versions[$topology]];
         } catch (Throwable $error) {
             throw new CacheUnavailable('Cannot read mapping generation.', 0, $error);
         }
@@ -112,6 +114,57 @@ final class QueryCacheManager
         }
     }
 
+    /**
+     * 一次快照内去重。仅批读原生仓库，保留标签、跨槽和自定义 get() 的原有语义。
+     * @param list<string> $keys
+     * @return array<string,int>
+     */
+    public static function versions(array $keys, Repository $cache): array
+    {
+        $keys = array_values(array_unique($keys));
+        $versions = [];
+        try {
+            $store = $cache->getStore();
+            if (count($keys) < 2 || $cache::class !== CacheRepository::class || !$store instanceof LockProvider
+                || !empty(self::$pending[$cache]) || !self::supportsMany($store)) {
+                foreach ($keys as $key) {
+                    $versions[$key] = self::version($key, $cache);
+                }
+                return $versions;
+            }
+
+            // 限制单次命令的键数。标准仓库负责前缀、序列化和事件，缺失时仍走原初始化协议。
+            foreach (array_chunk($keys, 256) as $batch) {
+                $values = $cache->many($batch);
+                if (count($values) !== count($batch)) {
+                    throw new CacheUnavailable('Incomplete cache version snapshot.');
+                }
+                foreach ($batch as $key) {
+                    if (!array_key_exists($key, $values)) {
+                        throw new CacheUnavailable('Missing cache version response.');
+                    }
+                    $versions[$key] = match (true) {
+                        isset(self::$pending[$cache][$key]) => self::version($key, $cache),
+                        $values[$key] === null => self::updateVersion($cache, $store, $key, false),
+                        default => self::parseVersion($values[$key]),
+                    };
+                }
+            }
+            return $versions;
+        } catch (Throwable $error) {
+            throw new CacheUnavailable('Cannot read cache version snapshot.', 0, $error);
+        }
+    }
+
+    private static function supportsMany(object $store): bool
+    {
+        if ($store::class === FileStore::class) {
+            return true;
+        }
+        return $store::class === RedisStore::class
+            && in_array($store->connection()::class, [PhpRedisConnection::class, PredisConnection::class], true);
+    }
+
     private static function parseVersion(mixed $value): int
     {
         if ((!is_int($value) && !is_string($value))
@@ -159,9 +212,12 @@ final class QueryCacheManager
             if ($value !== null && !$increment) {
                 return self::parseVersion($value);
             }
-            $version = $value === null ? random_int(1, PHP_INT_MAX >> 1) : self::parseVersion($value) + 1;
-            if (!is_int($version)
-                || (method_exists($lock, 'isOwnedByCurrentProcess') && !$lock->isOwnedByCurrentProcess())
+            $current = $value === null ? null : self::parseVersion($value);
+            if ($current === PHP_INT_MAX) {
+                throw new CacheUnavailable('Cache version overflow.');
+            }
+            $version = $current === null ? random_int(1, PHP_INT_MAX >> 1) : $current + 1;
+            if ((method_exists($lock, 'isOwnedByCurrentProcess') && !$lock->isOwnedByCurrentProcess())
                 || !$cache->forever($key, $version)) {
                 throw new CacheUnavailable('Cache version update failed.');
             }

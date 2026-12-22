@@ -72,6 +72,7 @@ final class BulkItem
         return $failed;
     }
 
+    /** @return array{status:int, _index?:mixed, result?:mixed, error?:mixed, ...}|null */
     public static function detail(mixed $item, ?string $expectedAction = null): ?array
     {
         if (!is_array($item) || count($item) !== 1) {
@@ -87,6 +88,7 @@ final class BulkItem
         return is_array($detail) && is_int($detail['status'] ?? null) ? $detail : null;
     }
 
+    /** @param array{status:int, error?:mixed, ...} $detail */
     public static function failed(array $detail): bool
     {
         // 删除不存在的文档会返回 404，但可能没有 error，顶层 errors 也可能为 false。

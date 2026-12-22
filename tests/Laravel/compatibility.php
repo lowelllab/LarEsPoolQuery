@@ -16,6 +16,7 @@ use Lowell\EsQueryBuilder\Providers\EsQueryBuilderServiceProvider;
 use Lowell\EsQueryBuilder\Query\QueryBuilder;
 
 require __DIR__ . '/vendor/autoload.php';
+require __DIR__ . '/releases.php';
 
 const ORDINALS = [
     'a' => '18446744073709551611', 'b' => '18446744073709551612',
@@ -183,7 +184,7 @@ function queryMatrix(Application $app, string $index): array
     return $queries;
 }
 
-function runProbe(string $phase, string $run): array
+function runProbe(string $phase, string $run, ?string $baseline): array
 {
     verify(getenv('ES_INTEGRATION') === '1' && getenv('ES_HOSTS') && getenv('ES_PASSWORD'),
         'Expected ES_INTEGRATION=1, ES_HOSTS and ES_PASSWORD for a disposable cluster.');
@@ -212,7 +213,7 @@ function runProbe(string $phase, string $run): array
         && (!getenv('ES_TEST_SERVER_VERSION') || getenv('ES_TEST_SERVER_VERSION') === $server),
         'Unexpected server version or SDK.');
     $package = InstalledVersions::getPrettyVersion('lowell/laravel-es-query-builder');
-    $result = compact('phase', 'index', 'server', 'sdk', 'package') + ['laravel' => Application::VERSION];
+    $result = compact('phase', 'baseline', 'index', 'server', 'sdk', 'package') + ['laravel' => Application::VERSION];
     $indices = $app->make(IndexManager::class);
     if ($phase === 'cleanup') {
         cleanup($indices, $index, $file);
@@ -220,8 +221,14 @@ function runProbe(string $phase, string $run): array
     }
 
     $candidate = in_array($phase, ['preview', 'candidate', 'fresh'], true);
-    $newConfig = in_array($phase, ['candidate', 'fresh'], true);
-    verify(ltrim($package, 'v') === ($candidate ? '2.0.0' : '1.0.0')
+    $write = in_array($phase, ['candidate', 'fresh'], true);
+    $modern = $candidate || $baseline === '2.0.0';
+    $newConfig = $write || $baseline === '2.0.0';
+    if (!$candidate) {
+        verify(InstalledVersions::getReference('lowell/laravel-es-query-builder') === RELEASE_COMMITS[$baseline],
+            'The installed baseline or rollback does not match the published commit.');
+    }
+    verify(ltrim($package, 'v') === ($candidate ? CANDIDATE_VERSION : $baseline)
         && (int) Application::VERSION === ($phase === 'fresh' ? 13 : 12)
         && $app->providerIsLoaded(EsQueryBuilderServiceProvider::class)
         && ($phase !== 'fresh' || config('cache.serializable_classes') === false)
@@ -261,17 +268,29 @@ function runProbe(string $phase, string $run): array
     }, 'Host cache was cleared or phases ran out of order.');
     $builder = $app->make(QueryBuilder::class);
     verify($builder->getCurrentIndex() === $index, 'Incorrect default index.');
-    checkProjection($builder, $candidate);
-    $uint64Exact = checkOrdinals($builder->newQuery(), $candidate);
+    checkProjection($builder, $modern);
+    $uint64Exact = checkOrdinals($builder->newQuery(), $modern);
     $ids = $phase === 'rollback' ? ['c', 'a', 'b'] : ['a', 'b', 'c'];
     $queries = queryMatrix($app, $index);
+    if ($phase === 'preview' && $baseline === '2.0.0') {
+        // v2.0.0 预热的第 8 版投影缓存不得交付给新版消费者。
+        $searches = $observer->searches;
+        $hits = $observer->getHits;
+        verify($queries[1][0]->get()->pluck('_id')->all() === $ids
+            && $observer->searches === $searches + 1 && $observer->getHits === $hits,
+            'Candidate reused a result produced by the old projection policy.');
+    }
     foreach ($queries as [$query, $cache]) {
         checkReads($query, $ids, $cache, $observer);
     }
 
-    if ($newConfig) {
+    if ($write) {
         checkOwner($indices, $index, $file);
-        $docs->update($index, 'c', ['rank' => 0]);
+        $updated = $docs->update($index, 'c', ['rank' => 0], ['include_write_effects' => true]);
+        $row = $builder->newQuery()->withIndexMetadata()->findUnique('c', ['rank']);
+        verify(($updated['write_effects']['applied'] ?? null) === 1
+            && ($row['_index'] ?? null) === $index && ($row['rank'] ?? null) === 0 && !isset($row['state']),
+            'Candidate write effects or unique lookup failed.');
         $ids = ['c', 'a', 'b'];
         // 更新前构造的查询与从容器重新解析的查询都必须读取新顺序。
         foreach ([$queries, queryMatrix($app, $index)] as $matrix) {
@@ -281,7 +300,7 @@ function runProbe(string $phase, string $run): array
         }
     }
     [$exportQuery] = $queries[array_key_last($queries)];
-    $pit = $candidate ? $exportQuery->pitIterator(2, strict: true) : $exportQuery->pitIterator(2);
+    $pit = $modern ? $exportQuery->pitIterator(2, strict: true) : $exportQuery->pitIterator(2);
     $export = iterator_to_array($pit, false);
     verify(array_column($export, '_id') === $ids && array_column($export, 'code') === $ids,
         'PIT omitted, duplicated or reordered documents.');
@@ -292,15 +311,17 @@ function runProbe(string $phase, string $run): array
         verify(cache()->put($marker, $phase, 3600), 'Could not save the host cache marker.');
     }
     return $result + compact('newConfig', 'previous', 'ids', 'uint64Exact', 'cleaned') + [
-        'strictPit' => $candidate, 'combinations' => count($queries), 'telemetry' => $observer,
+        'strictPit' => $modern, 'combinations' => count($queries), 'telemetry' => $observer,
     ];
 }
 
 try {
-    verify($argc === 3 && in_array($argv[1], ['stable', 'preview', 'candidate', 'rollback', 'fresh', 'cleanup'], true)
-        && preg_match('/^[a-f0-9]{16}$/D', $argv[2]) === 1,
-        'Usage: php compatibility.php stable|preview|candidate|rollback|fresh|cleanup <16 lowercase hex digits>');
-    echo json_encode(runProbe($argv[1], $argv[2]), JSON_THROW_ON_ERROR) . PHP_EOL;
+    verify((($argc === 3 && $argv[1] === 'cleanup') || ($argc === 4 && (
+        ($argv[1] === 'fresh' && $argv[3] === 'fresh')
+        || (in_array($argv[1], ['stable', 'preview', 'candidate', 'rollback'], true) && isset(RELEASE_COMMITS[$argv[3]]))
+    ))) && preg_match('/^[a-f0-9]{16}$/D', $argv[2]) === 1,
+        'Usage: php compatibility.php <phase> <16 lowercase hex digits> [1.0.0|2.0.0|fresh]');
+    echo json_encode(runProbe($argv[1], $argv[2], $argv[3] ?? null), JSON_THROW_ON_ERROR) . PHP_EOL;
 } catch (Throwable $error) {
     fwrite(STDERR, $error::class . ': ' . $error->getMessage() . PHP_EOL);
     exit(1);

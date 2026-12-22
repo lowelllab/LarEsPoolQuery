@@ -2,10 +2,25 @@
 
 declare(strict_types=1);
 
-// v1.0.0 → 当前候选版本的逐项审核记录。每项固定 [旧签名, 新签名]，null 表示不在该版本中。
+// 每项固定 [旧签名, 新签名]，null 表示不在该版本中。
 // 新增、删除、旧项恢复或签名再次变化都须重新审阅，不能按符号名直接放行。
-return static function (int $major): array {
-    $reviewed = [
+return static function (int $major, string $baseline): array {
+    // 从两个基线升级时都要检查这四项新增成员，避免下游子类的同名方法签名不相容。
+    $reviewed = [];
+    foreach (['Query\QueryBuilder', 'EsQueryBuilderIntegrated'] as $builder) {
+        $reviewed[$builder . '::findUnique()'] = [
+            null,
+            'public function findUnique($id, $columns = ' . var_export(['*'], true) . '): ?Illuminate\Support\Collection',
+        ];
+        $reviewed[$builder . '::withIndexMetadata()'] = [null, 'public function withIndexMetadata(bool $enabled = true): static'];
+    }
+    if ($baseline === '2.0.0') {
+        return $reviewed;
+    }
+    if ($baseline !== '1.0.0') {
+        throw new InvalidArgumentException('Unknown API baseline.');
+    }
+    $reviewed += [
         // final 类的可选尾参，原有调用不必传入。
         'Advanced\PointInTime::iterate()' => [
             'public function iterate(string $index, array $body = [], int $pageSize = 500, string $keepAlive = \'1m\'): Generator',
@@ -42,14 +57,9 @@ return static function (int $major): array {
             'public static function clearIndexCacheIn(string $index, Illuminate\Contracts\Cache\Repository $cache, ?object $client = null): void',
         ];
         // 下游子类存在同名方法时需检查签名是否相容。
-        $reviewed[$builder . '::findUnique()'] = [
-            null,
-            'public function findUnique($id, $columns = ' . var_export(['*'], true) . '): ?Illuminate\Support\Collection',
-        ];
         $reviewed[$builder . '::metadataCacheStats()'] = [null, 'public static function metadataCacheStats(Lowell\EsQueryBuilder\Contracts\EsClientInterface $client): array'];
         $reviewed[$builder . '::readIteratorPage()'] = [null, 'public function readIteratorPage(?array $after): Lowell\EsQueryBuilder\Pagination\SearchAfterPage'];
         $reviewed[$builder . '::retryCacheInvalidation()'] = [null, 'public static function retryCacheInvalidation(object $client, string $index): bool'];
-        $reviewed[$builder . '::withIndexMetadata()'] = [null, 'public function withIndexMetadata(bool $enabled = true): static'];
     }
     if ($major === 7) {
         $reviewed['Client\Elasticsearch7Serializer'] = [

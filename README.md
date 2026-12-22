@@ -758,6 +758,8 @@ $bulk = new BulkManager($client, visibility: 'searchable');
 #### 查询依赖
 
 - 结果缓存默认关闭。启用后解析最终搜索和计数请求中的 `terms lookup`，一起追踪主索引、外部名单及各自的物理来源。名单可用别名，读取其映射需要元数据权限。无法解析名单、明确使用 `skip_bootstrap` 的 lookup、动态索引、相对时间如 `now-1d/d`、随机评分及无法可靠分析的查询都会绕过结果缓存。该规则也适用于完整结果切片和分页。
+- 每次读取都会重新核对依赖版本，未命中后在锁内复查。原生 Laravel 仓库对单机 Redis 的 PhpRedis、Predis 连接分批使用 `MGET`，每批最多 256 个键。FileStore 合并仓库调用，底层仍逐文件读取。集群连接、带标签的仓库、自定义仓库或存储沿用逐键路径。版本缺失仍需原子初始化或加锁复查，批读异常时绕过结果缓存。
+- 默认允许从已缓存的完整结果切片。调用 `cacheFullResult(false)` 或选择 `cacheStrategy('no_full')` 会同时停用完整结果的读写，仍可命中分页缓存。要关闭本次查询的所有结果缓存，请用 `withCache(false)`。
 - 解析器只能看到请求内容。若相对时间或外部数据依赖隐藏在 ES 端过滤别名、lookup 文档值、脚本或宿主处理器中，请对相关查询使用 `withCache(false)` 或在依赖变更时显式失效。结果缓存不能代替授权校验。
 - 使用相同缓存仓库和前缀的进程可共享映射版本。通过本包修改索引、映射和别名后，其他进程会在新建构建器、空查询首次推断字段或构建缓存快照时重新检查版本。更新已有文档或删除文档时，管理器更新结果版本并清理本进程的映射。
 
@@ -936,6 +938,7 @@ php scripts/check-redis-concurrency.php # 需 ext-redis、独立测试 Redis、E
 php scripts/check-write-consistency.php redis # 多进程验证别名切换、隐式建索引、Mapping 变更与版本逐出、故障补偿
 php scripts/check-write-consistency.php file  # 子进程共享临时目录中的 FileStore
 php scripts/check-nested-scale.php # 10、100、500、1000 个候选，对比展开、自动合并和 whereNestedIn
+php scripts/check-alias-cache.php # 同时验证 Redis、FileStore 的别名依赖、版本逐出、写入和切换
 php scripts/check-performance-baseline.php # 需测试 Redis、ES_TEST_REDIS_HOST 和 ext-redis，记录缓存命中及 DSL 构建的 P50、P95
 php scripts/benchmark-queries.php 150   # 每个场景采样 150 次，使用独立测试集群
 composer test:e2e                      # MySQL(13306) 灌数 → ES → 查询构建器全链路
@@ -945,6 +948,8 @@ php scripts/probe-pagination.php       # 使用上一步的测试数据核对页
 性能脚本使用进程环境变量 `ES_INTEGRATION=1`、`ES_HOSTS`、`ES_PASSWORD`，可选 `ES_USERNAME`。它创建临时索引和 100 条记录，结束后删除索引。每个场景预热 10 次，复用客户端，每次新建构建器读取同样的前 10 条。输出逻辑请求次数、P50/P95 耗时、PHP 峰值增量及回收后的内存差。缓存场景使用进程内 ArrayStore，多进程竞争请单独运行 Redis 脚本。比较前后版本时保持环境和样本数一致。
 
 `RequestResilienceTest` 需要 PHP CLI、`ext-curl`、允许启动子进程和监听本机临时端口，`ES_HOSTS` 请指定单个测试节点。测试代理先收到真实 ES 响应，再延迟向客户端返回，用于验证超时、故障切换和写入次数。401 与 429 由代理模拟，失败分片由真实集群上两个字段类型不同的测试索引触发。
+
+别名基准默认覆盖 1、4、12、50、100 个物理索引。可用 `ES_ALIAS_SIZES=1,4 ES_ALIAS_SAMPLES=5 ES_ALIAS_MUTATIONS=1 php scripts/check-alias-cache.php` 快速验证。对比优化前后时，保持脚本、数据规模、样本数和服务配置一致。Redis 命令按 Laravel 连接事件计数。分别观察复用和新建构建器的 P50、P95、仓库调用、Redis 命令及 ES 请求。计时会受宿主负载影响。
 
 高级查询测试按真实服务端版本验证支持路径和拒绝路径。若测试集群已配置专用文本嵌入端点，可以在 `.env.testing` 设置 `ES_TEST_INFERENCE_ID`，在 ES 8.15+ 执行真实语义索引和检索。该测试向指定端点发送固定示例文本，可能产生推理费用。未设置时只验证语义能力开关及版本判断。
 
@@ -957,10 +962,11 @@ E2E 会在 `estest` 库创建 `esqb_product*` 表并写入 12 条商品，同步
 
 | 验证 | 命令和范围 |
 |---|---|
-| PHPStan | `sh scripts/check-phpstan.sh` 在安装 SDK 9.6 及开发依赖后检查 `src/`，等级 3 |
+| PHPStan | `sh scripts/check-phpstan.sh` 在安装 SDK 9.6 及开发依赖后对整个 `src/` 执行 3 级检查，对缓存、文档写入、支持类及查询构建和执行入口追加 5 级检查 |
 | 独立应用 | `sh scripts/check-consumer.sh '8.19.*' 12 --live` 创建临时应用，通过 Composer 安装本包副本和指定 SDK、Illuminate，验证读写、缓存失效及分页。省略 `--live` 只验证安装和加载 |
 | Laravel 宿主 | `sh scripts/check-laravel.sh '9.6.*' 13 local --live` 在空目录安装完整框架和当前工作树副本，验证包发现、配置发布与缓存、容器解析、文档增删改查和文件缓存。省略 `--live` 可在不连接 ES 的情况下检查安装和启动 |
-| 正式版分发 | 运行 `dist=$(mktemp -d)` 和 `sh scripts/build-candidate.sh "$dist"` 构建 [v2.0.0](docs/releases/v2.0.0.md) ZIP。使用 `sh scripts/check-release.sh '9.6.*' 12 "$dist" --live` 对比 v1.0.0 的 API，检查升级、配置缓存和回滚后的数据。框架版本改为 `13` 可验证全新安装 |
+| 候选包演练 | 运行 `dist=$(mktemp -d)` 和 `sh scripts/build-candidate.sh "$dist"` 构建本地 ZIP。版本号由 [releases.php](tests/Laravel/releases.php) 指定，仅用于验证。使用 `sh scripts/check-release.sh '9.6.*' 12 "$dist" --live` 分别对比 v1.0.0 和 [v2.0.0](docs/releases/v2.0.0.md) 的 API，验证升级、配置缓存、回滚和数据读取。框架版本改为 `13` 可验证全新安装 |
+| 公共源核验 | 仓库同步到 Packagist 后，运行 `sh scripts/check-laravel.sh '8.19.*' 12 packagist:v2.0.0 --live`。元数据缺失或版本、来源、提交不符会失败，不会回退到本地包或自定义 VCS 源 |
 | 已发布标签 | `sh scripts/check-laravel.sh '8.19.*' 12 v2.0.0 --live` 通过 Git 从 GitHub 安装该标签，核对来源、版本及提交，再运行宿主检查。可用 `ES_TEST_EXPECTED_COMMIT` 指定预期的完整提交哈希 |
 | 严格 PIT 压测 | `php scripts/check-pagination-load.php 1000000 2000` 写入 100 万条文档，以严格模式按每页 2000 条遍历并逐条核对 ID 和排序值，输出耗时、请求数、PHP 峰值内存及请求延迟分位数 |
 | 常驻进程 | `php scripts/check-long-running.php 500` 在同一个 Laravel 容器中模拟连续请求，检查两种作用域、别名切换、对象释放、缓存命中并报告内存变化 |
