@@ -93,17 +93,19 @@ try {
     $pit = $measure(static function () use ($client, $index, $size): int {
         $query = (new QueryBuilder($client, $index))->orderBy('rank');
         $checked = 0;
-        foreach ($query->pitIterator($size) as $row) {
+        foreach ($query->pitIterator($size, strict: true) as $row) {
             ++$checked;
-            if (($row['_id'] ?? null) !== "doc-{$checked}" || ($row['rank'] ?? null) !== $checked) {
+            $sort = $row['_sort'] ?? [];
+            if (($row['_id'] ?? null) !== "doc-{$checked}" || ($row['rank'] ?? null) !== $checked
+                || count($sort) !== 2 || $sort[0] !== $checked || !is_int($sort[1])) {
                 throw new RuntimeException("Missing, repeated or out-of-order PIT hit at position {$checked}.");
             }
         }
         return $checked;
     });
-    // 满页时还需一次空页请求才能确认终点。
+    // 严格模式已知精确总数，最后一页恰好满页时无需再请求空页。
     if (($write['requests']['bulk'] ?? 0) !== (int) ceil($total / $size)
-        || ($pit['requests']['search'] ?? 0) !== intdiv($total, $size) + 1
+        || ($pit['requests']['search'] ?? 0) !== (int) ceil($total / $size)
         || ($pit['requests']['openPointInTime'] ?? 0) !== 1 || ($pit['requests']['closePointInTime'] ?? 0) !== 1) {
         throw new RuntimeException('Unexpected bulk or PIT request counts.');
     }
@@ -118,5 +120,5 @@ try {
 }
 echo json_encode([
     'server' => $server, 'sdk' => EsClientFactory::sdkVersion($client),
-    'batch_and_page_size' => $size, 'write' => $write, 'pit' => $pit,
+    'strict' => true, 'batch_and_page_size' => $size, 'write' => $write, 'pit' => $pit,
 ], JSON_THROW_ON_ERROR), PHP_EOL;

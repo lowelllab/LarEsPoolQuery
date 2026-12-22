@@ -254,7 +254,11 @@ jobs:
           fi
           sh scripts/check-laravel.sh '${{ matrix.es-client }}' ${{ matrix.php == '8.5' && '13' || '12' }} "$RELEASE_TAG" --live
 
-      - name: PIT load and exact document ID check
+      - name: Verify nested filters at 10 to 1000 candidates
+        if: matrix.php == '8.5'
+        run: php scripts/check-nested-scale.php
+
+      - name: Strict PIT load and exact document ID and sort check
         if: matrix.php == '8.5'
         run: php scripts/check-pagination-load.php ${{ inputs.million_documents && '1000000 2000' || '10017 777' }}
 

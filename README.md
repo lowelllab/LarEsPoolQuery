@@ -253,6 +253,7 @@ $doubleStock = $row['_fields']['double_stock'][0] ?? null;
 | 列表只向前加载 | `cursorPaginate(20)` | 从首页开始只跟随 `nextPageUrl()`。返回 `null` 表示结束 |
 | 顺序处理静态数据 | `new SearchAfterIterator($query->take(500))` | 每次返回一页集合，不读取结果缓存，默认每页 100 条 |
 | 导出期间仍有增删改 | `pitIterator(500)` | 同一快照内逐条读取，自动追加 `_shard_doc`，详见 [PIT 快照遍历](#pit-快照遍历) |
+| 导出需要固定查询输入并核对命中数 | `pitIterator(500, strict: true)` | 在打开 PIT 前拒绝动态条件，第一页要求精确总数 |
 | 跨 HTTP 请求继续同一 Scroll | `scrollPaginate(100, '1m')` | 同一会话使用返回的下一页链接，保留查询条件和页大小 |
 
 ```php
@@ -358,6 +359,23 @@ $query = app(QueryBuilder::class)->whereNestedIn(
 
 属性集合及每组候选值不能为空。值按类型去重，保留 `0`、`'0'` 和 `false`。空字符串、`null` 及无效条件抛出 `InvalidArgumentException`。若业务允许不选属性，请在调用前判断。多层 `whereNested` 支持相对路径和完整路径。嵌套内 `whereMultiMatch` 和 `whereQueryString` 的字段列表会自动补前缀，并保留 `^2` 等权重。
 
+已有候选列表时，优先直接调用 `whereNestedIn('attrs', ['code' => 'C'], 'opt', $ids)`，这样 PHP 无需为每个候选创建独立分支。已有的动态条件生成器如果按下面的方式逐项添加过滤条件，可以打开 `merge_nested_terms`。优化器会把整组改写为一个 `nested`，其中 `code = C` 和 `opt in $ids` 必须由同一个子对象满足。
+
+```php
+$ids = range(1, 1000);
+$query = new QueryBuilder($client, 'products', [
+    'optimization' => ['merge_nested_terms' => true],
+]);
+$query->where(function ($group) use ($ids) {
+    foreach ($ids as $id) {
+        $group->whereNested('attrs', fn ($item) => $item
+            ->where('code', 'term', 'C')->where('opt', 'term', $id), 'should');
+    }
+}, boolean: 'filter');
+
+$stats = $query->queryStats(); // before.nested_count = 1000，nested_count = 1
+```
+
 ## DSL 优化与复杂度
 
 两个构建器入口共用优化器。子类 `buildParams()` 追加的条件参与优化、复杂度校验和缓存键计算。默认清理非空 bool 中的空子句，去除重复的简单精确过滤、范围及存在性条件，精简不改变评分的单条件包装。保留根 bool、完整空查询、否定、显式最少命中数及独立的 nested 作用域。聚合、脚本和业务字段值不参与改写。
@@ -395,6 +413,7 @@ $query = new QueryBuilder($client, 'products', [
 
 - `enabled` 默认开启，可用 `ES_DSL_OPTIMIZE=false` 关闭改写。`remove_empty_clauses`、`deduplicate_filters`、`simplify_bool` 可独立关闭。默认不会合并多个 nested。
 - `merge_exact_terms` 默认关闭。显式开启 `ES_DSL_MERGE_EXACT_TERMS=true` 后，仅在无评分上下文将整组同字段、只需命中一次的简单 `should.term` 合并为 `terms`。需要权重、复杂选项、多个命中或评分时保留原条件。启用前请核对索引 `index.max_terms_count`。
+- `merge_nested_terms` 默认关闭，可用 `ES_DSL_MERGE_NESTED_TERMS=true` 单独开启。仅处理无评分上下文中命中一次即可的整组 `should`，要求 2 到 65,536 个分支、相同路径和条件结构，且只有一个简单 `term` 的值变化。计分、独立必选条件、否定、跨字段变化、`inner_hits`、命名查询和带权重的分支保留原状。合并后的候选数仍须符合索引和应用限制。
 - `complexity.enabled` 独立控制限制。`ES_DSL_MAX_DEPTH`、`ES_DSL_MAX_NESTED`、`ES_DSL_MAX_CLAUSES` 和 `ES_DSL_MAX_BYTES` 默认留空，此时普通执行跳过复杂度统计。阈值可为非负整数，0 表示不允许该项，超过阈值时 `ES_DSL_LIMIT_MODE=warn` 记录告警，`throw` 在查询前抛出 `InvalidArgumentException`。即使关闭优化或设置 `throw_exceptions=false`，已启用的拦截仍生效。
 
 - `max_terms_values`（`ES_DSL_MAX_TERMS_VALUES`）限制单个显式 `terms` 列表的长度，`max_total_terms_values`（`ES_DSL_MAX_TOTAL_TERMS_VALUES`）限制所有列表的候选总数。二者默认留空。`queryStats()` 的 `max_terms_values` 和 `terms_values` 分别提供这两个统计值。合并产生的列表也参与检查，重复值按实际发送的数量计算。查询外的聚合和 terms lookup 的远端值不计入。
@@ -448,9 +467,25 @@ try {
 }
 ```
 
-创建迭代器时固定查询条件，开始迭代时打开快照。插入、删除和更新不会改变已打开的快照。每页沿用最新 PIT ID 和完整排序游标，自动补充 `_shard_doc`，不读写普通分页缓存。`take()` 限制总行数。请勿混用 `skip`、外部 `searchAfter`、`preference`、自定义路由、折叠或聚合。需要原始命中数据时可用 `app(\Lowell\EsQueryBuilder\Advanced\PointInTime::class)->iterate('products', $body)`。
+调用 `pitIterator()` 时复制构建器，开始迭代时打开目标索引的快照。主索引后续的增删改不影响快照。默认模式下，每一页都会重新计算 `now` 和[外部名单查询](https://www.elastic.co/docs/reference/query-languages/query-dsl/query-dsl-terms-query)，这些输入变化会改变导出集合。每页沿用最新 PIT ID 和完整排序游标，自动补充 `_shard_doc`，不读写普通分页缓存。`take()` 限制总行数。请勿混用 `skip`、外部 `searchAfter`、`preference`、自定义路由、折叠或聚合。需要原始命中数据时可用 `app(\Lowell\EsQueryBuilder\Advanced\PointInTime::class)->iterate('products', $body)`。
 
 PIT 和 SQL 生成器会在读取结束、异常或销毁时尝试释放资源。提前 `break` 且仍持有生成器变量时应及时 `unset`。`keepAlive` 应覆盖处理一页数据所需的时间。参考 [Elastic 快照分页说明](https://www.elastic.co/docs/reference/elasticsearch/rest-apis/paginate-search-results)。
+
+#### 严格导出
+
+对账任务可在开始前确定名单和绝对时间，显式启用 `strict: true`。原始接口 `PointInTime::iterate($index, $body, strict: true)` 支持同一选项。
+
+```php
+$batchSkus = ['A', 'B', 'C'];
+$cutoff = (new \DateTimeImmutable('now', new \DateTimeZone('UTC')))->format(DATE_ATOM);
+$rows = app(QueryBuilder::class)->useAlias('products')
+    ->whereIn('sku', $batchSkus)->where('expires_at', '>', $cutoff)
+    ->orderBy('sku')->pitIterator(pageSize: 500, strict: true);
+```
+
+- 首次迭代时按最终请求检查 `query`、`post_filter` 和排序，并复制固定值。遇到 terms lookup、相对日期、脚本、随机评分、嵌套排序、`inner_hits` 或未经检查的请求扩展，会在打开 PIT 前抛出 `InvalidArgumentException`。严格检查会保守拒绝含独立单词 `now` 的查询字符串。自定义序列化对象应预先转换成固定 JSON 值。
+- 第一页开启 `track_total_hits=true`，精确计数会增加首屏成本。后续页关闭计数，交付每页前检查命中数量、文档 ID 和排序游标。缺页或总数不精确时抛错。自定义 `processResults()` 要保留交付行的 `_id` 和 `_sort`。总数针对 ES 原始命中，`processResults()` 过滤、`take()` 和提前退出会影响交付行数。需要完整文件时先写临时文件，遍历成功后再发布，异常时丢弃临时文件。
+- 校验只覆盖客户端可见的请求。别名过滤器、服务端运行时字段和自定义处理器需要宿主保证稳定。名单用于实时授权时，应在权限变化时中止任务，避免沿用过期授权。大名单需评估每页请求体积和 `index.max_terms_count`。
 
 ### SQL 和 ES|QL
 
@@ -797,6 +832,7 @@ composer test:integration              # Docker ES @9200
 php scripts/check-redis-concurrency.php # 需 ext-redis、独立测试 Redis、ES_TEST_REDIS_HOST，可指定 ES_TEST_REDIS_PORT
 php scripts/check-write-consistency.php redis # 多进程切换别名、模板滚动、仓库故障及补偿
 php scripts/check-write-consistency.php file  # 子进程共享临时目录中的 FileStore
+php scripts/check-nested-scale.php # 10、100、500、1000 个候选，对比展开、自动合并和 whereNestedIn
 php scripts/benchmark-queries.php 150   # 每个场景采样 150 次，使用独立测试集群
 composer test:e2e                      # MySQL(13306) 灌数 → ES → 查询构建器全链路
 php scripts/probe-pagination.php       # 使用上一步的测试数据核对页码和游标遍历
@@ -821,13 +857,13 @@ E2E 会在 `estest` 库创建 `esqb_product*` 表并写入 12 条商品，同步
 | 独立应用 | `sh scripts/check-consumer.sh '8.19.*' 12 --live` 创建临时应用，通过 Composer 安装本包副本和指定 SDK、Illuminate，验证读写、缓存失效及分页。省略 `--live` 只验证安装和加载 |
 | Laravel 宿主 | `sh scripts/check-laravel.sh '9.6.*' 13 local --live` 在空目录安装完整框架和当前工作树副本，验证包发现、配置发布与缓存、容器解析、文档增删改查和文件缓存。省略 `--live` 可在不连接 ES 的情况下检查安装和启动 |
 | 已发布标签 | `sh scripts/check-laravel.sh '8.19.*' 12 v1.0.0 --live` 通过 Git 从 GitHub 安装该标签，核对来源、版本及提交，再运行宿主检查。可用 `ES_TEST_EXPECTED_COMMIT` 指定预期的完整提交哈希 |
-| PIT 压测 | `php scripts/check-pagination-load.php 1000000 2000` 写入 100 万条文档，按每页 2000 条遍历并逐条核对 ID 和排序值，输出耗时、请求数、PHP 峰值内存及请求延迟分位数 |
+| 严格 PIT 压测 | `php scripts/check-pagination-load.php 1000000 2000` 写入 100 万条文档，以严格模式按每页 2000 条遍历并逐条核对 ID 和排序值，输出耗时、请求数、PHP 峰值内存及请求延迟分位数 |
 | 常驻进程 | `php scripts/check-long-running.php 500` 在同一个 Laravel 容器中模拟连续请求，检查两种作用域、别名切换、对象释放、缓存命中并报告内存变化 |
 | 元数据缓存 | `php scripts/check-metadata-cache.php` 分组验证固定、交替、不同租户、混合写入和宽映射。对照实际调用量、缓存统计、PHP 堆和可用时的 RSS，并验证外部字段变更后 TTL 生效 |
 | Laravel 队列 | `php scripts/check-queue-worker.php` 启动独立 Redis 队列 Worker，复用同一客户端处理 200 个任务，检查跨进程别名切换、租户文档 ID 和请求数。需要开发依赖、`proc_open`、`ext-redis`、`ES_TEST_REDIS_HOST`，端口 `ES_TEST_REDIS_PORT` 默认 6379 |
 | 三节点 TLS | `bash scripts/check-cluster.sh 8.19.0`，也可选择 `7.17.29` 或 `9.6.0`。依赖 Docker Compose v2 以上、Bash、OpenSSL，需预留三个 ES 节点的内存并允许下载镜像与 Composer 依赖 |
 
-独立应用和 Laravel 宿主的 `--live`、PIT 压测及常驻进程脚本读取进程环境变量 `ES_INTEGRATION=1`、`ES_HOSTS`、`ES_PASSWORD` 和可选 `ES_USERNAME`、`ES_TEST_SERVER_VERSION`、`ES_SSL_VERIFICATION`，仅在独立测试集群运行。每次创建随机测试索引并清理。常驻进程的内存读数用于跟踪趋势，生产环境还需使用实际工作进程和业务负载验证。
+独立应用和 Laravel 宿主的 `--live`、嵌套对照、PIT 压测及常驻进程脚本读取进程环境变量 `ES_INTEGRATION=1`、`ES_HOSTS`、`ES_PASSWORD` 和可选 `ES_USERNAME`、`ES_TEST_SERVER_VERSION`、`ES_SSL_VERIFICATION`，仅在独立测试集群运行。每次创建随机测试索引并清理。常驻进程的内存读数用于跟踪趋势，生产环境还需使用实际工作进程和业务负载验证。
 
 [CI 工作流](https://github.com/lowelllab/LarEsPoolQuery/actions/workflows/ci.yml) 在推送 `vX.Y.Z` 标签时安装该标签，校验远端提交与检出的提交一致。也可在默认分支手动填写 `published_tag`，通过 Laravel 12 回测已有标签。Laravel 13 任务通常遍历 10,017 条文档，每页 777 条，手动勾选 `million_documents` 可对三代 ES 分别运行百万条检查。标签检查通过 GitHub Git 仓库安装，若需在公共 Composer 源分发，还要按 [Packagist 说明](https://packagist.org/about)提交仓库并配置同步。
 

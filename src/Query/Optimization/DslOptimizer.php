@@ -14,6 +14,7 @@ final class DslOptimizer
         private readonly bool $deduplicate,
         private readonly bool $simplify,
         private readonly bool $mergeTerms,
+        private readonly bool $mergeNestedTerms,
     ) {
     }
 
@@ -28,6 +29,7 @@ final class DslOptimizer
             filter_var($options['deduplicate_filters'] ?? true, FILTER_VALIDATE_BOOLEAN),
             filter_var($options['simplify_bool'] ?? true, FILTER_VALIDATE_BOOLEAN),
             filter_var($options['merge_exact_terms'] ?? false, FILTER_VALIDATE_BOOLEAN),
+            filter_var($options['merge_nested_terms'] ?? false, FILTER_VALIDATE_BOOLEAN),
         );
         foreach (['query', 'post_filter'] as $key) {
             if (is_array($body[$key] ?? null)) {
@@ -66,6 +68,22 @@ final class DslOptimizer
                 continue;
             }
             $active[] = $clause;
+        }
+        if (!$active) {
+            // 空 bool 清理后会被 PHP 序列化为 []，保留原本的空查询形态。
+            return $query;
+        }
+
+        $explicitMinimum = array_key_exists('minimum_should_match', $bool);
+        $canMerge = $filter && ($this->mergeTerms || $this->mergeNestedTerms)
+            && is_array($bool['should'] ?? null) && !in_array('must_not', $active, true)
+            && ($explicitMinimum ? in_array($bool['minimum_should_match'], [1, '1'], true) : $active === ['should']);
+        if ($canMerge && $this->mergeNestedTerms) {
+            // 优先检查原始分支，避免对大量重复 nested 递归分配副本。
+            $bool['should'] = NestedTermsMerger::merge($bool['should']);
+        }
+
+        foreach ($active as $clause) {
             if ($clause === 'must_not' || !is_array($bool[$clause])) {
                 continue;
             }
@@ -84,15 +102,7 @@ final class DslOptimizer
                 ? self::uniqueFilters($children)
                 : $children;
         }
-        if (!$active) {
-            // 空 bool 清理后会被 PHP 序列化为 []，保留原本的空查询形态。
-            return $query;
-        }
-
-        $explicitMinimum = array_key_exists('minimum_should_match', $bool);
-        if ($filter && $this->mergeTerms && is_array($bool['should'] ?? null)
-            && !in_array('must_not', $active, true)
-            && ($explicitMinimum ? in_array($bool['minimum_should_match'], [1, '1'], true) : $active === ['should'])) {
+        if ($canMerge && $this->mergeTerms) {
             $bool['should'] = self::mergeShould($bool['should']);
         }
 

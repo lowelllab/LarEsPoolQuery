@@ -86,6 +86,8 @@ return [
             'simplify_bool' => true,
             // 仅在无评分上下文合并等价的精确 OR。应用需评估索引的 max_terms_count。
             'merge_exact_terms' => env('ES_DSL_MERGE_EXACT_TERMS', false),
+            // 同一子对象内的多值 OR。仅在不参与评分且只要求命中一次时启用。
+            'merge_nested_terms' => env('ES_DSL_MERGE_NESTED_TERMS', false),
             'complexity' => [
                 'enabled' => true,
                 'mode' => env('ES_DSL_LIMIT_MODE', 'warn'),

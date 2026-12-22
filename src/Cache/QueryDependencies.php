@@ -15,11 +15,13 @@ final class QueryDependencies
 
     /** @var array<string|int, string> 保持纯数字索引名的字符串类型。 */
     private array $indices = [];
+    private bool $strict = false;
 
     /** @return array{indices: list<string>, bypass: 'dynamic_index'|'relative_time'|'dynamic_query'|null} */
-    public static function analyze(array $requests): array
+    public static function analyze(array $requests, bool $strict = false): array
     {
         $dependencies = new self();
+        $dependencies->strict = $strict;
         foreach ($requests as $params) {
             $reason = $dependencies->request($params);
             if ($reason !== null) {
@@ -60,6 +62,9 @@ final class QueryDependencies
                 $options = (array) $options;
                 if ($field === '_script' || isset($options['nested']) || isset($options['nested_filter'])) {
                     return 'dynamic_query';
+                }
+                if ($this->strict && self::valueBypass($options['missing'] ?? null) !== null) {
+                    return 'relative_time';
                 }
             }
         }
@@ -146,6 +151,11 @@ final class QueryDependencies
         if (count($query) !== 1 || $type === 'script_score') {
             return 'dynamic_query';
         }
+        // inner_hits 有独立脚本、排序与字段选项，严格导出不接受未经检查的子请求。
+        if ($this->strict && in_array($type, ['nested', 'has_child', 'has_parent'], true)
+            && isset($options['inner_hits'])) {
+            return 'dynamic_query';
+        }
         if ($type === 'terms') {
             return $this->terms($options);
         }
@@ -171,6 +181,10 @@ final class QueryDependencies
             return null;
         }
         if ($type === 'query_string' || $type === 'simple_query_string') {
+            if ($this->strict && is_string($options['query'] ?? null)
+                && preg_match('/\bnow\b/i', str_replace('\\', '', $options['query']))) {
+                return 'relative_time';
+            }
             return self::valueBypass($options['query'] ?? null, true);
         }
         if (in_array($type, [

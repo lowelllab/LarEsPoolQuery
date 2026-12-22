@@ -24,15 +24,16 @@ trait PaginatesQueries
     /**
      * 在同一快照内遍历命中记录。保留条件、排序和字段别名，take() 限制总行数。
      * PIT 管理自己的游标，且每次打开独立的快照，不读取普通分页缓存。
+     * strict 仅接受可检查的固定请求输入，并在遍历时核对原始命中总数。
      *
      * @return Generator<int, array>
      */
-    public function pitIterator(int $pageSize = 500, string $keepAlive = '1m'): Generator
+    public function pitIterator(int $pageSize = 500, string $keepAlive = '1m', bool $strict = false): Generator
     {
-        return (clone $this)->iterateSnapshot($pageSize, $keepAlive);
+        return (clone $this)->iterateSnapshot($pageSize, $keepAlive, $strict);
     }
 
-    private function iterateSnapshot(int $pageSize, string $keepAlive): Generator
+    private function iterateSnapshot(int $pageSize, string $keepAlive, bool $strict): Generator
     {
         if ($this->offset !== 0 || $this->limit < 0 || !empty($this->searchAfter)
             || $this->preference !== null || $this->aggregations !== []) {
@@ -52,7 +53,7 @@ trait PaginatesQueries
         $pit = new PointInTime($this->client, $this->capabilities());
         $size = min($pageSize, $this->maxResultWindow(), $limit ?: PHP_INT_MAX);
         $delivered = 0;
-        foreach ($pit->iterate($params['index'], $body, $size, $keepAlive) as $hit) {
+        foreach ($pit->iterate($params['index'], $body, $size, $keepAlive, $strict) as $hit) {
             if (!isset($hit['_id'])) {
                 throw new UnexpectedValueException('Missing PIT document ID.');
             }
@@ -63,6 +64,9 @@ trait PaginatesQueries
             $row = $rows->first();
             if ($rows->count() !== 1 || !is_array($row) || (isset($row['_id']) && $row['_id'] !== $hit['_id'])) {
                 throw new UnexpectedValueException('PIT processResults must return at most one row per hit.');
+            }
+            if ($strict && (($row['_id'] ?? null) !== $hit['_id'] || ($row['_sort'] ?? null) !== $hit['sort'])) {
+                throw new UnexpectedValueException('Strict PIT processResults must preserve _id and _sort.');
             }
             yield $row;
             if ($limit > 0 && ++$delivered >= $limit) {
