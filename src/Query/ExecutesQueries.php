@@ -155,10 +155,24 @@ trait ExecutesQueries
 
     private function canGetById(array $params): bool
     {
+        $body = $params['body'];
+        if (isset($body['_source'])) {
+            // GET 只能传 URL 选项。逗号字段不能无损编码，复杂的宿主过滤也留给 ID 搜索。
+            $fields = $body['_source'];
+            if (!is_array($fields) || !array_is_list($fields)) {
+                return false;
+            }
+            foreach ($fields as $field) {
+                if (str_contains($field, ',')) {
+                    return false;
+                }
+            }
+            unset($body['_source']);
+        }
         if ($this->health === false || $this->config['skip_bootstrap'] || !$this->esFieldMapping || $this->mappingSources
             || $params['index'] !== $this->index
-            || array_diff(array_keys($params), ['index', 'body', '_source', 'preference', 'routing'])
-            || $params['body'] !== ['query' => ['bool' => ['must' => [], 'should' => [], 'filter' => [], 'must_not' => []]]]) {
+            || array_diff(array_keys($params), ['index', 'body', 'preference', 'routing'])
+            || $body !== ['query' => ['bool' => ['must' => [], 'should' => [], 'filter' => [], 'must_not' => []]]]) {
             return false;
         }
         // 管理器会使共享映射失效。旧实例也必须使用当前映射，命中缓存时没有额外请求。
@@ -168,6 +182,10 @@ trait ExecutesQueries
 
     private function getById(string $id, array $params): ?array
     {
+        if (isset($params['body']['_source'])) {
+            // _source_includes 保留 true / false 的字段名语义，避免作为开关解析。
+            $params['_source_includes'] = $params['body']['_source'];
+        }
         unset($params['body']);
         try {
             $response = $this->client->get($params + ['id' => $id]);

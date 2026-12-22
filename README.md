@@ -182,6 +182,11 @@ return $products->get($columns);
 
 Fiber 中的 `get()` 会在读取前复制构建器，按请求发起时的字段别名和脚本字段处理响应。仍建议每次请求使用独立构建器，避免多个调用方交替修改同一查询。
 
+**字段选择和宿主扩展。** `select('name,price')` 请求一个含逗号的字面字段，选择两列请写 `select('name', 'price')`。`true`、`false` 也可作字段名。搜索、分页和 PIT 将列列表放入正文 `_source`，可通过 `toDslJson()` 检查。简单物理索引的 `find()` 使用实时 GET 和 `_source_includes`。字段名含逗号、需要处理排除规则或关闭正文时，改用受 ID 约束的搜索，写入需等 refresh 才可见。
+
+- 子类 `buildParams()` 可设置 `$params['body']['_source'] = ['includes' => ['name', 'price'], 'excludes' => ['price']]`。此时 `select('*')` 和 `select('name', 'price')` 都只能取到 `name`。对象和子路径取更窄的范围。允许列表交集为空或指定 `_source=false` 时仍交付命中元数据，正文关闭。无法安全求交的通配符组合会抛出 `InvalidArgumentException`。顶层 URL 选项 `_source_includes`、`_source_excludes` 仍按逗号分隔，字段名含逗号请用正文数组。
+- 请把查询条件统一放入 `body.query`，需要查询字符串时使用 `query_string` 子句。顶层 `q` 会覆盖正文查询，二者并存时构建器会在复用结果缓存和发送该请求前拒绝执行。`_source` 只约束返回的文档正文。授权过滤、脚本字段和聚合可见范围仍由宿主控制。
+
 `select('profile.name as person', 'profile.age')` 会向 ES 请求两个原始路径，把 `name` 提到顶层 `person`，同时保留 `profile.age`。显式 `null` 会保留，缺失的路径不生成别名。`items.sku as codes` 按 ES 返回的对象数组顺序收集存在的值。需要逐项保留多个字段之间的对应关系时，请直接选择完整的 `items`。
 
 别名支持 `field as name` 和 `field name`。请给具体路径指定单个顶层名称，避免使用通配符、点号、`_id` 或 `_sort` 作为别名。一个路径不能同时投影成多个名称。输出键重名、父子路径重叠且其中一个改名时，`select()` 会抛出 `InvalidArgumentException` 并保留先前的选择。通配符匹配到额外的同名字段时，在处理响应时抛出 `UnexpectedValueException`。带别名的查询使用独立的投影版本，旧结果缓存会自然到期。
@@ -645,8 +650,10 @@ $deleted = $docs->deleteByQuery($alias, $query, $options);
 
 | 管理器 | 方法与行为 |
 |---|---|
-| `IndexManager` | `create` 可传 `settings/mappings/aliases`。`exists/get/getMapping/getSettings/refresh` 用于检查和刷新。`putMapping/putSettings/delete` 先读取别名元数据，只接受单个物理索引。 |
+| `IndexManager` | `create` 可传 `settings/mappings/aliases`。`exists/get/getMapping/getSettings/refresh` 用于检查和刷新。`putMapping/putSettings/delete` 先用 `getIndex` 核对物理索引名、UUID 和别名，只接受单个同名物理索引。 |
 | `AliasManager` | `add/remove/exists/get/indexesFor` 的首个参数均为别名。`indexesFor` 对缺失别名返回 `[]`。`update` 接受 ES 的 `add/remove` 动作列表，拒绝 `remove_index`。 |
+
+上述三项管理操作会拒绝别名和数据流，即使它们只有一个底层索引。自定义客户端的 `getIndex()` 需支持 `filter_path`，返回 `settings.index.uuid` 和 `aliases`，没有别名时也要返回空集合。无法读取或确认元数据时停止操作。预检和修改是两个请求，期间请避免并发重建同名索引。
 
 新索引建好、灌数并核验后，调用 `$aliases->switchTo('demo_products', 'demo_products_v2')`。管理器先读取绑定，再用一次 `_aliases` 请求移除旧关联并添加新关联，保留旧索引及已有的过滤、路由等配置。若多个旧绑定的配置冲突，需用第三个参数显式指定。宿主应串行执行同一别名的切换，并在删除旧索引前确认读写正常。
 
@@ -680,7 +687,7 @@ $bulk = new BulkManager($client, visibility: 'searchable');
 - 解析器只能看到请求内容。若相对时间或外部数据依赖隐藏在 ES 端过滤别名、lookup 文档值、脚本或宿主处理器中，请对相关查询使用 `withCache(false)` 或在依赖变更时显式失效。结果缓存不能代替授权校验。
 - 使用相同缓存仓库和前缀的进程可共享映射版本。通过本包修改索引、映射和别名后，其他进程会在新建构建器、空查询首次推断字段或构建缓存快照时重新检查版本。普通文档写入仅更新结果版本并清理当前进程的映射。已经按旧字段类型编译的条件不会被改写，映射变化后请用 `newQuery()` 重新添加条件。
 
-- `get()`、`paginate()` 与 `cursorPaginate()` 共用缓存策略。`short` / `hot` 为 60 秒，`medium` 为 300 秒，`long` / `cold` 为 3600 秒。`custom` 使用 `cacheTTL()` 指定的秒数。默认策略下简单查询使用基准 TTL 的 6 倍，复杂查询用基准 TTL。第 8 版缓存键包含有效 TTL 和依赖版本。旧键按原 TTL 过期。
+- `get()`、`paginate()` 与 `cursorPaginate()` 共用缓存策略。`short` / `hot` 为 60 秒，`medium` 为 300 秒，`long` / `cold` 为 3600 秒。`custom` 使用 `cacheTTL()` 指定的秒数。默认策略下简单查询使用基准 TTL 的 6 倍，复杂查询用基准 TTL。第 9 版结果缓存键包含最终字段投影、有效 TTL 和依赖版本。旧键按原 TTL 过期。
 - 结果缓存只保存数组、标量和 `null`，命中时重建标准集合及分页状态。可以保留 [Laravel 13 的缓存反序列化限制](https://laravel.com/php/docs/13.x/upgrade#cache-serializable_classes-configuration) `cache.serializable_classes=false`。自定义集合子类、含对象、资源或引用的结果会正常返回，但不会写入结果缓存。
 - 可给单个缓存条目配置 `cache_max_rows` 和 `cache_max_bytes`，对应 `ES_CACHE_MAX_ROWS` 和 `ES_CACHE_MAX_BYTES`。两个选项各自默认 `null`，表示不限制。接受非负整数，例如 `1000` 行和 `1048576` 字节。实际行数或字节数超过上限时完整返回查询结果，跳过写缓存。等于上限仍可缓存，行数上限为 0 时只允许空结果，字节上限为 0 时所有条目均超限。
 - 先检查行数，再校验纯数据并计算字节。字节统一按 `strlen(serialize($payload))` 计算，包括分页状态，Redis 的编码和压缩可能改变实际占用。不同上限使用不同的结果键，未配置上限时沿用旧键。这些限制控制写缓存的大小，不会改变 ES 的查询窗口，也不能限制首次读取的内存占用。

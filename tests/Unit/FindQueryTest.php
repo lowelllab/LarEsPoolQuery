@@ -28,18 +28,18 @@ class FindQueryTest extends TestCase
         $this->assertSame(['title' => 'desk', '_id' => '7'], $query->find(7)->all());
         $this->assertSame(['search'], array_column($client->calls, 'method'));
         $params = $client->calls[0]['params'];
-        $this->assertSame(['name'], $params['_source']);
+        $this->assertSame(['name'], $params['body']['_source']);
         $this->assertSame(1, $params['size']);
         $this->assertSame([$original['query']], $params['body']['query']['bool']['must']);
         $this->assertSame([['ids' => ['values' => ['7']]]], $params['body']['query']['bool']['filter']);
 
         $query->find(7, 'name', 'status');
-        $this->assertSame(['name', 'status'], $client->calls[1]['params']['_source']);
+        $this->assertSame(['name', 'status'], $client->calls[1]['params']['body']['_source']);
         $query->get();
         $this->assertSame($original, $client->calls[2]['params']['body']);
         $this->assertSame(4, $client->calls[2]['params']['from']);
         $this->assertSame(2, $client->calls[2]['params']['size']);
-        $this->assertSame(['name'], $client->calls[2]['params']['_source']);
+        $this->assertSame(['name'], $client->calls[2]['params']['body']['_source']);
     }
 
     public function test_find_preserves_subclass_scope_even_without_explicit_where(): void
@@ -134,9 +134,31 @@ class FindQueryTest extends TestCase
             $this->assertSame(['get', 'search'], array_column($client->calls, 'method'));
             $params = $client->calls[1]['params'];
             $this->assertSame('test_index', $params['index']);
-            $this->assertSame(['name'], $params['_source']);
+            $this->assertSame(['name'], $params['body']['_source']);
             $this->assertSame([['ids' => ['values' => ['7']]]], $params['body']['query']['bool']['filter']);
         }
+    }
+
+    public function test_find_keeps_literal_boolean_fields_on_get_but_uses_id_search_for_commas(): void
+    {
+        $client = new class extends FakeEsClient {
+            public function get(array $params): array
+            {
+                return parent::get($params) + ['_index' => $params['index']];
+            }
+        };
+        $query = new QueryBuilder($client, 'test_index');
+        $client->calls = [];
+        foreach (['true', 'false'] as $i => $field) {
+            $query->select($field)->find(1);
+            $this->assertSame('get', $client->calls[$i]['method']);
+            $this->assertSame([$field], $client->calls[$i]['params']['_source_includes']);
+            $this->assertArrayNotHasKey('_source', $client->calls[$i]['params']);
+        }
+        $query->select('name,price')->find(1);
+        $this->assertSame('search', $client->calls[2]['method']);
+        $this->assertSame(['name,price'], $client->calls[2]['params']['body']['_source']);
+        $this->assertSame([['ids' => ['values' => ['1']]]], $client->calls[2]['params']['body']['query']['bool']['filter']);
     }
 
     public function test_find_direct_get_preserves_projection_and_field_aliases(): void
@@ -152,7 +174,7 @@ class FindQueryTest extends TestCase
         $client->calls = [];
         $this->assertSame(['title' => 'desk', '_id' => '0'], $query->select('name as title')->find(0)->all());
         $this->assertSame('get', $client->calls[0]['method']);
-        $this->assertSame(['name'], $client->calls[0]['params']['_source']);
+        $this->assertSame(['name'], $client->calls[0]['params']['_source_includes']);
     }
 
     public function test_find_applies_result_policy_to_get_and_search_without_injecting_sort_metadata(): void

@@ -64,12 +64,16 @@ trait OptimizesQueries
     private function checkedParams(bool $count = false): array
     {
         $params = $this->buildParams($count);
+        // ES 优先执行 URL 中的 q，正文中的租户等过滤条件会被忽略。缓存命中前也必须拒绝。
+        if (isset($params['q'], $params['body']['query'])) {
+            throw new InvalidArgumentException('Cannot combine top-level q with body.query. Use a query_string clause in body.query.');
+        }
         foreach (['query', 'post_filter'] as $key) {
             if (isset($params['body'][$key])) {
                 QueryValidator::assertQueryBooleans($params['body'][$key], $key);
             }
         }
-        return $params;
+        return SourceProjection::normalize($params, $this->select);
     }
 
     private function preparedParams(bool $count = false): array

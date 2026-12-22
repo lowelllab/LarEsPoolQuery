@@ -122,11 +122,8 @@ final class IndexManager
     private function physicalTargets(string $index): array
     {
         WriteGuard::target($index);
-        $metadata = $this->client->getAlias(['index' => $index]);
-        if (count($metadata) !== 1 || !is_array($metadata[$index]['aliases'] ?? null)) {
-            throw new InvalidArgumentException("Expected one physical index named {$index}.");
-        }
-        return [$index, ...array_map('strval', array_keys($metadata[$index]['aliases']))];
+        $physical = PhysicalIndex::resolve($this->client, $index);
+        return [$index, ...$physical->aliases];
     }
 
     private function change(array $targets, callable $request, bool $creating = false): array

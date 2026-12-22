@@ -304,6 +304,56 @@ class WriteManagementTest extends TestCase
         $this->assertFalse($this->aliases->exists($alias));
     }
 
+    public function test_data_stream_cannot_be_updated_as_a_physical_index_before_or_after_rollover(): void
+    {
+        $stream = $this->prefix . '_stream';
+        $alias = $this->prefix . '_view';
+        $api = $this->app->make(EsClientInterface::class)->raw()->indices();
+        $api->putIndexTemplate(['name' => $stream, 'body' => [
+            'index_patterns' => [$stream . '*'],
+            'data_stream' => new \stdClass(),
+            'template' => ['settings' => [
+                'number_of_shards' => 1, 'number_of_replicas' => 0, 'refresh_interval' => '5s',
+            ]],
+        ]]);
+        try {
+            $api->createDataStream(['name' => $stream]);
+            try {
+                $this->assertStreamUnchanged($stream, 1);
+                $this->aliases->add($alias, $stream);
+                $this->assertTrue($this->aliases->exists($alias));
+                $this->assertStreamUnchanged($stream, 1);
+                $api->rollover(['alias' => $stream]);
+                $this->assertStreamUnchanged($stream, 2);
+            } finally {
+                $api->deleteDataStream(['name' => $stream]);
+            }
+        } finally {
+            $api->deleteIndexTemplate(['name' => $stream]);
+        }
+    }
+
+    private function assertStreamUnchanged(string $stream, int $expectedIndices): void
+    {
+        foreach ([
+            fn () => $this->indices->putMapping($stream, ['properties' => ['tag' => ['type' => 'keyword']]]),
+            fn () => $this->indices->putSettings($stream, ['refresh_interval' => '23s']),
+        ] as $mutate) {
+            try {
+                $mutate();
+                $this->fail('A data stream cannot be used as a physical index.');
+            } catch (InvalidArgumentException $e) {
+                $this->assertStringContainsString('physical index', $e->getMessage());
+            }
+        }
+        $backing = $this->indices->get($stream);
+        $this->assertCount($expectedIndices, $backing);
+        foreach ($backing as $index) {
+            $this->assertArrayNotHasKey('tag', $index['mappings']['properties'] ?? []);
+            $this->assertSame('5s', $index['settings']['index']['refresh_interval']);
+        }
+    }
+
     public function test_alias_switch_preserves_filter_and_invalidates_both_query_entries(): void
     {
         $alias = $this->prefix . '_live';

@@ -80,7 +80,7 @@ class RegressionFixesTest extends TestCase
         }
 
         $this->assertNotNull($getCall);
-        $this->assertSame(['name_cn'], $getCall['params']['_source']);
+        $this->assertSame(['name_cn'], $getCall['params']['_source_includes']);
     }
 
     public function test_count_on_field_uses_value_count_and_reads_value(): void

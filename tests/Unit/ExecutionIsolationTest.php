@@ -109,7 +109,7 @@ final class ExecutionIsolationTest extends TestCase
         $query->get(['status']);
         $query->get();
         $this->assertSame([0, 1, 5, 5], array_column(array_column($client->calls, 'params'), 'size'));
-        $this->assertSame(['price'], $client->calls[3]['params']['_source']);
+        $this->assertSame(['price'], $client->calls[3]['params']['body']['_source']);
         $this->assertSame([3], $client->calls[3]['params']['body']['search_after']);
     }
 

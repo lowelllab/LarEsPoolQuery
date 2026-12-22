@@ -30,13 +30,83 @@ final class FieldProjectionTest extends TestCase
         $row = $query->select(['profile.name AS person', 'profile.age'], 'profile.address.city town',
             'category as sort', 'profile.missing as absent')->first();
         $this->assertSame(['profile.name', 'profile.age', 'profile.address.city', 'category', 'profile.missing'],
-            $client->calls[0]['params']['_source']);
+            $client->calls[0]['params']['body']['_source']);
         $this->assertArrayHasKey('person', $row);
         $this->assertNull($row['person']);
         $this->assertArrayNotHasKey('absent', $row);
         $this->assertSame(['age' => 0], $row['profile']);
         $this->assertSame('Xi’an', $row['town']);
         $this->assertSame('book', $row['sort']);
+    }
+
+    #[TestWith([['name', 'price'], ['_source' => ['includes' => ['id', 'name']]], [], ['name']])]
+    #[TestWith([['profile'], ['_source' => 'profile.name'], [], ['profile.name']])]
+    #[TestWith([['profile.name'], ['_source' => ['profile']], [], ['profile.name']])]
+    #[TestWith([['profile'], ['_source' => ['profiles.name']], [], false])]
+    #[TestWith([['*'], ['_source' => ['includes' => []]], [], false])]
+    #[TestWith([['*'], ['_source' => ['name,price']], [], ['name,price']])]
+    #[TestWith([['name'], ['_source' => true], ['_source' => ['name', 'price']], ['name']])]
+    #[TestWith([['true'], [], ['_source_includes' => 'true'], ['true']])]
+    #[TestWith([[], [], ['_source' => []], false])]
+    #[TestWith([[], [], ['_source' => ['false']], false])]
+    #[TestWith([['*'], [], ['_source' => false], false])]
+    #[TestWith([['*'], [], ['_source_includes' => ['name,price']], ['name', 'price']])]
+    #[TestWith([['name', 'price'], ['_source' => ['exclude' => 'other']], [
+        '_source_includes' => 'price,other', '_source_excludes' => ['price,other'],
+    ], ['excludes' => ['other', 'price'], 'includes' => ['price']]])]
+    public function test_projection_intersection_is_shared_by_preview_and_search(
+        array $columns, array $body, array $outer, array|bool $expected,
+    ): void {
+        $client = new FakeEsClient();
+        $query = new class($client, 'test_index', ['skip_bootstrap' => true]) extends QueryBuilder {
+            public array $body;
+            public array $outer;
+
+            protected function buildParams(bool $count = false): array
+            {
+                $params = $this->outer + parent::buildParams($count);
+                $params['body'] += $this->body;
+                return $params;
+            }
+        };
+        $query->body = $body;
+        $query->outer = $outer;
+        if ($columns) {
+            $query->select($columns);
+        }
+        $this->assertSame($expected, json_decode($query->toDslJson(), true)['_source']);
+        $query->get();
+        $params = $client->calls[0]['params'];
+        $this->assertSame($expected, $params['body']['_source']);
+        $this->assertSame([], array_intersect_key($params, array_flip(['_source', '_source_includes', '_source_excludes'])));
+    }
+
+    #[TestWith([['includes' => ['private.*']]])]
+    #[TestWith([['excludes' => [null]]])]
+    #[TestWith([['excludes' => ['']]])]
+    #[TestWith([['excludes' => ['name' => true]]])]
+    #[TestWith([['typo' => ['name']]])]
+    public function test_unverifiable_filters_fail_before_io_even_with_cache_and_fallback(array $source): void
+    {
+        $client = new FakeEsClient();
+        $query = new class($client, 'test_index', ['skip_bootstrap' => true, 'throw_exceptions' => false]) extends QueryBuilder {
+            public array $source;
+
+            protected function buildParams(bool $count = false): array
+            {
+                $params = parent::buildParams($count);
+                $params['body']['_source'] = $this->source;
+                return $params;
+            }
+        };
+        $query->source = $source;
+        $this->expectException(InvalidArgumentException::class);
+        $this->expectExceptionMessage('_source');
+        try {
+            $query->withCache()->select('private.name')->get();
+        } finally {
+            $this->assertSame([], $client->calls);
+        }
     }
 
     public function test_flat_dots_and_returned_object_arrays_support_aliases(): void
@@ -76,7 +146,7 @@ final class FieldProjectionTest extends TestCase
             $this->assertSame([], $client->calls);
         }
         $this->assertSame('book', $query->first()['original']);
-        $this->assertSame(['category'], $client->calls[0]['params']['_source']);
+        $this->assertSame(['category'], $client->calls[0]['params']['body']['_source']);
     }
 
     #[TestWith([QueryBuilder::class, false])]
@@ -112,7 +182,7 @@ final class FieldProjectionTest extends TestCase
         $client = new class extends FakeEsClient {
             public function search(array $params): array
             {
-                Fiber::suspend($params['_source']);
+                Fiber::suspend($params['body']['_source']);
                 return ['hits' => ['hits' => [['_id' => '1', '_source' => ['name' => 'book']]]]];
             }
         };
@@ -131,7 +201,7 @@ final class FieldProjectionTest extends TestCase
         $client = new class extends FakeEsClient {
             public function search(array $params): array
             {
-                $id = Fiber::suspend($params['_source']);
+                $id = Fiber::suspend($params['body']['_source']);
                 return ['_scroll_id' => $id, 'hits' => [
                     'total' => ['value' => 1, 'relation' => 'eq'],
                     'hits' => [['_id' => $id, '_source' => ['name' => 'book']]],

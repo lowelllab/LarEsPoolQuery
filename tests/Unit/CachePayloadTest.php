@@ -37,7 +37,8 @@ final class CachePayloadTest extends TestCase
         $search = (new ReflectionMethod(QueryBuilder::class, 'preparedParams'))->invoke($query);
         $data = (new ReflectionMethod(QueryBuilder::class, 'cacheKeyData'))->invoke($query, ['search' => $search]);
         $key = new ReflectionMethod(QueryBuilder::class, 'queryCacheKey');
-        $this->assertSame(8, $data['schema']);
+        $this->assertSame(9, $data['schema']);
+        $cache->put($key->invoke($query, ['schema' => 8] + $data), ['items' => [['_id' => 'stale', 'price' => 123]]], 60);
         $cache->put($key->invoke($query, ['schema' => 7] + $data), collect([['_id' => 'stale']]), 60);
         $first = $query->get();
         $this->assertSame(['items' => $first->all()], $cache->get($key->invoke($query, $data)));

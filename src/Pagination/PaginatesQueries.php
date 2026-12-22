@@ -41,14 +41,11 @@ trait PaginatesQueries
         }
         // 保留子类 buildParams() 注入的过滤条件。不可移植的请求参数必须拒绝，不能悄悄丢掉。
         $params = $this->preparedParams();
-        if (array_diff(array_keys($params), ['index', 'body', '_source', 'size', 'from'])
+        if (array_diff(array_keys($params), ['index', 'body', 'size', 'from'])
             || ($params['from'] ?? 0) !== 0 || (isset($params['size']) && $params['size'] !== $this->getLimit())) {
             throw new InvalidArgumentException('PIT cannot safely apply custom request parameters or routing.');
         }
         $body = $params['body'];
-        if (array_key_exists('_source', $params)) {
-            $body['_source'] = $params['_source'];
-        }
         $limit = $this->getLimit();
         $pit = new PointInTime($this->client, $this->capabilities());
         $size = min($pageSize, $this->maxResultWindow(), $limit ?: PHP_INT_MAX);

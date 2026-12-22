@@ -76,7 +76,7 @@ final class DeepPaginationTest extends TestCase
         request()->replace($params);
         $this->assertSame(['1', '2'], array_column($query->paginate(2)->items(), '_id'));
         $this->assertSame(5, $query->getLimit());
-        $this->assertSame(['label'], $client->calls[3]['params']['_source']);
+        $this->assertSame(['label'], $client->calls[3]['params']['body']['_source']);
     }
 
     #[TestWith([true, 2, ['3', '4']])]
@@ -143,12 +143,12 @@ final class DeepPaginationTest extends TestCase
             $params = $client->calls[$i]['params'];
             $this->assertSame(3, $params['from']);
             $this->assertSame(4, $params['size']);
-            $this->assertSame(['title'], $params['_source']);
+            $this->assertSame(['title'], $params['body']['_source']);
             $this->assertFalse($params['body']['track_total_hits']);
         }
         $this->assertSame(['search', 'search'], array_column($client->calls, 'method'));
         $this->assertSame(['2', '3'], $query->get()->pluck('_id')->all());
-        $this->assertSame(['label'], $client->calls[2]['params']['_source']);
+        $this->assertSame(['label'], $client->calls[2]['params']['body']['_source']);
         $this->assertArrayNotHasKey('track_total_hits', $client->calls[2]['params']['body']);
         $this->assertNull($query->simplePaginate(8, 2)->nextPageUrl());
     }

@@ -13,6 +13,7 @@ use Lowell\EsQueryBuilder\Tests\Support\FakeEsClient;
 use Lowell\EsQueryBuilder\Tests\TestCase;
 use PHPUnit\Framework\Attributes\TestWith;
 use RuntimeException;
+use UnexpectedValueException;
 
 final class IndexManagerTest extends TestCase
 {
@@ -68,8 +69,14 @@ final class IndexManagerTest extends TestCase
     {
         $this->seedIndexVersions('products', 'catalog', 'writer');
         $client = $this->createMock(IndexClientInterface::class);
-        $client->expects($this->exactly(3))->method('getAlias')->with(['index' => 'products'])->willReturn([
-            'products' => ['aliases' => ['catalog' => [], 'writer' => ['is_write_index' => true]]],
+        $client->expects($this->never())->method('getAlias');
+        $client->expects($this->exactly(3))->method('getIndex')->with([
+            'index' => 'products', 'filter_path' => '*.settings.index.uuid,*.aliases',
+        ])->willReturn([
+            'products' => [
+                'settings' => ['index' => ['uuid' => 'product-id']],
+                'aliases' => ['catalog' => [], 'writer' => ['is_write_index' => true]],
+            ],
         ]);
         $mapping = ['properties' => ['stock' => ['type' => 'long']]];
         $settings = ['refresh_interval' => '30s'];
@@ -101,18 +108,68 @@ final class IndexManagerTest extends TestCase
     {
         $client = $this->createMock(IndexClientInterface::class);
         $client->expects($this->never())->method('getAlias');
+        $client->expects($this->never())->method('getIndex');
         $client->expects($this->never())->method('deleteIndex');
         $this->expectException(InvalidArgumentException::class);
         (new IndexManager($client))->delete($expression);
     }
 
-    public function test_delete_does_not_resolve_an_alias_into_a_physical_index(): void
+    #[TestWith(['products_v1'])]
+    #[TestWith(['.ds-products-000001'])]
+    #[TestWith(['.ds-products-000001', '.ds-products-000002'])]
+    public function test_aliases_and_data_streams_are_rejected_before_any_mutation(string ...$names): void
     {
         $client = $this->createMock(IndexClientInterface::class);
-        $client->method('getAlias')->willReturn(['products_v1' => ['aliases' => ['products' => []]]]);
+        // 数据流带别名时，getAlias 会返回与请求同名的单个对象，即使已经滚动。
+        $client->method('getAlias')->willReturn(['products' => ['aliases' => ['catalog' => []]]]);
+        $metadata = [];
+        foreach ($names as $name) {
+            $metadata[$name] = ['settings' => ['index' => ['uuid' => $name . '-uuid']], 'aliases' => []];
+        }
+        $client->expects($this->exactly(3))->method('getIndex')->willReturn($metadata);
+        $client->expects($this->never())->method('putMapping');
+        $client->expects($this->never())->method('putSettings');
         $client->expects($this->never())->method('deleteIndex');
-        $this->expectException(InvalidArgumentException::class);
+        $manager = new IndexManager($client);
+        foreach ([
+            fn () => $manager->putMapping('products', ['properties' => ['tag' => ['type' => 'keyword']]]),
+            fn () => $manager->putSettings('products', ['refresh_interval' => '30s']),
+            fn () => $manager->delete('products'),
+        ] as $mutate) {
+            try {
+                $mutate();
+                $this->fail('Expected a single physical index.');
+            } catch (InvalidArgumentException $e) {
+                $this->assertStringContainsString('physical index', $e->getMessage());
+            }
+        }
+        $this->assertNull(Cache::get('es_index_cache_version:products'));
+    }
+
+    #[TestWith([null])]
+    #[TestWith([['aliases' => []]])]
+    #[TestWith([['settings' => ['index' => ['uuid' => 'ok']]]])]
+    #[TestWith([['settings' => ['index' => ['uuid' => '_na_']], 'aliases' => []]])]
+    #[TestWith([['settings' => ['index' => ['uuid' => ' ']], 'aliases' => []]])]
+    #[TestWith([['settings' => ['index' => ['uuid' => 'ok']], 'aliases' => null]])]
+    #[TestWith([['settings' => ['index' => ['uuid' => 'ok']], 'aliases' => ['catalog' => null]]])]
+    public function test_incomplete_metadata_cannot_authorize_deletion(?array $info): void
+    {
+        $client = $this->createMock(IndexClientInterface::class);
+        $client->expects($this->once())->method('getIndex')->willReturn($info === null ? [] : ['products' => $info]);
+        $client->expects($this->never())->method('deleteIndex');
+        $this->expectException(UnexpectedValueException::class);
         (new IndexManager($client))->delete('products');
+    }
+
+    public function test_missing_metadata_permission_propagates_without_modifying_settings(): void
+    {
+        $client = $this->createMock(IndexClientInterface::class);
+        $client->expects($this->once())->method('getIndex')->willThrowException(new RuntimeException('forbidden', 403));
+        $client->expects($this->never())->method('putSettings');
+        $this->expectException(RuntimeException::class);
+        $this->expectExceptionCode(403);
+        (new IndexManager($client))->putSettings('products', ['refresh_interval' => '30s']);
     }
 
     #[TestWith([['aliases' => ['catalog*' => []]]])]

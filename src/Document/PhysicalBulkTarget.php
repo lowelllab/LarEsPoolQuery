@@ -7,6 +7,7 @@ namespace Lowell\EsQueryBuilder\Document;
 use InvalidArgumentException;
 use Lowell\EsQueryBuilder\Contracts\DocumentClientInterface;
 use Lowell\EsQueryBuilder\Contracts\IndexClientInterface;
+use Lowell\EsQueryBuilder\Index\PhysicalIndex;
 use UnexpectedValueException;
 
 /** @internal 仅在一次批量迭代中保存首批的物理索引身份，不在不同调用之间共享。 */
@@ -39,26 +40,12 @@ final class PhysicalBulkTarget
     /** @return list<string> 此批请求前可见的别名，用于失效缓存。 */
     public function verify(): array
     {
-        $metadata = $this->client->getIndex([
-            'index' => $this->index,
-            'filter_path' => '*.settings.index.uuid,*.aliases',
-        ]);
-        if ($metadata === []) {
-            throw new UnexpectedValueException('Missing physical index metadata.');
-        }
-        if (count($metadata) !== 1 || !array_key_exists($this->index, $metadata)) {
-            throw new InvalidArgumentException('require_physical_index requires one explicit physical index, not an alias.');
-        }
-        $info = $metadata[$this->index];
-        $uuid = $info['settings']['index']['uuid'] ?? null;
-        $aliases = $info['aliases'] ?? [];
-        if (!is_string($uuid) || trim($uuid) === '' || $uuid === '_na_' || !is_array($aliases)) {
-            throw new UnexpectedValueException('Invalid physical index metadata or missing UUID.');
-        }
-        if ($this->uuid !== null && $this->uuid !== $uuid) {
+        // 保留只返回索引名和 UUID 的自定义 Bulk 客户端支持。
+        $physical = PhysicalIndex::resolve($this->client, $this->index, requireAliases: false);
+        if ($this->uuid !== null && $this->uuid !== $physical->uuid) {
             throw new UnexpectedValueException('The physical index UUID changed between bulk requests.');
         }
-        $this->uuid = $uuid;
-        return array_map('strval', array_keys($aliases));
+        $this->uuid = $physical->uuid;
+        return $physical->aliases;
     }
 }

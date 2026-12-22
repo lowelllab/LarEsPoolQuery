@@ -65,6 +65,7 @@ final class NewQueryScopeTest extends TestCase
             $this->assertSame('a', $call['params']['routing']);
             $this->assertSame(['query' => ['bool' => ['filter' => [['term' => ['tenant' => 'a']]]]]], $call['params']['body']);
             $this->assertArrayNotHasKey('_source', $call['params']);
+            $this->assertArrayNotHasKey('_source', $call['params']['body']);
             $this->assertArrayNotHasKey('size', $call['params']);
             $this->assertArrayNotHasKey('preference', $call['params']);
         }
