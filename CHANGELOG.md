@@ -1,21 +1,33 @@
 # Changelog
 
-## 未发布
+## [2.1.0] — 2026-12-22
+
+**升级提示**　结果缓存键升至第 9 版。请检查自定义字段投影、游标起点、子类同名方法及索引元数据权限，详见[升级与回滚指南](UPGRADE.md)和[发布说明](docs/releases/v2.1.0.md)。
+
+### 缓存与分发
 
 - 单机 Redis 分批读取别名依赖版本，FileStore 合并仓库调用。显式关闭完整结果缓存时不再读取其他查询预热的完整结果。
-- 增加别名缓存基准和跨进程依赖切换回归。候选 ZIP 同时验证从 v1.0.0、v2.0.0 升级与回滚，新增独立 Packagist 安装核验。
+- 增加别名缓存基准和跨进程依赖切换回归。正式版 ZIP 同时验证从 v1.0.0、v2.0.0 升级与回滚，新增可单独运行的 Packagist 安装核验脚本。
+
+### 查询校验与写入
 
 - 原生 `knn.filter` 的单个过滤条件和列表参与布尔语义校验与查询复杂度统计，向量坐标不占用 `terms` 候选预算。
 - 单文档和 Bulk 支持 `include_write_effects`，按生效动作、各类 `noop`、冲突、分片失败和未知效果计数。请求事件提供相同统计，原有成功计数和写入确认规则不变。
 - Bulk 支持可选的 `max_bytes`，按未压缩 NDJSON 字节和操作数共同切批。启用扩展后可按原始输入位置定位失败项，单条超限会在提交该批前中止。
 
+### 分页与导出
+
 - 修复 `SearchAfterIterator` 及 `rewind()` 丢失起始断点、读取失败后仍暴露旧页的问题。自动分页仅在首页选型，普通续页不再误接旧 Scroll。
 - 新增 `withIndexMetadata()` 和 `findUnique()`，用于区分不同物理索引的同 ID 文档并显式检查唯一性。默认输出格式与 `find()` 保持兼容。
 - 严格 PIT 增加单独按 `_shard_doc` 排序时的页内与跨页顺序校验。SQL 遍历遇到连续 32 个带游标空页时中止并释放游标。
 
+### 别名与 Mapping
+
 - 修复自动建索引后模板读别名仍命中旧结果的问题，覆盖单条写入、Bulk、upsert 和文档被拒绝后已建好的空索引。
 - `putMapping()` 和 `putSettings()` 复核物理索引身份与前后绑定，补齐并发新增别名的缓存失效。新增 Redis 与 FileStore 跨进程回归。
 - 修复关闭结果缓存后共享 Mapping 版本逐出、禁用 Mapping 复用后 `newQuery()` 沿用旧映射的问题。字段推断按当前索引或别名读取 `es-fields` 后备配置。
+
+### 字段隔离与索引管理
 
 - 合并宿主与 `select()` 的字段限制，保留排除项与关闭状态，修复布尔字面字段和含逗号字段在搜索、按 ID 读取与 PIT 中表现不同的问题。第 9 版结果键隔离旧缓存。
 - 顶层 `q` 与 `body.query` 同时出现时抛出 `InvalidArgumentException`，避免列表、聚合与计数采用不同条件。
@@ -93,5 +105,6 @@
 
 [首版前的完整开发记录](https://github.com/lowelllab/LarEsPoolQuery/blob/23fdc182b80eca147139e81ac2f631792a108b94/CHANGELOG.md)包含 2026 年 8 月至 12 月的逐次变更、复现与修复过程。
 
+[2.1.0]: https://github.com/lowelllab/LarEsPoolQuery/releases/tag/v2.1.0
 [2.0.0]: https://github.com/lowelllab/LarEsPoolQuery/releases/tag/v2.0.0
 [1.0.0]: https://github.com/lowelllab/LarEsPoolQuery/releases/tag/v1.0.0

@@ -24,7 +24,8 @@ git ls-files -- src config > "$work/files"
     exit 1
 }
 printf '%s\n' composer.json LICENSE README.md CHANGELOG.md UPGRADE.md \
-    docs/releases/v1.0.0.md docs/releases/v2.0.0-RC1.md docs/releases/v2.0.0.md >> "$work/files"
+    docs/releases/v1.0.0.md docs/releases/v2.0.0-RC1.md docs/releases/v2.0.0.md \
+    docs/releases/v2.1.0.md >> "$work/files"
 mkdir "$work/repo"
 while IFS= read -r file; do
     [ -f "$file" ] && [ ! -L "$file" ] || exit 1

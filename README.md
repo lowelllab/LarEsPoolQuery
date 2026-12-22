@@ -4,22 +4,24 @@ Laravel 风格的 Elasticsearch 查询构建器，支持链式 DSL、分页、�
 
 ## 安装
 
-**[v2.0.0 正式版](https://github.com/lowelllab/LarEsPoolQuery/releases/tag/v2.0.0)** 支持 PHP ^8.2 和 Illuminate 11、12、13。使用 Laravel 13 至少需要 PHP 8.3。
+**[v2.1.0 正式版](https://github.com/lowelllab/LarEsPoolQuery/releases/tag/v2.1.0)** 支持 PHP ^8.2 和 Illuminate 11、12、13。使用 Laravel 13 至少需要 PHP 8.3。
 
-从 1.x 升级前请先查看[升级与回滚指南](UPGRADE.md)和[变更记录](CHANGELOG.md)。如果子类覆盖过 `pitIterator()` 或 `clearIndexCacheIn()`，请先更新签名，否则 PHP 无法加载这些子类。若应用的 Composer 源尚未收录本包，先配置 GitHub VCS 仓库。
+升级前请查看[升级与回滚指南](UPGRADE.md)和[变更记录](CHANGELOG.md)。从 2.0.0 升级时，重点检查字段投影、游标续读、索引管理权限和第 9 版结果缓存键。从 1.x 升级时，如果子类覆盖过 `pitIterator()` 或 `clearIndexCacheIn()`，还要先更新签名，否则 PHP 无法加载这些子类。
+
+以下示例通过 GitHub VCS 安装。需要离线分发本包时，可按 [v2.1.0 发布说明](docs/releases/v2.1.0.md)使用正式版 ZIP 和校验文件。
 
 ```bash
 # 仅在应用还没有配置本包的依赖源时运行
 composer config repositories.lar-es vcs https://github.com/lowelllab/LarEsPoolQuery.git
 
 # 按集群版本选择一条安装命令，示例分别对应 ES 9.6、8.19、7.17
-composer require "lowell/laravel-es-query-builder:^2.0" "elasticsearch/elasticsearch:9.6.*"
-# composer require "lowell/laravel-es-query-builder:^2.0" "elasticsearch/elasticsearch:8.19.*"
-# composer require "lowell/laravel-es-query-builder:^2.0" "elasticsearch/elasticsearch:7.17.*"
+composer require "lowell/laravel-es-query-builder:^2.1" "elasticsearch/elasticsearch:9.6.*"
+# composer require "lowell/laravel-es-query-builder:^2.1" "elasticsearch/elasticsearch:8.19.*"
+# composer require "lowell/laravel-es-query-builder:^2.1" "elasticsearch/elasticsearch:7.17.*"
 php artisan vendor:publish --tag=es-query-builder-config
 ```
 
-如需精确安装本次发布版本，将 `^2.0` 换为 `2.0.0`。已有配置请手动合并新增项，再执行 `php artisan config:cache` 并重启常驻进程。
+如需精确安装本次发布版本，将 `^2.1` 换为 `2.1.0`。已有配置请手动合并新增项，再执行 `php artisan config:cache` 并重启常驻进程。
 
 官方客户端和 Guzzle 均为运行依赖。**已有应用升级前请在宿主的 `composer.json` 中明确约束客户端版本**，否则 Composer 可能选择比当前集群更新的主版本。建议与服务端主、次版本对齐，部署时使用宿主的 `composer.lock`。
 
@@ -37,7 +39,7 @@ php artisan vendor:publish --tag=es-query-builder-config
 
 下表按 [Laravel 支持策略](https://laravel.com/php/docs/13.x/releases#support-policy) 列出上游期限。实际安装还受宿主依赖、PHP 扩展及 Composer 安全公告约束。
 
-| Laravel | 上游 PHP 范围 | 安全修复截止 | 本包 2.0 验证范围 |
+| Laravel | 上游 PHP 范围 | 安全修复截止 | 本包 2.1 验证范围 |
 |---|---|---|---|
 | 11 | 8.2–8.4 | 2026-03-12 | 保留独立 Illuminate 11 组件验证。全新安装完整框架时 Composer 已因[安全公告](https://packagist.org/packages/laravel/framework/advisories)拒绝解析，建议迁移 |
 | 12 | 8.2–8.5 | 2027-02-24 | PHP 8.2、8.5 单测，8.2 完整宿主与真实集群 |
@@ -965,9 +967,9 @@ E2E 会在 `estest` 库创建 `esqb_product*` 表并写入 12 条商品，同步
 | PHPStan | `sh scripts/check-phpstan.sh` 在安装 SDK 9.6 及开发依赖后对整个 `src/` 执行 3 级检查，对缓存、文档写入、支持类及查询构建和执行入口追加 5 级检查 |
 | 独立应用 | `sh scripts/check-consumer.sh '8.19.*' 12 --live` 创建临时应用，通过 Composer 安装本包副本和指定 SDK、Illuminate，验证读写、缓存失效及分页。省略 `--live` 只验证安装和加载 |
 | Laravel 宿主 | `sh scripts/check-laravel.sh '9.6.*' 13 local --live` 在空目录安装完整框架和当前工作树副本，验证包发现、配置发布与缓存、容器解析、文档增删改查和文件缓存。省略 `--live` 可在不连接 ES 的情况下检查安装和启动 |
-| 候选包演练 | 运行 `dist=$(mktemp -d)` 和 `sh scripts/build-candidate.sh "$dist"` 构建本地 ZIP。版本号由 [releases.php](tests/Laravel/releases.php) 指定，仅用于验证。使用 `sh scripts/check-release.sh '9.6.*' 12 "$dist" --live` 分别对比 v1.0.0 和 [v2.0.0](docs/releases/v2.0.0.md) 的 API，验证升级、配置缓存、回滚和数据读取。框架版本改为 `13` 可验证全新安装 |
-| 公共源核验 | 仓库同步到 Packagist 后，运行 `sh scripts/check-laravel.sh '8.19.*' 12 packagist:v2.0.0 --live`。元数据缺失或版本、来源、提交不符会失败，不会回退到本地包或自定义 VCS 源 |
-| 已发布标签 | `sh scripts/check-laravel.sh '8.19.*' 12 v2.0.0 --live` 通过 Git 从 GitHub 安装该标签，核对来源、版本及提交，再运行宿主检查。可用 `ES_TEST_EXPECTED_COMMIT` 指定预期的完整提交哈希 |
+| 正式版 ZIP 验证 | 在 v2.1.0 源码目录运行 `dist=$(mktemp -d)` 和 `sh scripts/build-candidate.sh "$dist"` 构建 ZIP，或将 `dist` 指向存有[正式版附件](https://github.com/lowelllab/LarEsPoolQuery/releases/tag/v2.1.0)的独立目录。使用 `sh scripts/check-release.sh '9.6.*' 12 "$dist" --live` 分别对比 v1.0.0 和 [v2.0.0](docs/releases/v2.0.0.md) 的 API，验证升级、配置缓存、回滚和数据读取。框架版本改为 `13` 可验证全新安装 |
+| 公共源核验 | 仓库同步到 Packagist 后，运行 `sh scripts/check-laravel.sh '8.19.*' 12 packagist:v2.1.0 --live`。元数据缺失或版本、来源、提交不符会失败，不会回退到本地包或自定义 VCS 源 |
+| 已发布标签 | `sh scripts/check-laravel.sh '8.19.*' 12 v2.1.0 --live` 通过 Git 从 GitHub 安装该标签，核对来源、版本及提交，再运行宿主检查。可用 `ES_TEST_EXPECTED_COMMIT` 指定预期的完整提交哈希 |
 | 严格 PIT 压测 | `php scripts/check-pagination-load.php 1000000 2000` 写入 100 万条文档，以严格模式按每页 2000 条遍历并逐条核对 ID 和排序值，输出耗时、请求数、PHP 峰值内存及请求延迟分位数 |
 | 常驻进程 | `php scripts/check-long-running.php 500` 在同一个 Laravel 容器中模拟连续请求，检查两种作用域、别名切换、对象释放、缓存命中并报告内存变化 |
 | 元数据缓存 | `php scripts/check-metadata-cache.php` 分组验证固定、交替、不同租户、混合写入和宽映射。对照实际调用量、缓存统计、PHP 堆和可用时的 RSS，并验证外部字段变更后 TTL 生效 |
