@@ -42,8 +42,8 @@ final class QueryDependencies
         if (!is_array($body) || isset($params['source']) || array_intersect_key($body, self::DYNAMIC_BODY)) {
             return 'dynamic_query';
         }
-        if (isset($params['q']) && self::relativeQueryString($params['q'])) {
-            return 'relative_time';
+        if (isset($params['q']) && ($reason = self::valueBypass($params['q'], true)) !== null) {
+            return $reason;
         }
         foreach ((array) ($body['script_fields'] ?? []) as $field) {
             // 保留普通内联投影。存储脚本内容可能独立变更，不访问脚本参数里的业务数据。
@@ -74,19 +74,27 @@ final class QueryDependencies
             && preg_match('/[\s*?,:<>%{}]/', $target) === 0;
     }
 
-    private static function relativeQueryString(mixed $query): bool
+    /** 原生 dis_max 和 buildParams 追加的条件不经过构建器校验。避免主动执行宿主的序列化器。 */
+    private static function valueBypass(mixed $value, bool $queryString = false): ?string
     {
-        // 区分 "buy now"、"now:blue" 和 "expires:[now-1d TO now]"。
-        return is_string($query) && preg_match(
-            '/(?:(?:[:\[{(<>=]|\bTO)\s*"?now\b|(?<!\w)now[+\/-]|^\s*"?now"?\s*$)/i', str_replace('\\', '', $query)
-        ) === 1;
-    }
-
-    /** date 字段的 term、match 和 terms 候选也能解析 now/d。只检查完整的值。 */
-    private static function relativeValue(mixed $value): bool
-    {
-        return is_string($value) && str_starts_with($value, 'now')
-            && preg_match('/^now(?:[+\/-]\d*[yMwdhHms])*$/D', $value) === 1;
+        if (is_object($value)) {
+            if (!$value instanceof \BackedEnum || $value instanceof \JsonSerializable) {
+                return 'dynamic_query';
+            }
+            $value = $value->value;
+        }
+        if (!is_string($value)) {
+            return null;
+        }
+        if ($queryString) {
+            // 区分 "buy now"、"now:blue" 和 "expires:[now-1d TO now]"。
+            return preg_match(
+                '/(?:(?:[:\[{(<>=]|\bTO)\s*"?now\b|(?<!\w)now[+\/-]|^\s*"?now"?\s*$)/i', str_replace('\\', '', $value)
+            ) === 1 ? 'relative_time' : null;
+        }
+        // date 字段的 term、match 和 terms 候选也能解析 now/d。只检查完整的值。
+        return str_starts_with($value, 'now')
+            && preg_match('/^now(?:[+\/-]\d*[yMwdhHms])*$/D', $value) === 1 ? 'relative_time' : null;
     }
 
     private function terms(array $options): ?string
@@ -97,8 +105,8 @@ final class QueryDependencies
             }
             if (is_array($values) && array_is_list($values)) {
                 foreach ($values as $value) {
-                    if (self::relativeValue($value)) {
-                        return 'relative_time';
+                    if (($reason = self::valueBypass($value)) !== null) {
+                        return $reason;
                     }
                 }
                 continue;
@@ -143,27 +151,27 @@ final class QueryDependencies
         }
         if (in_array($type, ['term', 'match', 'match_phrase', 'match_phrase_prefix', 'match_bool_prefix'], true)) {
             $value = reset($options);
-            if (!is_scalar($value)) {
+            if (is_array($value) || $value instanceof stdClass) {
                 $value = ((array) $value)[$type === 'term' ? 'value' : 'query'] ?? null;
             }
-            return self::relativeValue($value) ? 'relative_time' : null;
+            return self::valueBypass($value);
         }
         if ($type === 'multi_match' || $type === 'combined_fields') {
-            return self::relativeValue($options['query'] ?? null) ? 'relative_time' : null;
+            return self::valueBypass($options['query'] ?? null);
         }
         if ($type === 'range' || $type === 'distance_feature') {
             foreach ($type === 'range' ? $options : [$options] as $range) {
                 $range = (array) $range;
                 foreach (['gt', 'gte', 'lt', 'lte', 'from', 'to', 'origin'] as $key) {
-                    if (self::relativeValue($range[$key] ?? null)) {
-                        return 'relative_time';
+                    if (($reason = self::valueBypass($range[$key] ?? null)) !== null) {
+                        return $reason;
                     }
                 }
             }
             return null;
         }
         if ($type === 'query_string' || $type === 'simple_query_string') {
-            return self::relativeQueryString($options['query'] ?? null) ? 'relative_time' : null;
+            return self::valueBypass($options['query'] ?? null, true);
         }
         if (in_array($type, [
             'exists', 'ids', 'prefix', 'wildcard', 'regexp', 'fuzzy', 'match_all', 'match_none',

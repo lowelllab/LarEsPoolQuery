@@ -4,7 +4,9 @@ declare(strict_types=1);
 
 namespace Lowell\EsQueryBuilder\Tests\Integration;
 
+use InvalidArgumentException;
 use Lowell\EsQueryBuilder\Contracts\EsClientInterface;
+use Lowell\EsQueryBuilder\EsQueryBuilderIntegrated;
 use Lowell\EsQueryBuilder\Query\QueryBuilder;
 use Lowell\EsQueryBuilder\Tests\Support\IntegrationIndex;
 use Lowell\EsQueryBuilder\Tests\TestCase;
@@ -71,6 +73,36 @@ final class ExecutionIsolationTest extends TestCase
         $this->assertSame(3, $query->count('id'));
         $this->assertSame([2, 3], $query->get()->pluck('item')->all());
         $this->assertSame(2, $query->getLimit());
+    }
+
+    public function test_empty_allowlist_cannot_reuse_a_warm_full_document_or_reset_the_projection(): void
+    {
+        $client = $this->app->make(EsClientInterface::class);
+        $empty = array_intersect(['group'], ['id']);
+        foreach ([QueryBuilder::class, EsQueryBuilderIntegrated::class] as $class) {
+            $query = (new $class($client, $this->index->name()))->orderBy('id')->withCache();
+            $this->assertSame(9, $query->get()->first()['optional']);
+            $query->select('id as item');
+            foreach ([
+                'get' => [$empty], 'first' => [$empty], 'find' => [1, $empty],
+                'paginate' => [2, 1, $empty], 'cursorPaginate' => [2, 1, $empty],
+                'simplePaginate' => [2, 1, $empty], 'select' => [$empty],
+            ] as $method => $args) {
+                try {
+                    $query->$method(...$args);
+                    $this->fail("Empty columns accepted in {$method}.");
+                } catch (InvalidArgumentException $error) {
+                    $this->assertStringContainsString('select', $error->getMessage());
+                }
+            }
+            foreach ([false, true, true] as $cache) {
+                $row = $query->withCache($cache)->get()->first();
+                $this->assertSame(1, $row['item']);
+                $this->assertArrayNotHasKey('optional', $row);
+                $this->assertArrayNotHasKey('group', $row);
+            }
+            $this->assertSame(9, $query->select('*')->first()['optional']);
+        }
     }
 
     public function test_metrics_and_distinct_page_counts_respect_the_final_post_filter(): void

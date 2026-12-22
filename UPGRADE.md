@@ -16,6 +16,9 @@
 12. 升级到 Laravel 13 时先确认 PHP ≥ 8.3，并选择包含 Illuminate 13 支持的本包版本。核对 `CACHE_PREFIX` 和 `REDIS_PREFIX` 在所有读写进程上的实际取值。保留 [Laravel 的缓存反序列化限制](https://laravel.com/php/docs/13.x/upgrade#cache-serializable_classes-configuration)，无需将集合类加入允许列表。自定义 `processResults()` 若需要复用缓存，请返回标准集合，行内只使用数组、标量和 `null`，并按原有要求隔离结果策略。
 13. 在独立测试集群中按[兼容范围](README.md#兼容范围与上游维护期限)核对框架、PHP 和 SDK，使用 `sh scripts/check-laravel.sh '9.6.*' 13 local --live` 验证开发版，替换为实际 SDK、框架主版本和已发布标签后可复验安装。发布前更新并检查宿主的锁文件，执行 `composer audit`，重新生成配置缓存并重启队列进程。
 
+14. 检查动态投影和无参 `select()`。需要沿用当前字段时省略读取方法的列参数，需要全字段时使用 `select('*')`。空白名单应由应用拒绝或直接返回空结果。请勿将空白名单替换为通配符。
+15. 检查原生 PIT、向量过滤里的复合条件。对同时出现 `must` 或 `filter` 和 `should` 的布尔组明确设置 `minimum_should_match`。如果复用可变日期对象，修改日期值后重新构造条件。使用外部 SDK 关闭响应异常时，仍应捕获索引缺失及 Mapping 读取异常。
+
 ## 升级到 1.0.0
 
 本指南面向从开发分支、固定提交或本地源码升级的应用。首次接入可直接阅读[安装与快速使用](README.md#安装)。完整变更见 [CHANGELOG](CHANGELOG.md)。

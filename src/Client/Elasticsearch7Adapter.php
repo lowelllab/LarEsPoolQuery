@@ -41,9 +41,4 @@ class Elasticsearch7Adapter implements EsClientInterface, DocumentClientInterfac
     {
         return $this->execute(__FUNCTION__, fn () => $this->client->get($params));
     }
-
-    public function getMapping(array $params): array
-    {
-        return $this->execute(__FUNCTION__, fn () => $this->client->indices()->getMapping($params));
-    }
 }

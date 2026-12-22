@@ -121,6 +121,12 @@ final class PointInTimeTest extends TestCase
     #[TestWith(['products', ['collapse' => ['field' => 'sku']]])]
     #[TestWith(['products', ['terminate_after' => 10]])]
     #[TestWith(['products', ['query' => ['bool' => ['must' => ['a'], 'should' => ['b']]]]])]
+    #[TestWith(['products', ['query' => ['constant_score' => ['filter' => [
+        'bool' => ['filter' => ['term' => ['tenant' => 1]], 'should' => ['term' => ['active' => true]]],
+    ]]]]])]
+    #[TestWith(['products', ['post_filter' => ['dis_max' => ['queries' => [
+        ['bool' => ['minimum_should_match' => null, 'should' => ['term' => ['active' => true]]]],
+    ]]]]])]
     public function test_invalid_requests_fail_before_opening(
         string $index,
         array $body = [],

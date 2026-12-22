@@ -94,7 +94,9 @@ final class WriteAdapterTest extends TestCase
             'getSettings' => 'getSettings', 'putSettings' => 'putSettings',
             'getAlias' => 'getAlias', 'updateAliases' => 'updateAliases',
         ] as $method => $endpoint) {
-            $this->assertSame($result, $client->$method($params));
+            $expected = $method === 'getMapping' ? ['products' => ['mappings' => []]] : $result;
+            $raw->response = $legacy ? $expected : $this->response(200, $expected);
+            $this->assertSame($expected, $client->$method($params));
             $this->assertSame(['indices.' . $endpoint, [$params]], array_pop($raw->calls));
         }
 

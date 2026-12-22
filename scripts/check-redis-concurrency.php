@@ -11,6 +11,7 @@ use Illuminate\Redis\RedisManager;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Facade;
 use Lowell\EsQueryBuilder\Cache\ClientCache;
+use Lowell\EsQueryBuilder\Cache\QueryCacheManager;
 use Lowell\EsQueryBuilder\Client\EsClientFactory;
 use Lowell\EsQueryBuilder\Document\DocumentManager;
 use Lowell\EsQueryBuilder\Index\AliasManager;
@@ -73,6 +74,12 @@ $newIndex = $daily . '2';
 if (isset($argv[2])) {
     $docs = new DocumentManager($client, visibility: 'searchable');
     switch ($argv[2]) {
+        case 'first-mapping-change':
+            $indices->putMapping($index, ['properties' => [
+                'caption' => ['type' => 'text', 'fields' => ['keyword' => ['type' => 'keyword']]],
+            ]]);
+            $docs->update($index, 1, ['caption' => 'Red Fox']);
+            break;
         case 'rollover':
             $indices->create($newIndex, [
                 'settings' => $settings,
@@ -244,6 +251,23 @@ try {
             "Invalid page at {$stage}.");
         checkConcurrency(!$warm || $hits - $before === 2, "Missing Redis hits at {$stage}.");
     };
+
+    // 模拟已有的物理索引，首次读取时 Redis 尚无映射代次，结果缓存默认关闭。
+    $mappingKey = QueryCacheManager::mappingKey($index);
+    Cache::forget($mappingKey);
+    $existing = new QueryBuilder($client, $index);
+    checkConcurrency(!Cache::has($mappingKey), 'An uncached read initialized the mapping version.');
+    $write('first-mapping-change');
+    checkConcurrency(Cache::has($mappingKey), 'Mapping update did not publish the first generation.');
+    $checkMapping = static function (QueryBuilder $reader): void {
+        $reader->where('num', 'term', 42)->where('caption', 'like', '%Red Fox%');
+        checkConcurrency(str_contains($reader->toDslJson(), '"caption.keyword"')
+            && $reader->count() === 1 && $reader->get()->pluck('_id')->all() === ['1'],
+            'Stale physical mapping after the first cross-process update.');
+    };
+    $checkMapping($existing->newQuery());
+    $checkMapping(new QueryBuilder($client, $index));
+    echo "First shared mapping generation on physical index without result caching OK\n";
 
     $indices->create($oldIndex, [
         'settings' => $settings,

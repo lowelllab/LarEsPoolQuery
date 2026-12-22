@@ -119,6 +119,10 @@ final class VectorSearchTest extends TestCase
         yield ['semantic', ['catalog', 'text', 'chair', 0]];
 
         $ambiguous = ['bool' => ['filter' => self::TENANT, 'should' => self::TENANT]];
+        yield ['knn', ['catalog', 'vec', [1], 2, 5, ['constant_score' => ['filter' => $ambiguous]]]];
+        yield ['semantic', ['catalog', 'text', 'chair', 2, ['function_score' => [
+            'functions' => [['filter' => $ambiguous, 'weight' => 1]],
+        ]]]];
         foreach ([
             ['term' => []], ['tenant' => 2], [self::TENANT, null], [self::TENANT, []],
             self::TENANT + ['exists' => ['field' => 'price']], ['bool' => ['must' => []]],
@@ -127,6 +131,7 @@ final class VectorSearchTest extends TestCase
             ['nested' => ['query' => self::TENANT]],
             $ambiguous, ['bool' => ['must_not' => [$ambiguous]]],
             ['nested' => ['path' => 'items', 'query' => $ambiguous]],
+            ['nested' => ['path' => 'items', 'query' => ['constant_score' => ['filter' => $ambiguous]]]],
         ] as $filter) {
             yield ['exact', ['catalog', 'vec', [1], 2, $filter]];
         }

@@ -81,11 +81,11 @@ trait ExecutesQueries
     {
         $this->assertResultWindow();
         $query = $columns === ['*'] ? $this : (clone $this)->select($columns);
+        // 请求挂起后原对象可能被改写。无论是否使用缓存，都按发起时的投影与脚本字段整形。
+        if ($query === $this && ($this->activeCache !== null || \Fiber::getCurrent() !== null)) {
+            $query = clone $this;
+        }
         if ($query->useCache) {
-            // Fiber 挂起及钩子重入时，其他读取不能覆盖当前调用的路由、缓存键和重试快照。
-            if ($query === $this && ($this->activeCache !== null || \Fiber::getCurrent() !== null)) {
-                $query = clone $this;
-            }
             return $query->getCachedResults();
         }
         return $query->processResults($query->searchResponse($query->preparedParams()));

@@ -135,6 +135,14 @@ final class VectorSearch
     /** @return list<array> 统一为 filter 数组，保持每个子查询的布尔边界。 */
     private static function filters(array $filter): array
     {
+        // 仅在入口做一次递归语义检查，包括 constant_score、function_score 等包装查询。
+        QueryValidator::assertQueryBooleans($filter, 'vector filter');
+        self::assertFilterStructure($filter);
+        return array_is_list($filter) ? $filter : [$filter];
+    }
+
+    private static function assertFilterStructure(array $filter): void
+    {
         $clauses = array_is_list($filter) ? $filter : [$filter];
         foreach ($clauses as $clause) {
             if (!is_array($clause) || count($clause) !== 1) {
@@ -147,7 +155,6 @@ final class VectorSearch
                 throw new InvalidArgumentException('Expected a named query with a non-empty object in vector filter.');
             }
             if ($type === 'bool') {
-                QueryValidator::assertShouldSemanticsAreExplicit($body, 'vector filter');
                 $conditions = array_diff_key($body, array_flip(['minimum_should_match', 'boost', 'adjust_pure_negative', '_name']));
                 if (!$conditions) {
                     throw new InvalidArgumentException('A vector bool filter requires at least one condition.');
@@ -157,16 +164,15 @@ final class VectorSearch
                     if (!is_array($condition) || !$condition) {
                         throw new InvalidArgumentException('Expected non-empty vector bool filter clauses.');
                     }
-                    self::filters($condition);
+                    self::assertFilterStructure($condition);
                 }
             } elseif ($type === 'nested') {
                 if (!is_string($body['path'] ?? null) || trim($body['path']) === ''
                     || !is_array($body['query'] ?? null) || array_is_list($body['query'])) {
                     throw new InvalidArgumentException('A nested vector filter requires a path and a query object.');
                 }
-                self::filters($body['query']);
+                self::assertFilterStructure($body['query']);
             }
         }
-        return $clauses;
     }
 }

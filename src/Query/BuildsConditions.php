@@ -79,8 +79,8 @@ trait BuildsConditions
 
     /**
      * 在同一子对象内精确匹配所有固定条件，并用一个 terms 匹配任一候选值。
-     * @param array<string, scalar> $conditions 传 [] 时只限制候选字段
-     * @param non-empty-array<array-key, scalar> $values
+     * @param array<string, scalar|\BackedEnum> $conditions 传 [] 时只限制候选字段
+     * @param non-empty-array<array-key, scalar|\BackedEnum> $values
      */
     public function whereNestedIn(
         string $path,
@@ -94,6 +94,7 @@ trait BuildsConditions
         }
         $unique = [];
         foreach ($values as $value) {
+            $value = QueryValidator::enumValue($value);
             self::assertNestedValue($value);
             // array_unique 会将不同类型的 0、"0" 等候选值合并。
             $unique[serialize($value)] = $value;
@@ -104,6 +105,7 @@ trait BuildsConditions
                 if (!is_string($key) || trim($key) === '') {
                     throw new InvalidArgumentException('whereNestedIn expects named fields for fixed conditions.');
                 }
+                $value = QueryValidator::enumValue($value);
                 self::assertNestedValue($value);
                 $child->where($key, 'term', $value, 'filter');
             }
@@ -113,7 +115,7 @@ trait BuildsConditions
 
     /**
      * 同一属性多选，不同属性分别在独立的 nested 子对象上过滤。
-     * @param non-empty-array<string, non-empty-array<array-key, scalar>> $attributes
+     * @param non-empty-array<string, non-empty-array<array-key, scalar|\BackedEnum>> $attributes
      */
     public function whereAttributes(
         array $attributes,
@@ -347,6 +349,7 @@ trait BuildsConditions
      */
     public function whereQueryString($query, $fields = null, $boolean = 'must', bool $escape = true)
     {
+        $query = QueryValidator::enumValue($query);
         if ($escape && is_string($query)) {
             $query = EsQueryString::escapeQueryString($query);
         }

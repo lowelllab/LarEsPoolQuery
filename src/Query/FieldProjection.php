@@ -13,6 +13,10 @@ final class FieldProjection
     /** @return array{list<string>, array<string, string>} */
     public static function parse(array $fields): array
     {
+        // 未指定列时不会进入 parse。显式传入的空白名单不能退回 ES 默认的完整 _source。
+        if ($fields === []) {
+            throw new InvalidArgumentException('select() requires at least one field. Use "*" for all fields.');
+        }
         $columns = $aliases = $outputs = $seen = [];
         foreach ($fields as $field) {
             if (!is_string($field) || !preg_match('/^(\S+)(?:\s+(?:as\s+)?(\S+))?$/iD', trim($field), $parts)) {

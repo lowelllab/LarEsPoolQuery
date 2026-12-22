@@ -54,11 +54,6 @@ abstract class ModernElasticsearchAdapter implements EsClientInterface, Document
         return $this->execute(__FUNCTION__, fn () => $this->toArray($this->client->get($params)));
     }
 
-    public function getMapping(array $params): array
-    {
-        return $this->execute(__FUNCTION__, fn () => $this->toArray($this->client->indices()->getMapping($params)));
-    }
-
     /**
      * @param mixed $response
      * @return array<string, mixed>

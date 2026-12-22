@@ -4,7 +4,9 @@ declare(strict_types=1);
 
 namespace Lowell\EsQueryBuilder\Tests\Unit;
 
+use Fiber;
 use InvalidArgumentException;
+use Lowell\EsQueryBuilder\EsQueryBuilderIntegrated;
 use Lowell\EsQueryBuilder\Query\QueryBuilder;
 use Lowell\EsQueryBuilder\Tests\Support\FakeEsClient;
 use Lowell\EsQueryBuilder\Tests\TestCase;
@@ -47,6 +49,8 @@ final class FieldProjectionTest extends TestCase
             $row->all());
     }
 
+    #[TestWith([[]])]
+    #[TestWith([[[], [[]]]])]
     #[TestWith([['category as _id']])]
     #[TestWith([['category _sort']])]
     #[TestWith([['category as tag', 'category as label']])]
@@ -73,6 +77,53 @@ final class FieldProjectionTest extends TestCase
         }
         $this->assertSame('book', $query->first()['original']);
         $this->assertSame(['category'], $client->calls[0]['params']['_source']);
+    }
+
+    #[TestWith([QueryBuilder::class, false])]
+    #[TestWith([EsQueryBuilderIntegrated::class, true])]
+    public function test_empty_columns_fail_before_io_even_with_fallback_enabled(string $builder, bool $cached): void
+    {
+        $client = new FakeEsClient();
+        $query = (new $builder($client, 'test_index', [
+            'skip_bootstrap' => true, 'throw_exceptions' => false, 'max_result_window' => 10,
+        ]))->withCache($cached)->orderBy('uniqid')->select('status as original');
+
+        foreach ([
+            'select' => [], 'get' => [[]], 'first' => [[[], []]], 'find' => [1, []],
+            'paginate' => [2, 1, []], 'simplePaginate' => [2, 1, []], 'cursorPaginate' => [2, 1, []],
+        ] as $method => $args) {
+            try {
+                $query->$method(...$args);
+                $this->fail("Expected {$method} to reject an empty projection.");
+            } catch (InvalidArgumentException $e) {
+                $this->assertStringContainsString('select', $e->getMessage());
+                $this->assertSame([], $client->calls);
+            }
+        }
+        $this->expectException(InvalidArgumentException::class);
+        $this->expectExceptionMessage('select');
+        $query->simplePaginate(2, 12, []);
+    }
+
+    #[TestWith([true])]
+    #[TestWith([false])]
+    public function test_in_flight_get_projects_using_the_alias_at_request_start(bool $cache): void
+    {
+        $client = new class extends FakeEsClient {
+            public function search(array $params): array
+            {
+                Fiber::suspend($params['_source']);
+                return ['hits' => ['hits' => [['_id' => '1', '_source' => ['name' => 'book']]]]];
+            }
+        };
+        $query = (new QueryBuilder($client, 'test_index', ['skip_bootstrap' => true]))
+            ->withCache($cache)->select('name as original');
+        $read = new Fiber(fn () => $query->get()->first());
+        $this->assertSame(['name'], $read->start());
+        $query->select('name as later');
+        $read->resume();
+        $this->assertSame('book', $read->getReturn()['original'] ?? null);
+        $this->assertArrayNotHasKey('later', $read->getReturn());
     }
 
     #[TestWith([['person' => null, 'name' => 'Ada']])]

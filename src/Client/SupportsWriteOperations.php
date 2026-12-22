@@ -146,6 +146,13 @@ trait SupportsWriteOperations
         return $this->execute(__FUNCTION__, fn () => $this->sendOnce('refresh', $params, 'indices'));
     }
 
+    public function getMapping(array $params): array
+    {
+        return $this->execute(__FUNCTION__, fn () => $this->requireMappingResponse(
+            $this->client->indices()->getMapping($params), $params,
+        ));
+    }
+
     public function putMapping(array $params): array
     {
         return $this->execute(__FUNCTION__, fn () => $this->sendOnce('putMapping', $params, 'indices'));

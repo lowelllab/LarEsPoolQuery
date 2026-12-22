@@ -166,15 +166,16 @@ trait PaginatesQueries
         if ($this->searchAfter !== null || $context->has('last_sort') || $context->has('scroll_token')) {
             throw new InvalidArgumentException('simplePaginate does not accept search_after or Scroll cursors.');
         }
+        $query = clone $this;
+        if ($columns !== ['*']) {
+            $query->select($columns);
+        }
         [$size, $maxPage] = $this->pageWindow($page, $perPage, false);
         if ($size === 0) {
             return new SimpleResultPaginator(new Collection(), $perPage, $page, $context, $maxPage);
         }
         try {
-            $query = (clone $this)->skip(($page - 1) * $perPage)->take($size + (int) ($page < $maxPage));
-            if ($columns !== ['*']) {
-                $query->select($columns);
-            }
+            $query->skip(($page - 1) * $perPage)->take($size + (int) ($page < $maxPage));
             $params = $query->checkedParams();
             $query->assertOffsetParams($params);
             unset($params['track_total_hits']);

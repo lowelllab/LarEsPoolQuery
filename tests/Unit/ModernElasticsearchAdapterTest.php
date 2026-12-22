@@ -35,6 +35,9 @@ final class ModernElasticsearchAdapterTest extends TestCase
 
                     public function asArray(): array
                     {
+                        if ($this->method === 'getMapping') {
+                            return [$this->arguments[0]['index'] => ['mappings' => []]];
+                        }
                         return [$this->method, $this->arguments];
                     }
                 };
@@ -44,7 +47,8 @@ final class ModernElasticsearchAdapterTest extends TestCase
         $client = new $adapter($raw);
         $this->assertSame($raw, $client->raw());
         $this->assertSame(['info', []], $client->info());
-        foreach (['search', 'count', 'get', 'scroll', 'clearScroll', 'getMapping'] as $method) {
+        $this->assertSame(['products' => ['mappings' => []]], $client->getMapping(['index' => 'products']));
+        foreach (['search', 'count', 'get', 'scroll', 'clearScroll'] as $method) {
             $params = ['key' => $method];
             $this->assertSame([$method, [$params]], $client->$method($params));
         }

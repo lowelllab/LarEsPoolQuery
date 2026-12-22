@@ -34,6 +34,7 @@ trait FieldMapping
     private static int $mappingRevision = 0;
     private ?int $loadedMappingRevision = null;
     private ?int $mappingGeneration = null;
+    private bool $mappingCheckedForConditions = false;
     private float $mappingExpires = INF;
     /** 自动加载未成功时保留重试标志，与主动跳过引导、手动映射区分。 */
     private bool $mappingRetryPending = false;
@@ -49,15 +50,18 @@ trait FieldMapping
         if ($this->config['skip_bootstrap'] || $this->hasManualMapping()) {
             return;
         }
-        // 复用未附加条件的构建器时，首次推断前检查跨进程变更。避免每个 where 都访问 Redis。
-        // 此处重试仍失败就向调用方抛出，不能把未知字段当作 text 编译条件。
-        $checkGeneration = ($this->mappingGeneration !== null || $this->mappingSources)
-            && QueryDependencies::singleIndex($this->index);
-        $refresh = $checkGeneration || hrtime(true) / 1e9 >= $this->mappingExpires;
-        if ($this->loadedMappingRevision !== self::$mappingRevision
-            || ($refresh && !array_filter($this->dsl['query']['bool'] ?? []))) {
+        // 显式 term 等条件不依赖映射。首次推断仍要检查代次，后续 where 复用同一份映射。
+        // 空闭包没有留下任何条件，不能阻止后续重新检查。进程内失效和失败重试始终优先。
+        if ($this->loadedMappingRevision !== self::$mappingRevision) {
             $this->bootstrapFieldMapping();
+        } elseif (!$this->mappingCheckedForConditions || !array_filter($this->dsl['query']['bool'] ?? [])) {
+            if (hrtime(true) / 1e9 >= $this->mappingExpires) {
+                $this->bootstrapFieldMapping();
+            } elseif (QueryDependencies::singleIndex($this->index)) {
+                $this->resolveFieldMapping(checkGenerationOnly: true);
+            }
         }
+        $this->mappingCheckedForConditions = true;
     }
 
     /**
@@ -76,7 +80,7 @@ trait FieldMapping
         $this->resolveFieldMapping();
     }
 
-    private function resolveFieldMapping(): void
+    private function resolveFieldMapping(bool $checkGenerationOnly = false): void
     {
         $revision = self::$mappingRevision;
         $cache = $this->activeCache ?? ClientCache::resolve($this->client);
@@ -92,6 +96,12 @@ trait FieldMapping
                 // 元数据版本不可读时仍允许直接查询，但不能沿用或发布未经确认的进程映射。
                 $reusable = false;
             }
+        }
+        // 未开启结果缓存时，共享版本键可能在首次 putMapping 后才出现。
+        // 复用刚读到的代次，未变化时不访问 LRU，也不重复请求 Mapping。
+        if ($checkGenerationOnly && $reusable && $revision === self::$mappingRevision
+            && $generation === $this->mappingGeneration) {
+            return;
         }
         try {
             if ($reusable && $revision === self::$mappingRevision) {
@@ -164,6 +174,7 @@ trait FieldMapping
 
     private function copyFieldMappingFrom(self $source): void
     {
+        $this->mappingCheckedForConditions = false;
         $this->mappingGeneration = $source->mappingGeneration;
         $this->mappingExpires = $source->mappingExpires;
         $this->loadedMappingRevision = $source->loadedMappingRevision;
@@ -176,6 +187,7 @@ trait FieldMapping
 
     private function resetFieldMapping(): void
     {
+        $this->mappingCheckedForConditions = false;
         $this->mappingExpires = INF;
         $this->mappingGeneration = null;
         $this->loadedMappingRevision = null;

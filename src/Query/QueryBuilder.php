@@ -126,6 +126,7 @@ class QueryBuilder
 
     private function initializeQuery(): void
     {
+        $this->mappingCheckedForConditions = false;
         $this->singleDocument = false;
         $this->dsl['query'] = ['bool' => ['must' => [], 'should' => [], 'filter' => [], 'must_not' => []]];
         $this->useCache = $this->config['cache_enabled'];

@@ -164,6 +164,12 @@ final class QueryValidator
         ));
     }
 
+    /** 比较、转义、去重和缓存分析都使用枚举的实际值，保留整数与字符串的区别。 */
+    public static function enumValue(mixed $value): mixed
+    {
+        return $value instanceof \BackedEnum ? $value->value : $value;
+    }
+
     /** 候选列表按值重建，避免稀疏键生成 JSON 对象、迭代器重复键覆盖候选项。 */
     public static function normalizeTerms(string $field, mixed $values): array
     {
@@ -174,6 +180,7 @@ final class QueryValidator
         $terms = [];
         $lookup = [];
         foreach ($values as $key => $value) {
+            $value = self::enumValue($value);
             if (!is_scalar($value) || (is_float($value) && !is_finite($value))) {
                 throw new InvalidArgumentException("Terms on field \"{$field}\" require finite scalar values.");
             }
@@ -201,25 +208,26 @@ final class QueryValidator
         return $lookup;
     }
 
-    /** 校验原生选项中的实际值，保留选项和标量类型，避免把 null 当成无界范围或空模式。 */
-    public static function assertOperand(string $field, string $operator, mixed $value): void
+    /** 返回校验后的值或选项，避免发给 SDK 的值与缓存依赖分析使用的值不一致。 */
+    public static function assertOperand(string $field, string $operator, mixed $value): mixed
     {
+        $key = null;
         if (is_array($value)) {
             if (in_array($operator, ['match', 'query_string', 'multi_match'], true)
                 && array_key_exists('minimum_should_match', $value)) {
                 self::assertMinimumShouldMatch($value['minimum_should_match'], $operator);
             }
-            $value = match ($operator) {
-                'term', 'prefix' => $value['value'] ?? null,
-                'match', 'match_phrase', 'multi_match', 'query_string' => $value['query'] ?? null,
+            $options = $value;
+            $key = match ($operator) {
+                'term', 'prefix' => 'value',
+                'match', 'match_phrase', 'multi_match', 'query_string' => 'query',
                 default => null,
             };
+            $value = $key !== null ? ($options[$key] ?? null) : null;
         }
 
-        // 按 JSON 编码后的标量校验枚举及 Carbon 等日期对象，普通 DateTime 的 JSON 是对象。
-        if ($value instanceof \BackedEnum) {
-            $value = $value->value;
-        } elseif ($value instanceof \DateTimeInterface && $value instanceof \JsonSerializable) {
+        $value = self::enumValue($value);
+        if ($value instanceof \DateTimeInterface && $value instanceof \JsonSerializable) {
             $value = $value->jsonSerialize();
         }
         if (!is_scalar($value) || (is_float($value) && !is_finite($value))) {
@@ -237,18 +245,21 @@ final class QueryValidator
                 'Operator "%s" on field "%s" requires a non-blank value.', $operator, $field
             ));
         }
+
+        return $key === null ? $value : array_replace($options, [$key => $value]);
     }
 
-    public static function assertRange(string $field, string $operator, mixed $value): void
+    public static function assertRange(string $field, string $operator, mixed $value): array
     {
         if (!is_array($value) || !array_is_list($value) || count($value) !== 2) {
             throw new InvalidArgumentException(
                 sprintf('%s on field "%s" requires exactly two values [min, max].', $operator, $field)
             );
         }
-        foreach ($value as $bound) {
-            self::assertOperand($field, $operator, $bound);
-        }
+        return [
+            self::assertOperand($field, $operator, $value[0]),
+            self::assertOperand($field, $operator, $value[1]),
+        ];
     }
 
     public static function assertDisMax(mixed $field, mixed $value): void

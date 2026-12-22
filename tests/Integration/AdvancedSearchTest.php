@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Lowell\EsQueryBuilder\Tests\Integration;
 
+use InvalidArgumentException;
 use Lowell\EsQueryBuilder\Advanced\Capabilities;
 use Lowell\EsQueryBuilder\Advanced\EsFeature;
 use Lowell\EsQueryBuilder\Advanced\PointInTime;
@@ -106,6 +107,36 @@ final class AdvancedSearchTest extends TestCase
         $this->assertSame(['A', 'B'], array_column(iterator_to_array($legacy->pitIterator(1)), 'sku'));
         $hits = $this->app->make(PointInTime::class)->iterate($index, ['query' => ['term' => ['sku' => 'E']]]);
         $this->assertSame('E', iterator_to_array($hits)[0]['_source']['sku']);
+    }
+
+    public function test_wrapped_boolean_filters_have_the_same_semantics_in_pit_and_vector_search(): void
+    {
+        $index = $this->dataset(vector: true);
+        $pit = $this->app->make(PointInTime::class);
+        $vectors = $this->app->make(VectorSearch::class);
+        $bool = [
+            'filter' => ['term' => ['price' => 20]],
+            'should' => ['term' => ['sku' => 'C']],
+        ];
+        $run = [
+            'pit' => fn ($clause) => iterator_to_array($pit->iterate($index, [
+                'post_filter' => $clause, 'sort' => ['sku'],
+            ], 1)),
+            'vector' => fn ($clause) => $vectors->exact($index, 'embedding', [1, 0, 0, 0], 4, $clause)['hits']['hits'],
+        ];
+        foreach ($run as $method => $search) {
+            $filter = ['constant_score' => ['filter' => ['bool' => $bool]]];
+            try {
+                $search($filter);
+                $this->fail("Implicit minimum_should_match accepted in {$method}.");
+            } catch (InvalidArgumentException $error) {
+                $this->assertStringContainsString('minimum_should_match', $error->getMessage());
+            }
+            foreach ([0 => ['B', 'C'], 1 => ['C']] as $minimum => $expected) {
+                $filter['constant_score']['filter']['bool']['minimum_should_match'] = $minimum;
+                $this->assertSame($expected, array_column($search($filter), '_id'));
+            }
+        }
     }
 
     public function test_sql_binds_parameters_reads_every_page_and_can_close_an_unfinished_cursor(): void

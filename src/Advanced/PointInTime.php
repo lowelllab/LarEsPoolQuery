@@ -52,9 +52,7 @@ final class PointInTime
             }
         }
         foreach (['query', 'post_filter'] as $key) {
-            if (is_array($body[$key] ?? null) && is_array($body[$key]['bool'] ?? null)) {
-                QueryValidator::assertShouldSemanticsAreExplicit($body[$key]['bool'], "PIT {$key}");
-            }
+            QueryValidator::assertQueryBooleans($body[$key] ?? null, "PIT {$key}");
         }
         $body['sort'] = self::sort(array_key_exists('sort', $body) ? $body['sort'] : []);
         $body['size'] = $pageSize;

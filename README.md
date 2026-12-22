@@ -168,6 +168,18 @@ protected function resultCacheScope(): ?string
 
 `where()`、`select()`、`orderBy()`、`take()`、`distinct()` 等链式配置会保留在构建器中。`first()` 的单条限制、`first($columns)` 和 `get($columns)` 的临时列选择只对本次读取生效。`aggregate()` 和 `count($field)` 不会向后续搜索写入聚合，即使请求失败也不会留下临时指标。
 
+**省略列参数会沿用已有投影。** 如需主动选择全部字段，用 `select('*')`。调用 `select()`、`select([])`，或给 `get`、`first`、`find`、`paginate`、`simplePaginate`、`cursorPaginate` 显式传入展开后为空的列列表，会在读取结果缓存或发出搜索前抛出 `InvalidArgumentException`。`throw_exceptions=false` 也不能关闭这个检查。动态字段白名单没有交集时，应用应直接返回空结果或拒绝请求。
+
+```php
+$columns = array_values(array_intersect($requestedFields, $allowedFields));
+if ($columns === []) {
+    return collect();
+}
+return $products->get($columns);
+```
+
+Fiber 中的 `get()` 会在读取前复制构建器，按请求发起时的字段别名和脚本字段处理响应。仍建议每次请求使用独立构建器，避免多个调用方交替修改同一查询。
+
 `select('profile.name as person', 'profile.age')` 会向 ES 请求两个原始路径，把 `name` 提到顶层 `person`，同时保留 `profile.age`。显式 `null` 会保留，缺失的路径不生成别名。`items.sku as codes` 按 ES 返回的对象数组顺序收集存在的值。需要逐项保留多个字段之间的对应关系时，请直接选择完整的 `items`。
 
 别名支持 `field as name` 和 `field name`。请给具体路径指定单个顶层名称，避免使用通配符、点号、`_id` 或 `_sort` 作为别名。一个路径不能同时投影成多个名称。输出键重名、父子路径重叠且其中一个改名时，`select()` 会抛出 `InvalidArgumentException` 并保留先前的选择。通配符匹配到额外的同名字段时，在处理响应时抛出 `UnexpectedValueException`。带别名的查询使用独立的投影版本，旧结果缓存会自然到期。
@@ -198,19 +210,20 @@ $doubleStock = $row['_fields']['double_stock'][0] ?? null;
 ### 条件与多索引映射
 
 - 条件值为 `null`、范围边界缺失或非有限数时会抛出 `InvalidArgumentException`。查询字段是否存在请用 `whereNull()` 和 `whereNotNull()`。单边范围请用 `where('cost', '>=', 0)`，双边范围请传入两个有效边界。精确匹配支持 `0`、`'0'`、`false` 和空字符串。全文查询、前缀和模糊模式不能留空。原生选项中的 `query`、`value` 和显式 `minimum_should_match` 也会校验。
-- 默认情况下，自动读取 Mapping 失败会抛出原异常。`switchIndex()`、`useAlias()` 和 `from()` 切换失败时保留原目标、原映射和已有查询。
+- 构建器接受有整数或字符串值的 PHP 枚举（`BackedEnum`）。比较、范围、`whereIn()` 和 `whereNestedIn()` 等条件使用枚举的实际值，保留 `0` 和 `'0'` 的类型区别。表示 `now` 等相对日期的枚举与字符串同样绕过结果缓存。Carbon 等可序列化日期用作范围边界时，构建条件即固定日期值。
+- 默认情况下，自动读取 Mapping 失败会抛出异常。`switchIndex()`、`useAlias()` 和 `from()` 切换失败时保留原目标、原映射和已有查询。内置适配器收到错误状态码或无效的完整 Mapping 结构时也会报错，包括外部 SDK 8/9 设置了 `setResponseException(false)` 的情形。查询已存在索引内缺失的文档时，`find()` 仍返回 `null`。
 - 设置 `throw_exceptions=false` 后，构造或切换时可以暂时保留未就绪的新目标。再次切换到同名目标、健康检查成功或构造依赖映射的条件时会重试。若重试仍失败，依赖映射的条件会抛出异常，避免按错误的字段类型继续查询。直接指定 `term`、`match` 或范围条件时，编译这些条件无需重试 Mapping。执行时若无法核实索引来源，将绕过结果缓存。
 - `text` 字段的 `=` 使用 `match`，`!=` 和 `<>` 否定同一匹配条件，可能包含缺失该字段的文档。需要精确比较时使用映射中的 `keyword` 字段。默认 `match` 交给 ES 按字段的 `search_analyzer` 解析，需要指定分析器时显式传 `['query' => $text, 'analyzer' => 'standard']`。
 - `in` 和 `not in` 根据迭代顺序取值，稀疏数组、关联键和迭代器中的重复键都不会丢失候选值。`whereIn()` 和 `whereNotIn()` 接受数组，迭代器用 `where('id', 'in', $values)` 或 `whereArray()`。空列表、非标量或非有限数会在请求前被拒绝。含 `index` 或 `path` 键的输入按原生 terms lookup 校验，须提供 `index`、`id`、`path`，可选 `routing`。`whereArray()` 中任一条件无效时不会写入整批条件。
 - 多索引别名按字段合并映射。字段类型冲突会阻止依赖类型推断的 `=`、`!=`、`<>`、`match_phrase`。开启自动选择子字段时，类型或 `.keyword` 配置冲突也会阻止 `like` 和 `not like`。其他兼容字段仍可查询。应优先统一映射，或明确指定业务需要的字段和 `term`、`match` 等操作符。显式操作符不能保证不同映射拥有相同的检索语义。
-- 管理器使映射失效后，已有对象构造新条件时会重新检查映射。已生成的条件不会自动重写，切换别名或修改映射后应重新构造查询。升级后旧缓存键不再命中，旧条目按原 TTL 过期。
+- 共享同一缓存仓库和前缀时，即使结果缓存关闭，新查询首次推断字段也会检查映射版本，包括其他进程首次通过 `putMapping()` 生成版本键的情况。先添加显式 `term` 不影响这次检查。已生成的条件不会自动重写，切换别名或修改映射后请用 `newQuery()` 重新构造条件，并重新应用业务过滤。
 
 ## 重要行为
 
 | 配置 / 行为 | 说明 |
 |-------------|------|
 | `force_minimum_should_match`（默认 true） | 顶层存在 should 且没有 must/filter 时，缺省阈值固定为 1，包含 must_not 也适用。纯 should 的显式 0 沿用原规则转为 1。混合条件保留显式阈值 |
-| should 语义歧义拦截 | 同组 must/filter 与 should 共存且无阈值时抛 `InvalidArgumentException`。预览和执行都会检查 `buildParams()` 返回的 `query` 和 `post_filter`，包括其中的布尔分组 |
+| should 语义歧义拦截 | 同组 must/filter 与 should 共存时必须明确指定 `minimum_should_match`。普通查询、PIT 的 `query` 和 `post_filter`、向量过滤都检查已知复合查询中的布尔分组，包括 `constant_score.filter`、`dis_max.queries` 和 `function_score.functions[].filter`。设为 `1` 要求命中至少一项，`0` 表示可选 |
 | `expected_version` | 可选，额外检查服务端的完整版本号，和期望值不符时告警 |
 | `skip_bootstrap` | 跳过 info+mapping（测试/子查询） |
 | `elasticsearch.prefix` | 容器解析 `default_index` 时自动前置；名字已带前缀则不重复拼接 |
