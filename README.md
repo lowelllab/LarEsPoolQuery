@@ -148,6 +148,26 @@ $hitRate = $m['hits'] / max(1, $m['hits'] + $m['misses']);
 - `getHealth()` 表示上次检查结果。`checkESHealth()` 始终实时请求并刷新信息，失败时返回 `false`，清除该客户端的版本缓存，当前构建器绕过结果缓存。`skip_bootstrap` 还会跳过 mapping，普通查询请保持关闭。
 - 有效期内后台切换集群或滚动升级可能暂时无法被发现。需要即时感知时设置 `0`，切换后调用 `checkESHealth()` 并重新构造查询。常驻进程应复用客户端，每次请求新建构建器。`newQuery()` 和闭包继承现有上下文，不发起新的版本检查。
 
+### 跨索引查找与导出
+
+一个读别名可以覆盖多个物理索引，同一个 `_id` 也可以命中多篇文档。原有 `find()` 保留首条命中的语义，改变排序可能改变结果。若业务要求 ID 唯一，请使用 `findUnique()`。
+
+```php
+$query = app(QueryBuilder::class)->useAlias('products')->withIndexMetadata();
+
+// 在当前 ES 查询范围内精确判重。重复时抛出 UnexpectedValueException。
+$product = (clone $query)->where('tenant_id', 'term', $tenantId)->findUnique($id);
+
+foreach ($query->pitIterator(pageSize: 500, strict: true) as $row) {
+    // 同一个 ID 来自不同物理索引时，可据此区分。
+    $key = [$row['_index'], $row['_id']];
+}
+```
+
+- `findUnique()` 通过一次 ID 搜索读取最多一条正文和精确总数，保留查询条件、路由和投影，忽略构建器的分页位置。它遵循搜索刷新时机。无命中或唯一命中被宿主处理器过滤时返回 `null`。多条命中或无法确认总数时抛错。判重在 `processResults()` 过滤之前完成，租户等限制应放入 ES 查询。处理器可以过滤掉命中，但交付时必须保留原始 `_id`，不能复制行。请勿混用折叠、分片切片或提前终止。
+- `withIndexMetadata()` 显式添加命中的物理索引名，适用于列表、按 ID 查找、分页和 PIT。默认关闭，`newQuery()` 会重置。开启后需要命中提供 `_index`，投影结果不能占用同名键。缓存和默认 Scroll 令牌会区分两种输出。物理索引名可能包含内部信息，只在允许显示它的场景开启。
+- 使用自定义路由或跨索引重建时，请优先用全局唯一的业务键标识记录。不要仅凭 `_id` 合并导出行。
+
 ### 自定义字段裁剪与结果缓存
 
 `find()` 和列表读取都执行 `processResults()`。按 ID 查找时传入单条命中的 `hits.hits` 结构，默认不附加分页排序字段。若覆盖了 `processResults()`，普通查询、完整结果和分页默认跳过结果缓存，映射缓存仍可用。这样即使不同角色使用完全相同的搜索请求，也不会复用另一角色已经处理的记录。
@@ -281,9 +301,25 @@ return ['items' => $page->items(), 'next' => $page->nextPageUrl()];
 
 `cursorPaginate()` 和 `SearchAfterIterator` 从 ES 原始命中推进游标，预读到下一条可见记录才提供后页。下一页从本页最后一条已交付记录的排序值继续，预读行会重读。排序边界相同时会抛出异常，建议在普通游标的排序末尾添加唯一业务键。窗口至少为 2。页大小等于窗口时需要补读，过滤掉记录也可能触发多次搜索。没有 PIT 时，并发修改仍可能改变顺序和总数。
 
+### 从静态数据的断点继续
+
+```php
+$query = app(QueryBuilder::class)->useAlias('products')
+    ->orderBy('updated_at')->orderBy('sku')->take(500);
+if ($savedSort !== null) {
+    $query->searchAfter($savedSort);
+}
+foreach (new \Lowell\EsQueryBuilder\Iterators\SearchAfterIterator($query) as $page) {
+    // 先完成这一页的业务写入，再保存 $page->last()['_sort']。
+    $savedSort = $page->last()['_sort'];
+}
+```
+
+`take()` 在此表示每页条数。迭代器保留创建时的查询和起始游标，首次遍历与 `rewind()` 都从同一边界之后读取。要从头读取，先对构建器调用 `clearSearchAfter()->skip(0)` 再创建迭代器。失败后不会再次交付上一页。请从上次已持久化的断点重建查询，保持相同的筛选、权限和排序。数据仍在变化时使用同一 PIT 完成导出，切勿把旧 PIT 的 `_shard_doc` 带到新快照。
+
 ### 自定义结果过滤和扫描上限
 
-- `processResults()` 可保序删行和修改业务字段。游标分页和 `SearchAfterIterator` 要求保留每行的 `_id` 和 `_sort`，重排、扩行或改写边界会报错。处理器需对同一命中返回稳定结果，不应依赖批次位置或执行写操作。PIT 对每个原始命中调用一次，允许返回空集合或一行，`take(2)` 表示最多交付两条可见记录。
+- `processResults()` 可保序删行和修改业务字段。游标分页和 `SearchAfterIterator` 要求保留每行的 `_id` 和 `_sort`，开启 `withIndexMetadata()` 时还需保留 `_index`。重排、扩行或改写边界会报错。处理器需对同一命中返回稳定结果，不应依赖批次位置或执行写操作。PIT 对每个原始命中调用一次，允许返回空集合或一行，`take(2)` 表示最多交付两条可见记录。
 - `cursorPaginate()` 的 `total()` 来自 ES，反映处理器过滤前的匹配范围。普通 `paginate()`、`simplePaginate()` 和 Scroll 按原始窗口切页，过滤后可能返回不足一页甚至零条。请以 `nextPageUrl()` 判断结束。涉及权限或对可见总数有要求的条件应直接放到 ES 查询中。
 - `cursor_max_requests` 限制每个游标页的搜索次数，默认 `100`，可用 `ES_CURSOR_MAX_REQUESTS` 或构造器配置调整。包括预读和补读，独立的计数请求不计入。尚未确认后页就耗尽预算时会抛出异常，`throw_exceptions=false` 也不会返回或缓存残缺页。大量数据导出建议使用 PIT。
 
@@ -294,6 +330,8 @@ return ['items' => $page->items(), 'next' => $page->nextPageUrl()];
 自行构建官方 SDK 7 客户端再调用 `EsClientFactory::wrap()` 时，请在 `build()` 前设置 `->setSerializer(new \Lowell\EsQueryBuilder\Client\Elasticsearch7Serializer())`。默认 SDK 7 可能在适配器收到响应前就丢失精度。使用 `EsClientFactory::fromConfig()` 时已自动配置。
 
 普通 `paginate()` 保留 `$page->last_sort` 供手动续页，请求显式带 `last_sort` 时切换为单向游标。底层 `searchAfter($values)->take(50)->get()` 不预读，调用方负责排序唯一性。游标必须是非空列表并与排序字段个数一致，不能混用 `skip()`。单独 `skip(3)->get()` 从第 4 条起取最多 10 条，`take(0)` 保留默认大小。
+
+`autoPaginate()` 仅在没有游标的首页按总数选择模式。超过 200,000 条时使用 Scroll，正好 200,000 条时仍使用普通页码。续页携带 `scroll_token` 才会恢复对应快照，携带 `last_sort` 或显式 `searchAfter()` 时按游标读取，两者不能混用。普通续页始终遵守 `max_result_window`，即使总数跨过阈值也不会进入其他窗口的快照。普通页码本身仍会受前方插入或删除的影响。
 
 Scroll 默认将 ES 原始 ID 保存在 session，链接只传随机 `scroll_token`。令牌绑定会话、用户、连接作用域、实际请求及投影。同查询有多个窗口时必须携带对应令牌。末页或读取异常时会尝试清理，提前退出可调用 `$query->clearScroll($page->scroll_token)`。同一会话可能并发写入时，请在 Laravel 路由上启用 `->block()` 并使用支持原子锁的共享存储。自定义回调继续管理原始 ID，自行保证隔离与顺序。跨请求使用默认会话时请使用工厂创建的客户端，或确保复用同一自定义客户端实例。
 
@@ -493,6 +531,7 @@ $rows = app(QueryBuilder::class)->useAlias('products')
 
 - 首次迭代时按最终请求检查 `query`、`post_filter` 和排序，并复制固定值。遇到 terms lookup、相对日期、脚本、随机评分、嵌套排序、`inner_hits` 或未经检查的请求扩展，会在打开 PIT 前抛出 `InvalidArgumentException`。严格检查会保守拒绝含独立单词 `now` 的查询字符串。自定义序列化对象应预先转换成固定 JSON 值。
 - 第一页开启 `track_total_hits=true`，精确计数会增加首屏成本。后续页关闭计数，交付每页前检查命中数量、文档 ID 和排序游标。缺页或总数不精确时抛错。自定义 `processResults()` 要保留交付行的 `_id` 和 `_sort`。总数针对 ES 原始命中，`processResults()` 过滤、`take()` 和提前退出会影响交付行数。需要完整文件时先写临时文件，遍历成功后再发布，异常时丢弃临时文件。
+- 仅按 `_shard_doc` 排序时，严格 PIT 会在交付前检查页内及跨页的升降顺序，包括非相邻重复。多字段排序仍核对命中数、游标结构和边界，不自行推断 ES 对空值或自定义排序的比较规则。
 - 校验只覆盖客户端可见的请求。别名过滤器、服务端运行时字段和自定义处理器需要宿主保证稳定。名单用于实时授权时，应在权限变化时中止任务，避免沿用过期授权。大名单需评估每页请求体积和 `index.max_terms_count`。
 
 ### SQL 和 ES|QL
@@ -515,6 +554,8 @@ if ($caps->supports('esql_fork')) {
     ]);
 }
 ```
+
+`sqlRows()` 允许短暂空页。连续收到 32 个仍带游标的空页时抛出 `UnexpectedValueException`，并尝试关闭最新游标。收到数据后重新计数，无游标的末页正常结束。
 
 `sql()` 返回第一页，若响应带 `cursor` 且无需继续读取，请调用 `closeSqlCursor($page['cursor'])`。`esql()` 和 `esqlFork()` 返回包含 `columns` 和 `values` 的原始表格，结果受 ES|QL 行数限制。`esqlFork()` 接收 2 至 8 个分支，`_fork` 标明来源。只使用应用控制的查询文本、索引名和分支，外部值用 `params` 绑定。原始查询中的具体命令由服务端校验。参考 [SQL 游标分页](https://www.elastic.co/docs/reference/query-languages/sql/sql-pagination)和 [FORK 命令](https://www.elastic.co/docs/reference/query-languages/esql/commands/fork)。
 

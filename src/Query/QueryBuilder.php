@@ -135,6 +135,7 @@ class QueryBuilder
     {
         $this->mappingCheckedForConditions = false;
         $this->singleDocument = false;
+        $this->includeIndex = false;
         $this->dsl['query'] = ['bool' => ['must' => [], 'should' => [], 'filter' => [], 'must_not' => []]];
         $this->useCache = $this->config['cache_enabled'];
         $this->cacheTTL = $this->config['cache_ttl'];
@@ -340,7 +341,10 @@ class QueryBuilder
      */
     public function select(...$fields)
     {
-        [$this->select, $this->fieldAliases] = FieldProjection::parse(Arr::flatten($fields));
+        [$selection, $aliases] = FieldProjection::parse(Arr::flatten($fields));
+        self::checkIndexProjection($this->includeIndex, $aliases);
+        $this->select = $selection;
+        $this->fieldAliases = $aliases;
 
         return $this;
     }

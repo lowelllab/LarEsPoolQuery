@@ -2,6 +2,10 @@
 
 ## 未发布
 
+- 修复 `SearchAfterIterator` 及 `rewind()` 丢失起始断点、读取失败后仍暴露旧页的问题。自动分页仅在首页选型，普通续页不再误接旧 Scroll。
+- 新增 `withIndexMetadata()` 和 `findUnique()`，用于区分不同物理索引的同 ID 文档并显式检查唯一性。默认输出格式与 `find()` 保持兼容。
+- 严格 PIT 增加单独按 `_shard_doc` 排序时的页内与跨页顺序校验。SQL 遍历遇到连续 32 个带游标空页时中止并释放游标。
+
 - 修复自动建索引后模板读别名仍命中旧结果的问题，覆盖单条写入、Bulk、upsert 和文档被拒绝后已建好的空索引。
 - `putMapping()` 和 `putSettings()` 复核物理索引身份与前后绑定，补齐并发新增别名的缓存失效。新增 Redis 与 FileStore 跨进程回归。
 - 修复关闭结果缓存后共享 Mapping 版本逐出、禁用 Mapping 复用后 `newQuery()` 沿用旧映射的问题。字段推断按当前索引或别名读取 `es-fields` 后备配置。

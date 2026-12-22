@@ -43,6 +43,7 @@ final class SearchAfterPage
         callable $search,
         callable $process,
         int $maxRequests,
+        bool $includeIndex = false,
     ): self {
         $rows = new Collection();
         $lastSort = null;
@@ -64,7 +65,7 @@ final class SearchAfterPage
 
             $full = $count === $size;
             $visible = $process($response);
-            $positions = self::positions($hits, $visible);
+            $positions = self::positions($hits, $visible, $includeIndex);
             foreach ($visible->values() as $n => $row) {
                 $index = $positions[$n];
                 if ($rows->count() === $pageSize) {
@@ -94,18 +95,23 @@ final class SearchAfterPage
     }
 
     /** 只允许保序删行和字段整形，不能由处理器重排、复制或伪造下一页边界。 */
-    private static function positions(array $hits, Collection $visible): array
+    private static function positions(array $hits, Collection $visible, bool $includeIndex): array
     {
         $index = 0;
         $positions = [];
         foreach ($visible as $row) {
+            if ($includeIndex && (!is_array($row) || !is_string($row['_index'] ?? null) || trim($row['_index']) === '')) {
+                throw new UnexpectedValueException('Cursor processResults must preserve _index.');
+            }
             while (isset($hits[$index]) && (!is_array($row)
                 || ($row['_id'] ?? null) !== $hits[$index]['_id']
+                || ($includeIndex && $row['_index'] !== ($hits[$index]['_index'] ?? null))
                 || ($row['_sort'] ?? null) !== $hits[$index]['sort'])) {
                 ++$index;
             }
             if (!isset($hits[$index])) {
-                throw new UnexpectedValueException('Cursor processResults must preserve hit order, _id and _sort.');
+                throw new UnexpectedValueException('Cursor processResults must preserve hit order, _id and _sort.'
+                    . ($includeIndex ? ' The original _index is required.' : ''));
             }
             $positions[] = $index++;
         }

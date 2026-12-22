@@ -9,7 +9,6 @@ use InvalidArgumentException;
 use JsonSerializable;
 use Lowell\EsQueryBuilder\Cache\QueryDependencies;
 use stdClass;
-use UnexpectedValueException;
 
 /** @internal PIT 固定目标索引，严格模式还需固定发送给 ES 的查询输入。 */
 final class ExportGuard
@@ -59,17 +58,5 @@ final class ExportGuard
             throw new InvalidArgumentException('Strict PIT requires fixed JSON values.');
         }
         return $value;
-    }
-
-    public static function exactTotal(array $response): int
-    {
-        $total = $response['hits']['total'] ?? null;
-        if (is_array($total) && ($total['relation'] ?? null) === 'eq') {
-            $total = $total['value'] ?? null;
-        }
-        if (!is_int($total) || $total < 0) {
-            throw new UnexpectedValueException('Strict PIT requires an exact total hit count.');
-        }
-        return $total;
     }
 }

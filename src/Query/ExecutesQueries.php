@@ -16,6 +16,28 @@ trait ExecutesQueries
 {
     /** 仅在 find 的临时副本上启用，保留文档本身的 sort / _sort 字段。 */
     private bool $singleDocument = false;
+    private bool $includeIndex = false;
+
+    /** 显式保留命中的物理索引名，便于区分别名下同 ID 的文档。 */
+    public function withIndexMetadata(bool $enabled = true): static
+    {
+        self::checkIndexProjection($enabled, $this->fieldAliases);
+        $this->includeIndex = $enabled;
+        return $this;
+    }
+
+    private static function checkIndexProjection(bool $enabled, array $aliases): void
+    {
+        if ($enabled && in_array('_index', $aliases, true)) {
+            throw new InvalidArgumentException('The _index alias conflicts with withIndexMetadata().');
+        }
+    }
+
+    /** 让结果缓存、全集切片和 Scroll 会话使用同一投影标识，保持默认键兼容。 */
+    private function projectionIdentity(): array
+    {
+        return $this->includeIndex ? ['aliases' => $this->fieldAliases, 'include_index' => true] : $this->fieldAliases;
+    }
 
     protected function buildParams(bool $count = false)
     {
@@ -74,7 +96,21 @@ trait ExecutesQueries
             }
         }
         $source['_id'] = $hit['_id'];
+        if ($this->includeIndex) {
+            if (array_key_exists('_index', $source)) {
+                throw new UnexpectedValueException('Index metadata conflicts with the projected _index key.');
+            }
+            $source['_index'] = self::hitIndex($hit);
+        }
         return $source;
+    }
+
+    private static function hitIndex(array $hit): string
+    {
+        if (!is_string($hit['_index'] ?? null) || trim($hit['_index']) === '') {
+            throw new UnexpectedValueException('Missing Elasticsearch hit _index.');
+        }
+        return $hit['_index'];
     }
 
     public function get($columns = ['*'])
@@ -121,16 +157,28 @@ trait ExecutesQueries
      */
     public function find($id, $columns = ['*'])
     {
+        return $this->lookupDocument(false, ...func_get_args());
+    }
+
+    /** 通过一次搜索确认当前条件下恰好一条命中。重复 ID 不根据排序任取一条。 */
+    public function findUnique($id, $columns = ['*']): ?Collection
+    {
+        return $this->lookupDocument(true, ...func_get_args());
+    }
+
+    private function lookupDocument(bool $unique, mixed $id, mixed $columns = ['*'], mixed ...$extra): ?Collection
+    {
         $id = WriteGuard::id($id);
         $query = clone $this;
         $query->skip(0)->take(0)->clearSearchAfter();
+        // 保留 find 的原始约定。默认 ['*'] 继承投影，显式字符串 '*' 则重新选择全部列。
         if ($columns !== ['*']) {
-            $query->select(is_array($columns) ? $columns : array_slice(func_get_args(), 1));
+            $query->select(is_array($columns) ? $columns : [$columns, ...$extra]);
         }
 
         // 必须在 buildParams() 之后判断，子类可能在此注入租户过滤、路由或投影。
         $params = $query->checkedParams();
-        if ($query->canGetById($params)) {
+        if (!$unique && $query->canGetById($params)) {
             $hit = $query->getById($id, $params);
             // 其他进程可能在解析映射后把物理索引替换为同名别名。GET 不执行别名过滤，
             // 只有响应确认实际物理名时才能交付文档，否则用原始请求按 ID 搜索。
@@ -139,7 +187,7 @@ trait ExecutesQueries
                 $hit = $query->searchById($id, $params);
             }
         } else {
-            $hit = $query->searchById($id, $params);
+            $hit = $query->searchById($id, $params, $unique);
         }
         if ($hit === null) {
             return null;
@@ -149,7 +197,16 @@ trait ExecutesQueries
         }
         // 与 PIT 迭代一样交给宿主的结果处理器，禁止在记录被过滤后回退到原始文档。
         $query->singleDocument = true;
-        $row = $query->processResults(['hits' => ['hits' => [$hit]]])->first();
+        $rows = $query->processResults(['hits' => ['hits' => [$hit]]]);
+        $row = $rows->first();
+        if (($unique || $query->includeIndex) && !$rows->isEmpty()) {
+            if ($rows->count() !== 1 || ($row['_id'] ?? null) !== $hit['_id']) {
+                throw new UnexpectedValueException('Document processResults must preserve the single hit and its _id.');
+            }
+            if ($query->includeIndex && ($row['_index'] ?? null) !== self::hitIndex($hit)) {
+                throw new UnexpectedValueException('Document processResults must preserve _index.');
+            }
+        }
         return $row === null ? null : new Collection($row);
     }
 
@@ -205,7 +262,7 @@ trait ExecutesQueries
         return ($response['found'] ?? null) === false ? null : $response;
     }
 
-    private function searchById(string $id, array $params): ?array
+    private function searchById(string $id, array $params, bool $unique = false): ?array
     {
         if (isset($params['q']) || isset($params['body']['knn']) || isset($params['body']['retriever'])) {
             throw new InvalidArgumentException('find() requires a query that can be constrained by document ID.');
@@ -218,7 +275,30 @@ trait ExecutesQueries
         $params['body']['query'] = ['bool' => $bool];
         unset($params['body']['size']);
         $params['size'] = 1;
-        $hits = $this->searchResponse($this->finalizeParams($params))['hits']['hits'];
+        if ($unique) {
+            // 只取一条正文，使用同一次请求的精确总数判重，避免两次搜索间别名切换。
+            foreach ([$params, $params['body']] as $options) {
+                if (($options['from'] ?? 0) !== 0 || array_intersect(
+                    ['search_after', 'scroll', 'pit', 'slice', 'terminate_after', 'collapse'], array_keys($options),
+                )) {
+                    throw new InvalidArgumentException('findUnique() requires an unpaged, uncollapsed ID search.');
+                }
+            }
+            unset($params['track_total_hits']);
+            $params['body']['track_total_hits'] = true;
+            $params['allow_partial_search_results'] = false;
+        }
+        $response = $this->searchResponse($this->finalizeParams($params));
+        $hits = $response['hits']['hits'];
+        if ($unique) {
+            $total = ResponseGuard::exactTotal($response, 'findUnique()');
+            if ($total > 1) {
+                throw new UnexpectedValueException('findUnique() matched multiple documents. Narrow the index or query scope.');
+            }
+            if (count($hits) !== $total) {
+                throw new UnexpectedValueException('findUnique() hit count does not match the returned documents.');
+            }
+        }
         return $hits[0] ?? null;
     }
 

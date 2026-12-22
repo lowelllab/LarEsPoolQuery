@@ -51,6 +51,12 @@ class QueryBuilderCompatibilityTest extends TestCase
 
             $iterator = new SearchAfterIterator($current);
             $iterator->rewind();
+            $this->assertSame($last->all(), $iterator->current()->all());
+            $iterator->next();
+            $this->assertFalse($iterator->valid());
+
+            $iterator = new SearchAfterIterator((clone $current)->clearSearchAfter());
+            $iterator->rewind();
             $this->assertSame($first->items(), $iterator->current()->all());
             $iterator->next();
             $this->assertSame($last->all(), $iterator->current()->all());

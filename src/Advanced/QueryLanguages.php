@@ -18,6 +18,8 @@ use UnexpectedValueException;
 /** 查询文本由应用提供，外部输入通过 params 传递。 */
 final class QueryLanguages
 {
+    private const EMPTY_PAGE_LIMIT = 32;
+
     public function __construct(
         private readonly EsClientInterface $client,
         private readonly CapabilitiesInterface $capabilities,
@@ -48,9 +50,15 @@ final class QueryLanguages
         $body = self::sqlBody($query, $params, $fetchSize);
         $client = $this->sqlClient();
         $cursor = null;
+        $emptyPages = 0;
         try {
             do {
                 $page = self::sqlPage($client, $body, $cursor);
+                // SQL 可复用游标，空页也可能暂时没有匹配行。按连续无数据的续页次数限制请求。
+                $emptyPages = $page['rows'] === [] ? $emptyPages + 1 : 0;
+                if ($cursor !== null && $emptyPages >= self::EMPTY_PAGE_LIMIT) {
+                    throw new UnexpectedValueException('SQL cursor returned too many consecutive empty pages.');
+                }
                 foreach ($page['rows'] as $row) {
                     yield $row;
                 }

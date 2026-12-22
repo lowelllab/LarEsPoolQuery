@@ -84,7 +84,7 @@ final class PointInTime
                 ResponseGuard::assertComplete($response);
                 $hits = self::validatedHits($response, $body, $strict);
                 if ($strict) {
-                    $remaining ??= ExportGuard::exactTotal($response);
+                    $remaining ??= ResponseGuard::exactTotal($response, 'Strict PIT');
                     if (count($hits) !== min($remaining, $pageSize)) {
                         throw new UnexpectedValueException('Strict PIT page does not match the remaining hit count.');
                     }
@@ -132,6 +132,7 @@ final class PointInTime
         }
         $after = $body['search_after'] ?? null;
         $previous = null;
+        $order = $strict ? self::shardDocOrder($body['sort']) : null;
         foreach ($hits as $hit) {
             $sort = is_array($hit) ? ($hit['sort'] ?? null) : null;
             if (!is_array($sort) || !array_is_list($sort) || count($sort) !== count($body['sort'])
@@ -142,9 +143,48 @@ final class PointInTime
                 throw new UnexpectedValueException('Strict PIT requires a document ID for every hit.');
             }
             SearchAfterPaginator::cursor($sort);
+            if ($order !== null) {
+                self::assertShardDocOrder($sort[0], $previous[0] ?? $after[0] ?? null, $order);
+            }
             $previous = $sort;
         }
         return $hits;
+    }
+
+    /** 只有单独按 _shard_doc 排序时，才可直接比较相邻命中及跨页边界。 */
+    private static function shardDocOrder(array $sort): ?string
+    {
+        if ($sort === ['_shard_doc']) {
+            return 'asc';
+        }
+        if (count($sort) !== 1 || !isset($sort[0]['_shard_doc'])) {
+            return null;
+        }
+        $options = $sort[0]['_shard_doc'];
+        $order = is_string($options) ? $options : (((array) $options)['order'] ?? 'asc');
+        $order = is_string($order) ? strtolower($order) : null;
+        return in_array($order, ['asc', 'desc'], true) ? $order : null;
+    }
+
+    private static function assertShardDocOrder(mixed $value, int|string|null $previous, string $order): void
+    {
+        if (!(is_int($value) && $value >= 0) && !(is_string($value) && preg_match('/^(?:0|[1-9][0-9]*)$/D', $value))) {
+            throw new UnexpectedValueException('Strict PIT requires a non-negative integer _shard_doc.');
+        }
+        if ($previous === null) {
+            return;
+        }
+        // JSON_BIGINT_AS_STRING 可能返回十进制字符串。避免转为浮点后合并相邻的大整数。
+        if (is_int($value) && is_int($previous)) {
+            $comparison = $value <=> $previous;
+        } else {
+            $value = (string) $value;
+            $previous = (string) $previous;
+            $comparison = (strlen($value) <=> strlen($previous)) ?: strcmp($value, $previous);
+        }
+        if ($order === 'asc' ? $comparison <= 0 : $comparison >= 0) {
+            throw new UnexpectedValueException('Strict PIT _shard_doc values are out of order.');
+        }
     }
 
     /** 显式追加唯一的分片内文档序号，业务排序相同时也有稳定游标。 */

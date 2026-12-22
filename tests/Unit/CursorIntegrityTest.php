@@ -96,6 +96,27 @@ final class CursorIntegrityTest extends TestCase
         }
     }
 
+    #[TestWith([1, ['1', '5', '6'], ['5', '6']])]
+    #[TestWith([1, ['1'], []])]
+    #[TestWith([6, ['1', '6'], []])]
+    public function test_resuming_skips_completed_rows_even_after_empty_batches(int $after, array $allowed, array $expected): void
+    {
+        $client = $this->client();
+        $query = $this->esQuery($client, ['max_result_window' => 2])->orderBy('id')->take(2)->searchAfter([$after]);
+        $query->allowed = $allowed;
+        $iterator = new SearchAfterIterator($query);
+        for ($i = 0; $i < 2; ++$i) {
+            $client->calls = [];
+            $rows = [];
+            foreach ($iterator as $page) {
+                array_push($rows, ...$page->pluck('_id')->all());
+            }
+            $this->assertSame($expected, $rows);
+            $this->assertSame([$after], $client->calls[0]['params']['body']['search_after'] ?? null);
+            $this->assertSame(['search'], array_unique(array_column($client->calls, 'method')));
+        }
+    }
+
     public function test_cached_cursor_keeps_visible_sort_and_continues_past_filtered_batches(): void
     {
         $client = $this->client();

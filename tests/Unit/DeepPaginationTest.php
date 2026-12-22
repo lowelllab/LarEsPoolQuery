@@ -413,13 +413,18 @@ final class DeepPaginationTest extends TestCase
         }
     }
 
-    #[TestWith([2])]
-    #[TestWith([5])]
-    public function test_iterator_rewinds_and_does_not_probe_past_the_final_page(int $window): void
+    #[TestWith([2, 0])]
+    #[TestWith([2, 8])]
+    #[TestWith([5, 0])]
+    #[TestWith([5, 8])]
+    public function test_iterator_rewinds_and_does_not_probe_past_the_final_page(int $window, int $start): void
     {
         $client = $this->client();
         $query = $this->esQuery($client, ['max_result_window' => $window])->orderBy('id')->take(2)->withCache();
-        $iterator = new SearchAfterIterator($query->searchAfter([8]));
+        if ($start) {
+            $query->searchAfter([$start]);
+        }
+        $iterator = new SearchAfterIterator($query);
         for ($round = 0; $round < 2; ++$round) {
             $client->calls = [];
             $ids = [];
@@ -427,10 +432,11 @@ final class DeepPaginationTest extends TestCase
                 $this->assertCount(2, $page);
                 array_push($ids, ...$page->pluck('_id')->all());
             }
-            $this->assertSame(array_map('strval', range(1, 16)), $ids);
-            $this->assertCount($window === 2 ? 16 : 8, $client->calls);
+            $this->assertSame(array_map('strval', range($start + 1, 16)), $ids);
+            $this->assertSame($start ? [$start] : null, $client->calls[0]['params']['body']['search_after'] ?? null);
+            $this->assertCount($window === 2 ? count($ids) : intdiv(count($ids), 2), $client->calls);
         }
-        $this->assertSame(['9', '10'], $query->get()->pluck('_id')->all());
+        $this->assertSame($start ? ['9', '10'] : ['1', '2'], $query->get()->pluck('_id')->all());
     }
 
     #[TestWith([null])]

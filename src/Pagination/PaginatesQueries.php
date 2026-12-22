@@ -65,6 +65,9 @@ trait PaginatesQueries
             if ($strict && (($row['_id'] ?? null) !== $hit['_id'] || ($row['_sort'] ?? null) !== $hit['sort'])) {
                 throw new UnexpectedValueException('Strict PIT processResults must preserve _id and _sort.');
             }
+            if ($this->includeIndex && ($row['_index'] ?? null) !== self::hitIndex($hit)) {
+                throw new UnexpectedValueException('PIT processResults must preserve _index.');
+            }
             yield $row;
             if ($limit > 0 && ++$delivered >= $limit) {
                 return;
@@ -249,7 +252,9 @@ trait PaginatesQueries
             }
             $this->cursorPage = $cursor || $this->searchAfter !== null;
             $knownTotal = null;
-            if ($automatic && !$this->cursorPage) {
+            // 仅首页按总数选型。续页的显式 scroll_token 已由 autoPaginate 处理，
+            // 普通页码即使跨过阈值也不能接入其他标签页留下的 Scroll 快照。
+            if ($automatic && $page === 1 && !$this->cursorPage) {
                 $count = $this->preparedParams(true);
                 $total = $this->queryTotal($count);
                 if ($total > 200000) {
@@ -340,7 +345,8 @@ trait PaginatesQueries
                 throw new InvalidArgumentException('cursorPaginate requires an explicit sort.');
             }
             SearchAfterPaginator::assertCollapseSort($params['body']);
-            if (($params['body']['search_after'] ?? null) !== $this->searchAfter || ($params['from'] ?? 0) !== 0
+            if (isset($params['scroll']) || isset($params['search_after'])
+                || ($params['body']['search_after'] ?? null) !== $this->searchAfter || ($params['from'] ?? 0) !== 0
                 || isset($params['body']['from']) || ($params['size'] ?? null) !== $perPage || isset($params['body']['size'])) {
                 throw new InvalidArgumentException('Cannot override search_after, from or size during cursor pagination.');
             }
@@ -363,13 +369,17 @@ trait PaginatesQueries
     public function readIteratorPage(?array $after): SearchAfterPage
     {
         $query = clone $this;
-        if ($after !== null) {
+        if ($after === null) {
+            // 首次读取和 rewind 沿用原边界，保留 skip 与 search_after 的互斥校验。
+            $after = $query->searchAfter;
+        } else {
             $query->skip(0)->searchAfter($after);
         }
         $query->assertResultWindow();
         $params = $query->preparedParams();
         SearchAfterPaginator::assertCollapseSort($params['body']);
-        if (empty($params['body']['sort']) || ($params['body']['search_after'] ?? null) !== $after
+        if (isset($params['scroll']) || isset($params['search_after'])
+            || empty($params['body']['sort']) || ($params['body']['search_after'] ?? null) !== $after
             || ($params['from'] ?? 0) !== $query->offset || ($params['size'] ?? null) !== $query->limit
             || isset($params['body']['from']) || isset($params['body']['size'])) {
             throw new InvalidArgumentException('Invalid search_after iterator sort or window.');
@@ -395,6 +405,7 @@ trait PaginatesQueries
             },
             $this->processResults(...),
             $this->config['cursor_max_requests'],
+            $this->includeIndex,
         );
     }
 
@@ -434,7 +445,7 @@ trait PaginatesQueries
                 $this->logQuery($params);
             }
             return (new ScrollPaginator($this->client, $this->cacheScopeKey()))->fetch(
-                $page, $params, $this->fieldAliases, $storeScrollIdCallback, $this->processResults(...), $context,
+                $page, $params, $this->projectionIdentity(), $storeScrollIdCallback, $this->processResults(...), $context,
             );
         } catch (InvalidArgumentException $e) {
             throw $e;

@@ -31,8 +31,8 @@ class SearchAfterIterator implements Iterator
         if (!$builder->getSort()) {
             throw new InvalidArgumentException('使用 search_after 分页必须先通过 orderBy() 设置排序条件');
         }
-        // 游标和预读行必须来自同一轮读取，避免跨轮拼接不同时间的缓存。
-        $this->builder = (clone $builder)->withCache(false)->clearSearchAfter();
+        // 副本保留初始游标或偏移。每轮遍历都从这个位置开始，预读行不跨轮缓存。
+        $this->builder = (clone $builder)->withCache(false);
         $this->setPageSize($builder->getLimit() ?: min(100, $builder->maxResultWindow()));
         $this->currentPage = new Collection();
     }
@@ -60,8 +60,8 @@ class SearchAfterIterator implements Iterator
     public function rewind(): void
     {
         $this->position = 0;
-        $this->fetchPage(null);
         $this->initialized = true;
+        $this->fetchPage(null);
     }
 
     public function valid(): bool
@@ -76,9 +76,13 @@ class SearchAfterIterator implements Iterator
     {
         try {
             $page = $this->builder->readIteratorPage($cursor);
-        } catch (InvalidArgumentException $error) {
-            throw $error;
         } catch (Throwable $error) {
+            // 失败后不能让 valid() 再次交付上一页或隐式重试。调用方仍可显式 rewind()。
+            $this->currentPage = new Collection();
+            $this->nextCursor = null;
+            if ($error instanceof InvalidArgumentException) {
+                throw $error;
+            }
             throw new RuntimeException('SearchAfterIterator failed: ' . $error->getMessage(), 500, $error);
         }
 

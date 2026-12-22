@@ -80,6 +80,35 @@ final class QueryLanguagesTest extends TestCase
         ], $requests);
     }
 
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function test_sql_empty_page_limit_stops_and_releases_even_a_rotating_cursor(bool $rotate): void
+    {
+        $this->prepareLanguages();
+        $count = 0;
+        $this->client->expects($this->exactly(32))->method('sqlQuery')
+            ->willReturnCallback(static function () use (&$count, $rotate): array {
+                return ['rows' => [], 'cursor' => $rotate ? 'cursor-' . ++$count : 'stuck'];
+            });
+        $this->client->expects($this->once())->method('sqlClearCursor')
+            ->with(['body' => ['cursor' => $rotate ? 'cursor-32' : 'stuck']])
+            ->willThrowException(new RuntimeException('cleanup failed'));
+
+        $this->expectException(UnexpectedValueException::class);
+        $this->expectExceptionMessage('consecutive empty pages');
+        $this->languages->sqlRows('SELECT id FROM books')->current();
+    }
+
+    public function test_sql_rows_reset_the_empty_page_counter_and_an_empty_last_page_needs_no_cleanup(): void
+    {
+        $this->prepareLanguages();
+        $empty = array_fill(0, 31, ['rows' => [], 'cursor' => 'same']);
+        $pages = [...$empty, ['rows' => [[1]], 'cursor' => 'same'], ...$empty, ['rows' => []]];
+        $this->client->expects($this->exactly(count($pages)))->method('sqlQuery')->willReturn(...$pages);
+        $this->client->expects($this->never())->method('sqlClearCursor');
+        $this->assertSame([[1]], iterator_to_array($this->languages->sqlRows('SELECT id FROM books')));
+    }
+
     public function test_abandoning_the_generator_clears_the_latest_cursor_without_reading_ahead(): void
     {
         $this->prepareLanguages();

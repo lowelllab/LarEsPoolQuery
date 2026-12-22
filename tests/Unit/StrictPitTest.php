@@ -192,4 +192,53 @@ final class StrictPitTest extends TestCase
         $this->expectException(UnexpectedValueException::class);
         $rows->next();
     }
+
+    #[TestWith([[], [1, 2], [1, 4]])]
+    #[TestWith([['sort' => '_shard_doc'], [1, 2], [4, 3]])]
+    #[TestWith([['sort' => ['_shard_doc' => 'asc']], [1, 2], ['2', 3]])]
+    #[TestWith([['sort' => [['_shard_doc' => ['order' => 'desc']]]], [5, 4], [6, 3]])]
+    public function test_wrong_shard_doc_order_rejects_the_whole_page_and_closes_the_latest_pit(
+        array $body, array $first, array $second,
+    ): void {
+        $hits = static fn (array $values) => array_map(
+            static fn ($value) => ['_id' => (string) $value, 'sort' => [$value]], $values
+        );
+        $this->expectPages(
+            ['hits' => ['total' => 4, 'hits' => $hits($first)]],
+            ['pit_id' => 'latest', 'hits' => ['hits' => $hits($second)]],
+        );
+        $rows = $this->pit->iterate('items', $body, 2, strict: true);
+        $this->assertSame([$first[0]], $rows->current()['sort']);
+        $rows->next();
+        $this->assertSame([$first[1]], $rows->current()['sort']);
+        $this->expectException(UnexpectedValueException::class);
+        $this->expectExceptionMessage('_shard_doc');
+        $rows->next();
+    }
+
+    #[TestWith([null])]
+    #[TestWith([false])]
+    #[TestWith([-1])]
+    #[TestWith([1.5])]
+    #[TestWith(['2e3'])]
+    public function test_invalid_shard_doc_is_not_a_valid_start_boundary(mixed $value): void
+    {
+        $this->expectPages(['pit_id' => 'latest', 'hits' => [
+            'total' => 1, 'hits' => [['_id' => 'A', 'sort' => [$value]]],
+        ]]);
+        $this->expectException(UnexpectedValueException::class);
+        $this->expectExceptionMessage('_shard_doc');
+        $this->pit->iterate('items', strict: true)->current();
+    }
+
+    #[TestWith([[], [[0], [9], ['10'], ['9223372036854775806'], ['9223372036854775807']]])]
+    #[TestWith([['sort' => ['_shard_doc' => 'desc']], [[11], [10], [9], [0]]])]
+    #[TestWith([['sort' => ['price' => 'desc']], [[9, 5], [1, 1], [null, 2]]])]
+    public function test_shard_doc_comparison_respects_direction_and_is_not_applied_to_business_sorts(
+        array $body, array $values,
+    ): void {
+        $hits = array_map(static fn ($sort) => ['_id' => 'A', 'sort' => $sort], $values);
+        $this->expectPages(['pit_id' => 'latest', 'hits' => ['total' => count($hits), 'hits' => $hits]]);
+        $this->assertSame($hits, iterator_to_array($this->pit->iterate('items', $body, strict: true)));
+    }
 }
