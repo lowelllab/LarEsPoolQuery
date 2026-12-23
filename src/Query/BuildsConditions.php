@@ -204,7 +204,7 @@ trait BuildsConditions
             $this->guardListValue($field, $operator, $value, []);
             return QueryCompiler::condition($field, $operator, $value, []);
         }
-        $this->assertCompatibleMapping($field, $operator);
+        $dynamicChecked = $this->assertCompatibleMapping($field, $operator);
         $rule = $this->getQueryRuleByFieldType($field);
         $this->guardListValue($field, $operator, $value, $rule);
 
@@ -214,6 +214,7 @@ trait BuildsConditions
         $condition = QueryCompiler::condition($field, $operator, $value, $rule);
         // 校验或编译失败没有留下条件，下一次推断仍要检查共享映射版本。
         $this->mappingCheckedForConditions = true;
+        $this->dynamicMappingChecked = $dynamicChecked;
         return $condition;
     }
 

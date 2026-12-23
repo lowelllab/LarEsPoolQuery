@@ -43,7 +43,7 @@ trait OptimizesQueries
     {
         $body = (clone $this)->checkedParams()['body'];
         if ($optimized) {
-            $body = DslOptimizer::optimize($body, $this->config['optimization']);
+            $body = DslOptimizer::optimize($body, $this->config['optimization'], prepared: true);
         }
         return json_encode($body, JSON_THROW_ON_ERROR | ($pretty ? JSON_PRETTY_PRINT : 0));
     }
@@ -55,8 +55,9 @@ trait OptimizesQueries
         $body = (clone $this)->checkedParams()['body'];
         return QueryComplexityAnalyzer::analyze(
             $body,
-            DslOptimizer::optimize($body, $options),
+            DslOptimizer::optimize($body, $options, prepared: true),
             $options['complexity'],
+            prepared: true,
         );
     }
 
@@ -68,11 +69,7 @@ trait OptimizesQueries
         if (isset($params['q'], $params['body']['query'])) {
             throw new InvalidArgumentException('Cannot combine top-level q with body.query. Use a query_string clause in body.query.');
         }
-        foreach (['query', 'post_filter'] as $key) {
-            if (isset($params['body'][$key])) {
-                QueryValidator::assertQueryBooleans($params['body'][$key], $key);
-            }
-        }
+        $params['body'] = QueryValidator::normalizeBody($params['body'], validate: true);
         return SourceProjection::normalize($params, $this->select);
     }
 
@@ -129,11 +126,11 @@ trait OptimizesQueries
     private function finalizeParams(array $params): array
     {
         $options = $this->config['optimization'];
-        $body = DslOptimizer::optimize($params['body'], $options);
+        $body = DslOptimizer::optimize($params['body'], $options, prepared: true);
         $limits = $options['complexity'];
         // 默认无阈值，避免每次查询都多一次遍历和 JSON 编码。
         if (QueryComplexityAnalyzer::hasLimits($limits)) {
-            $stats = QueryComplexityAnalyzer::analyze($body, $body, $limits);
+            $stats = QueryComplexityAnalyzer::analyze($body, $body, $limits, prepared: true);
             $warnings = $stats['warnings'];
             if ($warnings) {
                 $rejected = ($limits['mode'] ?? 'warn') === 'throw';

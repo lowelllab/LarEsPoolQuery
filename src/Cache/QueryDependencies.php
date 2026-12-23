@@ -47,20 +47,29 @@ final class QueryDependencies
         if (isset($params['q']) && ($reason = self::valueBypass($params['q'], true)) !== null) {
             return $reason;
         }
-        foreach ((array) ($body['script_fields'] ?? []) as $field) {
+        $fields = QueryStructure::read($body['script_fields'] ?? []);
+        $sorts = $body['sort'] ?? [];
+        $sorts = is_string($sorts) ? [$sorts] : QueryStructure::read($sorts);
+        if ($fields === null || $sorts === null) {
+            return 'dynamic_query';
+        }
+        foreach ($fields as $field) {
             // 保留普通内联投影。存储脚本内容可能独立变更，不访问脚本参数里的业务数据。
-            $script = ((array) $field)['script'] ?? null;
-            $source = is_string($script) ? $script : ((array) $script)['source'] ?? null;
+            $script = QueryStructure::read($field)['script'] ?? null;
+            $source = is_string($script) ? $script : QueryStructure::read($script)['source'] ?? null;
             if (!is_string($source)
                 || preg_match('/\b(?:now|currentTimeMillis|nanoTime|random\w*|Date)\s*\(/i', $source)) {
                 return 'dynamic_query';
             }
         }
-        foreach ((array) ($body['sort'] ?? []) as $key => $value) {
-            $sort = is_int($key) ? (array) $value : [$key => $value];
+        foreach ($sorts as $key => $value) {
+            $sort = is_int($key) ? (is_string($value) ? [$value => []] : QueryStructure::read($value)) : [$key => $value];
+            if ($sort === null) {
+                return 'dynamic_query';
+            }
             foreach ($sort as $field => $options) {
-                $options = (array) $options;
-                if ($field === '_script' || isset($options['nested']) || isset($options['nested_filter'])) {
+                $options = is_string($options) ? [] : QueryStructure::read($options);
+                if ($options === null || $field === '_script' || isset($options['nested']) || isset($options['nested_filter'])) {
                     return 'dynamic_query';
                 }
                 if ($this->strict && self::valueBypass($options['missing'] ?? null) !== null) {
@@ -108,15 +117,19 @@ final class QueryDependencies
             if (is_scalar($values)) {
                 continue; // boost 和 _name
             }
-            if (is_array($values) && array_is_list($values)) {
-                foreach ($values as $value) {
+            $items = QueryStructure::read($values);
+            if ($items === null) {
+                return 'dynamic_query';
+            }
+            if (!$values instanceof stdClass && array_is_list($items)) {
+                foreach ($items as $value) {
                     if (($reason = self::valueBypass($value)) !== null) {
                         return $reason;
                     }
                 }
                 continue;
             }
-            $index = ((array) $values)['index'] ?? null;
+            $index = $items['index'] ?? null;
             if (!self::singleIndex($index)) {
                 return 'dynamic_index';
             }
@@ -131,10 +144,8 @@ final class QueryDependencies
         if ($query === null) {
             return null;
         }
-        if ($query instanceof stdClass) {
-            $query = (array) $query;
-        }
-        if (!is_array($query) || $depth > 128) {
+        $query = QueryStructure::read($query);
+        if ($query === null || $depth > 128) {
             return 'dynamic_query';
         }
         if (array_is_list($query)) {
@@ -147,9 +158,9 @@ final class QueryDependencies
             return null;
         }
         $type = array_key_first($query);
-        $options = (array) $query[$type];
+        $options = QueryStructure::read($query[$type]);
         // 可遍历 knn.filter，但向量来源可能依赖独立的推理端点，仍需绕过缓存和严格导出。
-        if (count($query) !== 1 || $type === 'script_score' || $type === 'knn') {
+        if ($options === null || count($query) !== 1 || $type === 'script_score' || $type === 'knn') {
             return 'dynamic_query';
         }
         // inner_hits 有独立脚本、排序与字段选项，严格导出不接受未经检查的子请求。
@@ -162,8 +173,9 @@ final class QueryDependencies
         }
         if (in_array($type, ['term', 'match', 'match_phrase', 'match_phrase_prefix', 'match_bool_prefix'], true)) {
             $value = reset($options);
-            if (is_array($value) || $value instanceof stdClass) {
-                $value = ((array) $value)[$type === 'term' ? 'value' : 'query'] ?? null;
+            $operand = QueryStructure::read($value);
+            if ($operand !== null) {
+                $value = $operand[$type === 'term' ? 'value' : 'query'] ?? null;
             }
             return self::valueBypass($value);
         }
@@ -172,7 +184,10 @@ final class QueryDependencies
         }
         if ($type === 'range' || $type === 'distance_feature') {
             foreach ($type === 'range' ? $options : [$options] as $range) {
-                $range = (array) $range;
+                $range = QueryStructure::read($range);
+                if ($range === null) {
+                    return 'dynamic_query';
+                }
                 foreach (['gt', 'gte', 'lt', 'lte', 'from', 'to', 'origin'] as $key) {
                     if (($reason = self::valueBypass($range[$key] ?? null)) !== null) {
                         return $reason;
@@ -200,10 +215,14 @@ final class QueryDependencies
             return 'dynamic_query';
         }
         if ($type === 'function_score') {
-            foreach ([$options, ...(array) ($options['functions'] ?? [])] as $function) {
-                $function = (array) $function;
+            $functions = QueryStructure::read($options['functions'] ?? []);
+            if ($functions === null) {
+                return 'dynamic_query';
+            }
+            foreach ([$options, ...$functions] as $function) {
+                $function = QueryStructure::read($function);
                 // 日期衰减函数省略 origin 时可能隐式使用 now。
-                if (array_intersect_key($function, self::DYNAMIC_SCORE)) {
+                if ($function === null || array_intersect_key($function, self::DYNAMIC_SCORE)) {
                     return 'dynamic_query';
                 }
                 $reason = $this->query($function['filter'] ?? null, $depth + 1);

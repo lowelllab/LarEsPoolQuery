@@ -144,6 +144,34 @@ final class CacheVisibilityTest extends TestCase
         $this->assertSame(array_fill(0, 8, 'relative_time'), array_column($cache, 'reason'));
     }
 
+    public function test_lookup_in_a_collection_post_filter_invalidates_cached_rows_and_totals(): void
+    {
+        $rules = $this->index . '_rules';
+        $this->createIndex($rules);
+        $this->docs->index($rules, 1, ['allowed' => [1]]);
+        $this->docs->index($this->index, 1, ['num' => 1]);
+        $this->docs->index($this->index, 2, ['num' => 2]);
+        $query = new class($this->client, $this->index, ['cache_enabled' => true]) extends QueryBuilder {
+            protected function buildParams(bool $count = false): array
+            {
+                $params = parent::buildParams($count);
+                $params['body']['post_filter'] = ['constant_score' => collect([
+                    'filter' => (object) ['terms' => collect(['num' => (object) [
+                        'index' => $params['index'] . '_rules', 'id' => '1', 'path' => 'allowed',
+                    ]])],
+                ])];
+                return $params;
+            }
+        };
+        $query->orderBy('num')->cacheFullResult()->take(10);
+        $this->assertWindows($query, [1]);
+        $this->events = [];
+        $this->assertWindows($query, [1]);
+        $this->assertSame(['hit', 'hit', 'hit', 'hit'], array_column($this->events, 'outcome'));
+        $this->docs->update($rules, 1, ['allowed' => [1, 2]]);
+        $this->assertWindows($query, [1, 2]);
+    }
+
     public function test_unavailable_cache_does_not_replay_a_write_or_revive_old_results_on_recovery(): void
     {
         $store = new class extends ArrayStore {

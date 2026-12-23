@@ -33,8 +33,14 @@ final class MetadataCache
      * 读取和写入时采用较短的 TTL，命中仅改变顺序。闭包只在调用期间使用，不能通过弱引用表持有客户端。
      * @return array{value:array, expires:float}
      */
-    public function remember(string $key, int $capacity, int $ttl, Closure $load, array|int|null $generation = null): array
-    {
+    public function remember(
+        string $key,
+        int $capacity,
+        int $ttl,
+        Closure $load,
+        array|int|null $generation = null,
+        ?Closure $accept = null,
+    ): array {
         if ($capacity < 0 || $ttl < 0) {
             throw new InvalidArgumentException('Metadata cache capacity and TTL must be non-negative.');
         }
@@ -53,7 +59,7 @@ final class MetadataCache
         unset($this->entries[$key]);
         if ($entry !== null && $entry['value'] !== null) {
             $expires = min($entry['expires'], $entry['started'] + $ttl);
-            if ($entry['generation'] !== $generation) {
+            if ($entry['generation'] !== $generation || ($accept !== null && !$accept($entry['value']))) {
                 ++$this->invalidations;
             } elseif ($now >= $expires) {
                 ++$this->expirations;
@@ -82,7 +88,8 @@ final class MetadataCache
         $latest = $this->entries[$key] ?? null;
         if (($latest['ticket'] ?? null) === $ticket) {
             $this->entries[$key]['value'] = $value;
-        } elseif ($latest !== null && $latest['value'] !== null && $latest['generation'] === $generation) {
+        } elseif ($latest !== null && $latest['value'] !== null && $latest['generation'] === $generation
+            && ($accept === null || $accept($latest['value']))) {
             return ['value' => $latest['value'], 'expires' => min($latest['expires'], $latest['started'] + $ttl)];
         }
         return compact('value', 'expires');

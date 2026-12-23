@@ -28,6 +28,8 @@ trait FieldMapping
     private array $mappingSources = [];
     /** @var array<string, array{type?:true, keyword?:true}> 仅记录影响字段推断的差异。 */
     private array $mappingConflicts = [];
+    /** @var array<string, int> 仅部分物理索引已映射的字段，后续写入可能引入冲突。 */
+    private array $partialMappingFields = [];
 
     /** @var WeakMap<EsClientInterface, MetadataCache>|null */
     protected static $mappingCache = null;
@@ -38,6 +40,7 @@ trait FieldMapping
     /** @var array{int,int}|null 仅供解析本次查询中其他目标的临时副本消费一次。 */
     private ?array $dependencyGeneration = null;
     private bool $mappingCheckedForConditions = false;
+    private bool $dynamicMappingChecked = false;
     private float $mappingExpires = INF;
     /** 自动加载未成功时保留重试标志，与主动跳过引导、手动映射区分。 */
     private bool $mappingRetryPending = false;
@@ -110,6 +113,38 @@ trait FieldMapping
             && $generation === $this->mappingGeneration) {
             return;
         }
+        $this->loadAutomaticMapping($revision, $generation, $reusable);
+    }
+
+    /**
+     * 普通更新只轮换物理索引的结果版本。仅在推断缺失或部分映射的字段时检查这些版本，
+     * 同一查询的所有字段共享一次检查。必须先取版本再取 Mapping，防止将旧响应标为新版本。
+     */
+    private function checkDynamicMapping(string $field): bool
+    {
+        if ($this->dynamicMappingChecked || $this->hasManualMapping() || !isset($this->mappingGeneration[1])
+            || (!isset($this->partialMappingFields[$field])
+                && self::findMappedField($this->esFieldMapping, explode('.', $field)) !== null)) {
+            return $this->dynamicMappingChecked;
+        }
+        $revision = self::$mappingRevision;
+        $cache = ClientCache::resolve($this->client);
+        $versions = null;
+        if ($cache !== null) {
+            try {
+                $sources = $this->mappingSources ?: [$this->index];
+                $versions = QueryCacheManager::versions(array_map(QueryCacheManager::indexKey(...), $sources), $cache);
+            } catch (CacheUnavailable) {
+                // 无法确认写入版本时，直读 ES，不覆盖可供其他请求复用的映射。
+            }
+        }
+        $this->loadAutomaticMapping($revision, $this->mappingGeneration, $versions !== null, $versions);
+        return true;
+    }
+
+    private function loadAutomaticMapping(int $revision, ?array $generation, bool $reusable, ?array $versions = null): void
+    {
+        $this->dynamicMappingChecked = false;
         try {
             if ($reusable && $revision === self::$mappingRevision) {
                 self::$mappingCache ??= new WeakMap();
@@ -118,14 +153,16 @@ trait FieldMapping
                     $this->cacheScopeKey() . ':' . $this->index,
                     $this->config['mapping_cache_max_entries'],
                     $this->config['mapping_cache_ttl'],
-                    $this->fetchMapping(...),
+                    fn () => $this->fetchMapping() + ['write_versions' => $versions],
                     $generation,
+                    $versions === null ? null : static fn (array $entry) => $entry['write_versions'] === $versions,
                 );
                 $entry = $result['value'];
                 $this->esFieldMapping = $entry['mappings'];
                 $this->fieldAnalyzers = $entry['analyzers'];
                 $this->mappingSources = $entry['sources'];
                 $this->mappingConflicts = $entry['conflicts'];
+                $this->partialMappingFields = $entry['partial'];
                 $this->mappingExpires = $result['expires'];
             } else {
                 $this->fetchMapping();
@@ -153,6 +190,7 @@ trait FieldMapping
             'analyzers' => $this->fieldAnalyzers,
             'sources' => $this->mappingSources,
             'conflicts' => $this->mappingConflicts,
+            'partial' => $this->partialMappingFields,
         ];
     }
 
@@ -182,6 +220,7 @@ trait FieldMapping
     private function copyFieldMappingFrom(self $source): void
     {
         $this->mappingCheckedForConditions = $source->mappingCheckedForConditions;
+        $this->dynamicMappingChecked = $source->dynamicMappingChecked;
         $this->mappingGeneration = $source->mappingGeneration;
         $this->mappingExpires = $source->mappingExpires;
         $this->loadedMappingRevision = $source->loadedMappingRevision;
@@ -190,12 +229,14 @@ trait FieldMapping
         $this->fieldAnalyzers = $source->fieldAnalyzers;
         $this->mappingSources = $source->mappingSources;
         $this->mappingConflicts = $source->mappingConflicts;
+        $this->partialMappingFields = $source->partialMappingFields;
     }
 
     /** 闭包和批量条件成功后复用本次推断的映射，避免后续条件重复加载或混用不同代次。 */
     private function acceptConditionMapping(self $query): void
     {
-        if ((!$this->mappingCheckedForConditions || $this->loadedMappingRevision !== $query->loadedMappingRevision)
+        if ((!$this->mappingCheckedForConditions || (!$this->dynamicMappingChecked && $query->dynamicMappingChecked)
+                || $this->loadedMappingRevision !== $query->loadedMappingRevision)
             && $query->mappingCheckedForConditions && !$query->hasManualMapping() && !$this->hasManualMapping()
             && $this->index === $query->index && $this->client === $query->client) {
             $this->copyFieldMappingFrom($query);
@@ -205,6 +246,7 @@ trait FieldMapping
     private function resetFieldMapping(): void
     {
         $this->mappingCheckedForConditions = false;
+        $this->dynamicMappingChecked = false;
         $this->mappingExpires = INF;
         $this->mappingGeneration = null;
         $this->loadedMappingRevision = null;
@@ -213,6 +255,7 @@ trait FieldMapping
         $this->fieldAnalyzers = [];
         $this->mappingSources = [];
         $this->mappingConflicts = [];
+        $this->partialMappingFields = [];
     }
 
     /** 索引/别名变更后重新加载 mapping，避免沿用上一个索引的字段类型与分析器。 */
@@ -528,6 +571,15 @@ trait FieldMapping
         ksort($mapping, SORT_STRING);
         $this->mappingSources = array_values(array_diff(array_map('strval', array_keys($mapping)), [$this->index]));
         $this->mappingConflicts = [];
+        $this->partialMappingFields = [];
+        if (count($mapping) > 1) {
+            $counts = [];
+            foreach ($mapping as $index) {
+                self::countMappedPaths($index['mappings']['properties'] ?? [], $counts);
+            }
+            $total = count($mapping);
+            $this->partialMappingFields = array_filter($counts, static fn (int $count) => $count < $total);
+        }
         $first = array_shift($mapping);
         $this->esFieldMapping = $first['mappings'] ?? [];
         foreach ($mapping as $index) {
@@ -538,6 +590,19 @@ trait FieldMapping
         $this->flattenFieldMapping('', $this->esFieldMapping['properties'] ?? []);
         $this->mappingRetryPending = false;
         return $this;
+    }
+
+    private static function countMappedPaths(array $fields, array &$counts, string $prefix = ''): void
+    {
+        foreach ($fields as $name => $definition) {
+            $path = $prefix . $name;
+            $counts[$path] = ($counts[$path] ?? 0) + 1;
+            foreach (['properties', 'fields'] as $key) {
+                if (isset($definition[$key])) {
+                    self::countMappedPaths($definition[$key], $counts, $path . '.');
+                }
+            }
+        }
     }
 
     /** 某索引未映射该字段时，按其余索引的定义推断。分析器由 ES 按索引选择。 */
@@ -576,12 +641,13 @@ trait FieldMapping
     }
 
     /** 只阻止无法唯一推断的操作，显式 term / match 和其他无关字段仍可使用。 */
-    private function assertCompatibleMapping(string $field, string $operator): void
+    private function assertCompatibleMapping(string $field, string $operator): bool
     {
         $this->refreshInvalidatedMapping();
+        $checked = $this->checkDynamicMapping($field);
         $conflict = $this->mappingConflicts[$field] ?? null;
         if ($conflict === null) {
-            return;
+            return $checked;
         }
         $ambiguous = match ($operator) {
             '=', '!=', '<>', 'match_phrase' => isset($conflict['type']),
@@ -594,6 +660,7 @@ trait FieldMapping
                 $field
             ));
         }
+        return $checked;
     }
 
     /**

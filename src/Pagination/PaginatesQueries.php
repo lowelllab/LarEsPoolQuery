@@ -445,7 +445,7 @@ trait PaginatesQueries
                 $this->logQuery($params);
             }
             return (new ScrollPaginator($this->client, $this->cacheScopeKey()))->fetch(
-                $page, $params, $this->projectionIdentity(), $storeScrollIdCallback, $this->processResults(...), $context,
+                $page, $params, $this->projectionIdentity($params), $storeScrollIdCallback, $this->processResults(...), $context,
             );
         } catch (InvalidArgumentException $e) {
             throw $e;

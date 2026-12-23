@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Lowell\EsQueryBuilder\Query\Optimization;
 
 use InvalidArgumentException;
+use Lowell\EsQueryBuilder\Query\QueryValidator;
 use Lowell\EsQueryBuilder\Support\QueryStructure;
 use stdClass;
 
@@ -30,9 +31,14 @@ final class QueryComplexityAnalyzer
      * 顶层计数属于优化后的查询。字节数包含完整请求体，计数仅含 query 与 post_filter。
      * 只返回超限信息，由调用方按 mode 决定告警或拒绝执行，便于超限后仍可查看统计。
      */
-    public static function analyze(array $body, array $optimized, array $limits = []): array
+    public static function analyze(array $body, array $optimized, array $limits = [], bool $prepared = false): array
     {
         $thresholds = self::thresholds($limits);
+        if (!$prepared) {
+            // Collection 内部可能直接调用子对象的 jsonSerialize，先限制结构深度，再让 JSON 编码器处理值。
+            $body = QueryValidator::normalizeBody($body, validate: false);
+            $optimized = QueryValidator::normalizeBody($optimized, validate: false);
+        }
         // 先编码，再遍历。无效 UTF-8、过深或循环引用的输入应直接抛出 JsonException。
         $bytes = strlen(json_encode($body, JSON_THROW_ON_ERROR));
         $same = $body === $optimized;
@@ -102,10 +108,8 @@ final class QueryComplexityAnalyzer
     /** 列表和单个查询简写具有相同深度，未知查询作为一个叶子处理，避免将业务字段识别成子查询。 */
     private static function visit(mixed $query, int $depth, array &$stats): void
     {
-        if ($query instanceof stdClass) {
-            $query = (array) $query;
-        }
-        if (!is_array($query) || !$query) {
+        $query = QueryStructure::read($query);
+        if (!$query) {
             return;
         }
         if (array_is_list($query)) {
@@ -116,7 +120,7 @@ final class QueryComplexityAnalyzer
         }
 
         $type = array_key_first($query);
-        $options = (array) $query[$type];
+        $options = QueryStructure::read($query[$type]) ?? [];
         $stats['max_depth'] = max($stats['max_depth'], $depth);
         if (in_array($type, ['bool', 'nested', 'term', 'terms'], true)) {
             ++$stats[$type . '_count'];
@@ -130,14 +134,15 @@ final class QueryComplexityAnalyzer
             self::visit($options[$key] ?? null, $depth + 1, $stats);
         }
         if ($type === 'function_score') {
-            foreach ((array) ($options['functions'] ?? []) as $function) {
-                self::visit(((array) $function)['filter'] ?? null, $depth + 1, $stats);
+            foreach (QueryStructure::read($options['functions'] ?? []) ?? [] as $function) {
+                self::visit(QueryStructure::read($function)['filter'] ?? null, $depth + 1, $stats);
             }
         } elseif ($type === 'terms') {
             // 只计算显式列表长度。lookup 指向其他文档，不能将其选项数量算作候选值数。
             foreach ($options as $values) {
-                if (is_array($values) && array_is_list($values)) {
-                    $length = count($values);
+                $items = QueryStructure::read($values);
+                if ($items !== null && !$values instanceof stdClass && array_is_list($items)) {
+                    $length = count($items);
                     $stats['terms_values'] += $length;
                     $stats['max_terms_values'] = max($stats['max_terms_values'], $length);
                 }

@@ -279,7 +279,7 @@ trait CachesQueries
             'index' => $this->index,
             'index_cache_version' => $this->indexCacheVersion(),
             'version' => $this->version,
-            'aliases' => $this->projectionIdentity(),
+            'aliases' => $this->projectionIdentity($requests['search']),
         ] + $requests;
         // 避免更严格的策略读入其他进程写入的大条目。未配置限制时沿用原键。
         if ($this->config['cache_max_rows'] !== null || $this->config['cache_max_bytes'] !== null) {

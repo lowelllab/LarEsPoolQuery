@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace Lowell\EsQueryBuilder\Query\Optimization;
 
+use Lowell\EsQueryBuilder\Query\QueryValidator;
+
 /** @internal 仅沿已知查询边界处理副本，字段值、脚本和聚合中的同名键均不参与改写。 */
 final class DslOptimizer
 {
@@ -18,10 +20,13 @@ final class DslOptimizer
     ) {
     }
 
-    public static function optimize(array $body, array $options = []): array
+    public static function optimize(array $body, array $options = [], bool $prepared = false): array
     {
         if (!filter_var($options['enabled'] ?? true, FILTER_VALIDATE_BOOLEAN)) {
             return $body;
+        }
+        if (!$prepared) {
+            $body = QueryValidator::normalizeBody($body, validate: false);
         }
 
         $optimizer = new self(

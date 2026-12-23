@@ -2,6 +2,9 @@
 
 namespace Lowell\EsQueryBuilder\Query;
 
+use Illuminate\Contracts\Support\Arrayable;
+use Illuminate\Contracts\Support\Jsonable;
+use Illuminate\Support\Collection;
 use InvalidArgumentException;
 use Lowell\EsQueryBuilder\Support\QueryStructure;
 
@@ -11,40 +14,137 @@ final class QueryValidator
     /** 校验扩展点返回的查询，仅进入明确的子查询位置，不把字段值或脚本参数当作 DSL。 */
     public static function assertQueryBooleans(mixed $query, string $context, int $depth = 0): void
     {
-        if ($query instanceof \stdClass) {
-            $query = (array) $query;
+        self::normalizeQuery($query, $context, $depth);
+    }
+
+    /** 单独分析和优化原生请求时仅固定结构，构建器还要在改写之前检查 bool 语义。 */
+    public static function normalizeBody(array $body, bool $validate): array
+    {
+        $changes = [];
+        foreach (['query', 'post_filter'] as $key) {
+            if (isset($body[$key])) {
+                $query = self::normalizeQuery($body[$key], $validate ? $key : null);
+                if ($query !== $body[$key]) {
+                    $changes[$key] = $query;
+                }
+            }
+        }
+        return $changes ? array_replace($body, $changes) : $body;
+    }
+
+    /** 在同一次校验中固定结构容器。优化器、缓存与客户端共用这份结果，仅复制发生变化的分支。 */
+    private static function normalizeQuery(mixed $query, ?string $context, int $depth = 0): mixed
+    {
+        if (is_object($query)) {
+            $query = self::container($query, $context);
         }
         if (!is_array($query) || !$query) {
-            return;
+            return $query;
         }
         if ($depth > 512) {
-            throw new InvalidArgumentException("Query nesting exceeds the supported depth in {$context}.");
+            throw new InvalidArgumentException('Query nesting exceeds the supported depth in ' . ($context ?? 'DSL') . '.');
         }
         if (array_is_list($query)) {
-            foreach ($query as $clause) {
-                self::assertQueryBooleans($clause, $context, $depth + 1);
+            $changes = [];
+            foreach ($query as $i => $clause) {
+                $child = self::normalizeQuery($clause, $context, $depth + 1);
+                if ($child !== $clause) {
+                    $changes[$i] = $child;
+                }
             }
-            return;
+            return $changes ? array_replace($query, $changes) : $query;
         }
         $type = array_key_first($query);
         $children = QueryStructure::childKeys($type);
-        if (!$children) {
-            return;
+        $options = $query[$type];
+        if (is_object($options)) {
+            $options = self::container($options, $context, required: $children || $type === 'terms');
+        } elseif (!$children && $type !== 'terms' && $type !== 'range') {
+            return $query;
         }
-        $options = (array) $query[$type];
-        if ($type === 'bool') {
-            self::assertShouldSemanticsAreExplicit($options, $context);
+        if (!is_array($options)) {
+            return $query;
+        }
+        if ($type === 'terms' || $type === 'range') {
+            // 只展开候选列表、lookup 和范围的外层容器，不向字段值递归。
+            $changes = [];
+            foreach ($options as $field => $value) {
+                if (is_object($value)) {
+                    $changes[$field] = self::container($value, $context, required: $type === 'terms');
+                }
+            }
+            if ($changes) {
+                $options = array_replace($options, $changes);
+            }
         }
         foreach ($children as $key) {
-            if (!empty($options[$key])) {
-                self::assertQueryBooleans($options[$key], $context, $depth + 1);
+            if (isset($options[$key])) {
+                $child = self::normalizeQuery($options[$key], $context, $depth + 1);
+                if ($child !== $options[$key]) {
+                    $options = array_replace($options, [$key => $child]);
+                }
             }
         }
-        if ($type === 'function_score') {
-            foreach ((array) ($options['functions'] ?? []) as $function) {
-                self::assertQueryBooleans(((array) $function)['filter'] ?? null, $context, $depth + 1);
+        if ($type === 'bool' && $context !== null) {
+            self::assertShouldSemanticsAreExplicit($options, $context);
+        } elseif ($type === 'function_score' && isset($options['functions'])) {
+            $functions = self::normalizeFunctions($options['functions'], $context, $depth);
+            if ($functions !== $options['functions']) {
+                $options = array_replace($options, ['functions' => $functions]);
             }
         }
+        return $options !== $query[$type] ? array_replace($query, [$type => $options]) : $query;
+    }
+
+    private static function normalizeFunctions(mixed $functions, ?string $context, int $depth): mixed
+    {
+        $functions = self::container($functions, $context);
+        if (!is_array($functions)) {
+            return $functions;
+        }
+        $changes = [];
+        foreach ($functions as $i => $entry) {
+            $function = self::container($entry, $context);
+            if (is_array($function) && isset($function['filter'])) {
+                $filter = self::normalizeQuery($function['filter'], $context, $depth + 1);
+                if ($filter !== $function['filter']) {
+                    $function = array_replace($function, ['filter' => $filter]);
+                }
+            }
+            if ($function !== $entry) {
+                $changes[$i] = $function;
+            }
+        }
+        return $changes ? array_replace($functions, $changes) : $functions;
+    }
+
+    private static function container(mixed $value, ?string $context, bool $required = true): mixed
+    {
+        if (!is_object($value)) {
+            return $value;
+        }
+        $items = QueryStructure::read($value);
+        if ($items === null) {
+            if (!$required) {
+                return $value; // 无法检查的叶子选项保留给 SDK，缓存层保守绕过。
+            }
+            $context ??= 'DSL';
+            throw new InvalidArgumentException("Unsupported query container in {$context}.");
+        }
+        // {} 和带连续数字属性的对象仍须编码成对象。
+        if ($value instanceof \stdClass && array_is_list($items)) {
+            return $value;
+        }
+        if ($value instanceof Collection) {
+            // Laravel 对直接成员有额外转换规则，不能在展开时悄悄改变其 JSON。
+            foreach ($items as $item) {
+                if ($item === $value || (($item instanceof Arrayable || $item instanceof Jsonable) && !$item instanceof \JsonSerializable)) {
+                    $context ??= 'DSL';
+                    throw new InvalidArgumentException("Unsupported Collection item in {$context}.");
+                }
+            }
+        }
+        return $items;
     }
 
     /**
@@ -269,13 +369,12 @@ final class QueryValidator
                 sprintf('dis_max on field "%s" requires an array of query options.', $field)
             );
         }
-        if (!is_array($value['queries'] ?? null) || !$value['queries'] || !array_is_list($value['queries'])) {
+        $queries = self::container($value['queries'] ?? null, 'dis_max');
+        if (!is_array($queries) || !$queries || !array_is_list($queries)) {
             throw new InvalidArgumentException('dis_max requires a non-empty list of queries.');
         }
-        foreach ($value['queries'] as $query) {
-            if ($query instanceof \stdClass) {
-                $query = (array) $query;
-            }
+        foreach ($queries as $query) {
+            $query = QueryStructure::read($query);
             if (!is_array($query) || array_is_list($query)) {
                 throw new InvalidArgumentException('dis_max requires query objects.');
             }

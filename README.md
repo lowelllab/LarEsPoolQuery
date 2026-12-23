@@ -227,6 +227,7 @@ $page = $products->paginate(20, 1);
 - `distinct('group')->count()` 和折叠分页在同一请求中用 [cardinality](https://www.elastic.co/docs/reference/aggregations/search-aggregations-metrics-cardinality-aggregation) 估算有值的组数，用 `missing` 检查缺失组。只要有文档没有该字段的索引值，就额外计一组，真实值 `0` 不会与之合并。高基数的 `total()` 仍是估算。页码分页在可读窗口内预读一条判断下一页，请跟随 `nextPageUrl()`。使用 [分组游标](https://www.elastic.co/docs/reference/elasticsearch/rest-apis/collapse-search-results#collapsing-with-search-after) 时，只能按折叠字段本身排序，不能追加第二个排序字段。
 - 聚合统计完整匹配范围，忽略分页、排序、字段投影、脚本返回字段和折叠。子类 `buildParams()` 注入的路由和查询条件仍然生效。对于 `post_filter`，普通计数使用 `size=0` 和 `track_total_hits=true` 的搜索，指标和去重计数则将它作为外层过滤条件，保留原有 should 分组。当 `post_filter` 与外层 `q`、顶层 `knn` 或 `retriever` 同时出现且无法安全限定聚合范围时会拒绝执行。
 - `addScriptField()` 的返回值放入 `_fields`，保留 ES 的多值数组。只提取构建器声明的脚本字段。脚本可以和文档字段同名，若投影结果本身占用了 `_fields`，将抛出 `UnexpectedValueException` 以免覆盖。需要同时读取原文档字段时请显式 `select()`，单独请求脚本字段时 ES 可能不返回 `_source`。
+- 若子类通过 `buildParams()` 为所有请求追加同一脚本，只有显式声明该字段的查询才能看到它。普通查询、分页、全集切片和默认 Scroll 会话按显式声明的字段名集合隔离，即使最终发给 ES 的请求完全相同。升级时涉及额外返回字段的旧缓存会自然过期，这类默认 Scroll 会话需从第一页重新开始。自定义 Scroll 存储回调应自行隔离投影和调用者。
 
 ```php
 $row = (new QueryBuilder($client, 'products'))
@@ -762,10 +763,12 @@ $bulk = new BulkManager($client, visibility: 'searchable');
 #### 查询依赖
 
 - 结果缓存默认关闭。启用后解析最终搜索和计数请求中的 `terms lookup`，一起追踪主索引、外部名单及各自的物理来源。名单可用别名，读取其映射需要元数据权限。无法解析名单、明确使用 `skip_bootstrap` 的 lookup、动态索引、相对时间如 `now-1d/d`、随机评分及无法可靠分析的查询都会绕过结果缓存。该规则也适用于完整结果切片和分页。
+- `whereDisMax()` 和 `buildParams()` 中的 `query`、`post_filter` 可在子查询位置混用数组、普通 `stdClass` 和原生 `Illuminate\Support\Collection`。布尔校验、复杂度统计、优化和依赖解析使用同一份查询结构。例如 `['bool' => collect(['filter' => [$lookup]])]` 中的名单更新也会使旧缓存失效。自定义序列化对象、集合子类等用作查询节点或复合查询选项时，请先转成固定的 JSON 数据结构，否则构建器会拒绝执行。脚本参数和普通字段值不会作为子查询遍历。
 - 每次读取都会重新核对依赖版本，未命中后在锁内复查。原生 Laravel 仓库对单机 Redis 的 PhpRedis、Predis 连接分批使用 `MGET`，每批最多 256 个键。FileStore 合并仓库调用，底层仍逐文件读取。集群连接、带标签的仓库、自定义仓库或存储沿用逐键路径。版本缺失仍需原子初始化或加锁复查，批读异常时绕过结果缓存。
 - 默认允许从已缓存的完整结果切片。调用 `cacheFullResult(false)` 或选择 `cacheStrategy('no_full')` 会同时停用完整结果的读写，仍可命中分页缓存。要关闭本次查询的所有结果缓存，请用 `withCache(false)`。
 - 解析器只能看到请求内容。若相对时间或外部数据依赖隐藏在 ES 端过滤别名、lookup 文档值、脚本或宿主处理器中，请对相关查询使用 `withCache(false)` 或在依赖变更时显式失效。结果缓存不能代替授权校验。
 - 使用相同缓存仓库和前缀的进程可共享映射版本。通过本包修改索引、映射和别名后，其他进程会在新建构建器、空查询首次推断字段或构建缓存快照时重新检查版本。更新已有文档或删除文档时，管理器更新结果版本并清理本进程的映射。
+- 已有文档经 `update()`、同 ID 的 `index()` 或 Bulk 写入新增字段时，读端会在首次推断缺失或仅部分索引已映射的字段时，核对物理来源的写入版本。首次没有可比快照或版本变化时会重新读取 Mapping，版本不可读时直接回源。普通已映射字段不增加这次检查。此机制要求读写双方共享支持锁的缓存仓库（如 Redis 或 FileStore），即使 `withCache(false)` 也生效。已编译的条件保持原样，请用 `newQuery()` 重新构造条件。手动 Mapping 由调用方维护。
 
 - `get()`、`paginate()` 与 `cursorPaginate()` 共用缓存策略。`short` / `hot` 为 60 秒，`medium` 为 300 秒，`long` / `cold` 为 3600 秒。`custom` 使用 `cacheTTL()` 指定的秒数。默认策略下简单查询使用基准 TTL 的 6 倍，复杂查询用基准 TTL。第 9 版结果缓存键包含最终字段投影、有效 TTL 和依赖版本。旧键按原 TTL 过期。
 - 结果缓存只保存数组、标量和 `null`，命中时重建标准集合及分页状态。可以保留 [Laravel 13 的缓存反序列化限制](https://laravel.com/php/docs/13.x/upgrade#cache-serializable_classes-configuration) `cache.serializable_classes=false`。自定义集合子类、含对象、资源或引用的结果会正常返回，但不会写入结果缓存。
@@ -942,7 +945,7 @@ composer test:unit
 # 测试其他集群版本时，在独立测试副本中执行 composer require "elasticsearch/elasticsearch:8.19.*" -W 等
 composer test:integration              # Docker ES @9200
 php scripts/check-redis-concurrency.php # 需 ext-redis、独立测试 Redis、ES_TEST_REDIS_HOST，可指定 ES_TEST_REDIS_PORT
-php scripts/check-write-consistency.php redis # 多进程验证 Bulk 提交后单项 503、别名切换、隐式建索引、Mapping 变更与故障补偿
+php scripts/check-write-consistency.php redis # 多进程验证动态 Mapping、外部名单、脚本投影、Bulk 故障、别名切换与补偿
 php scripts/check-write-consistency.php file  # 使用共享临时目录中的 FileStore 重跑同一组多进程验证
 php scripts/check-nested-scale.php # 10、100、500、1000 个候选，对比展开、自动合并和 whereNestedIn
 php scripts/check-alias-cache.php # 同时验证 Redis、FileStore 的别名依赖、版本逐出、写入和切换

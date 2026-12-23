@@ -28,6 +28,7 @@ require __DIR__ . '/bulk-unknown.php';
 require __DIR__ . '/by-query-switch.php';
 require __DIR__ . '/metadata-switch.php';
 require __DIR__ . '/dependency-switch.php';
+require __DIR__ . '/query-consistency.php';
 
 function verifyWrite(bool $ok, string $message): void
 {
@@ -83,6 +84,13 @@ $job = $dir . '/repair.txt';
 if ($mode !== null) {
     verifyWrite(is_dir($dir), 'Missing test directory.');
     switch ($mode) {
+        case 'dynamic_update':
+        case 'dynamic_index':
+        case 'dynamic_bulk':
+        case 'list-update':
+        case 'query-reader':
+            writeQueryFixtures($client, $prefix, $mode, $hits);
+            break;
         case 'bulk-update':
         case 'bulk-delete':
         case 'bulk-strict-update':
@@ -218,6 +226,7 @@ $check = static function (QueryBuilder $query, array $expected) use (&$hits): vo
 $workers = [];
 $created = [];
 try {
+    checkQueryConsistency($client, $cache, $prefix, $start, $join, $check, $hits);
     checkUnknownBulk($client, $prefix, $start, $join, $check);
     checkByQuerySwitch($client, $prefix, $start, static function () use (&$hits): int {
         return $hits;

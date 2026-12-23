@@ -34,9 +34,19 @@ trait ExecutesQueries
     }
 
     /** 让结果缓存、全集切片和 Scroll 会话使用同一投影标识，保持默认键兼容。 */
-    private function projectionIdentity(): array
+    private function projectionIdentity(array $params): array
     {
-        return $this->includeIndex ? ['aliases' => $this->fieldAliases, 'include_index' => true] : $this->fieldAliases;
+        $projection = $this->includeIndex ? ['aliases' => $this->fieldAliases, 'include_index' => true] : $this->fieldAliases;
+        // 宿主可以改写最终请求，但 documentSource 只公开构建器声明的字段。
+        // 能返回 fields 的请求即使声明为空，也须避开旧版未隔离的缓存和 Scroll 会话。
+        $options = ['script_fields' => true, 'fields' => true, 'docvalue_fields' => true, 'stored_fields' => true];
+        $scripts = $this->dsl['script_fields'] ?? [];
+        if (!$scripts && !array_intersect_key($options, $params['body']) && !array_intersect_key($options, $params)) {
+            return $projection;
+        }
+        $names = array_keys($scripts);
+        sort($names, SORT_STRING);
+        return ['projection' => $projection, 'script_fields' => $names];
     }
 
     protected function buildParams(bool $count = false)

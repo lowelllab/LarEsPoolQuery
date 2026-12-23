@@ -134,6 +134,7 @@ class QueryBuilder
     private function initializeQuery(): void
     {
         $this->mappingCheckedForConditions = false;
+        $this->dynamicMappingChecked = false;
         $this->singleDocument = false;
         $this->includeIndex = false;
         $this->dsl['query'] = ['bool' => ['must' => [], 'should' => [], 'filter' => [], 'must_not' => []]];
