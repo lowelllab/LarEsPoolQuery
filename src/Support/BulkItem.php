@@ -13,8 +13,9 @@ final class BulkItem
     /**
      * 逐项核对动作和结果，只访问请求中的动作行，避免额外复制操作列表或遍历文档内容。
      * @param null|Closure(string): void $onSuccess 通知管理器失效实际写入的索引。
-     * @param null|Closure(int, int): void $onFailure 状态码和本批从零开始的操作下标。
+     * @param null|Closure(int, int, bool): void $onFailure 状态码、本批从零开始的操作下标和超时标志。
      * @param null|Closure(?string): void $onCreation 新文档或可能已建索引的失败项。
+     * @param null|Closure(?string): void $onUnknown 写入效果未知，缺失目标时传 null。
      * @return int 失败项数
      */
     public static function inspect(
@@ -24,6 +25,7 @@ final class BulkItem
         ?Closure $onFailure = null,
         ?Closure $onCreation = null,
         ?WriteEffects $effects = null,
+        ?Closure $onUnknown = null,
     ): int {
         $items = $response['items'] ?? null;
         if (!is_bool($response['errors'] ?? null) || !is_int($response['took'] ?? null)
@@ -47,11 +49,15 @@ final class BulkItem
             $effects?->record($action, $detail, $detail['status']);
             if (self::failed($detail)) {
                 ++$failed;
-                $onFailure?->__invoke($detail['status'], $i);
-                // ES 可能先建索引，再因 Mapping 拒绝文档。删除和版本冲突无需检查。
-                if ($onCreation && $detail['status'] !== 409 && $action !== 'delete') {
-                    $name = $detail['_index'] ?? null;
-                    $onCreation(is_string($name) && $name !== '' ? $name : null);
+                $onFailure?->__invoke($detail['status'], $i, !empty($detail['timed_out']));
+                $name = $detail['_index'] ?? null;
+                $target = is_string($name) && $name !== '' ? $name : null;
+                // 删除也可能已提交，且缓存失效不能取决于是否启用效果统计或自动建索引。
+                if ($onUnknown && !WriteEffects::rejected($detail['status'])) {
+                    $onUnknown($target);
+                } elseif ($onCreation && $detail['status'] !== 409 && $action !== 'delete') {
+                    // ES 可能先建索引，再因 Mapping 拒绝文档。删除和版本冲突无需检查。
+                    $onCreation($target);
                 }
                 continue;
             }
@@ -59,7 +65,10 @@ final class BulkItem
                 throw new UnexpectedValueException("Missing bulk document metadata at offset {$i}.");
             }
             $onSuccess?->__invoke($detail['_index']);
-            if ($onCreation && ($detail['status'] === 201 || ($detail['result'] ?? null) === 'created')) {
+            if ($onUnknown && !WriteEffects::knownResult($action, $detail['result'] ?? null)) {
+                // 2xx 仍计入 succeeded，但不能根据缺失或矛盾的 result 排除别名变更。
+                $onUnknown($detail['_index']);
+            } elseif ($onCreation && ($detail['status'] === 201 || ($detail['result'] ?? null) === 'created')) {
                 $onCreation($detail['_index']);
             }
         }
@@ -92,6 +101,7 @@ final class BulkItem
     public static function failed(array $detail): bool
     {
         // 删除不存在的文档会返回 404，但可能没有 error，顶层 errors 也可能为 false。
-        return isset($detail['error']) || $detail['status'] < 200 || $detail['status'] >= 300;
+        return isset($detail['error']) || !empty($detail['timed_out'])
+            || $detail['status'] < 200 || $detail['status'] >= 300;
     }
 }

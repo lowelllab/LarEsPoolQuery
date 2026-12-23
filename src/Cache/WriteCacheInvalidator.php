@@ -106,7 +106,8 @@ final class WriteCacheInvalidator
     }
 
     /**
-     * 新文档可能触发自动建索引。每批一次解析实际索引，包含管道改写的目标和模板添加的别名。
+     * 新文档可能触发自动建索引，未确认的 Bulk 项也可能已写入。每批一次解析实际索引，
+     * 包含管道改写的目标和模板添加的别名。无法确认物理目标时同步轮换共享版本。
      * @param list<string> $targets
      * @param list<string> $physical
      */

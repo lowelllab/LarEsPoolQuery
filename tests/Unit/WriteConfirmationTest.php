@@ -99,8 +99,8 @@ final class WriteConfirmationTest extends TestCase
         };
         $manager = new BulkManager(new $adapter($sdk, $monitor));
         $detail = ['status' => 200, '_index' => 'private-index', '_id' => 'private-id'];
-        $index = ['index' => $detail];
-        $delete = ['delete' => $detail];
+        $index = ['index' => $detail + ['result' => 'updated']];
+        $delete = ['delete' => $detail + ['result' => 'deleted']];
         foreach ([[$index], [$index, $delete, $delete], [$delete, $index], [$index, $delete]] as $i => $items) {
             $sdk->items = $items;
             try {

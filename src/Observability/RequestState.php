@@ -38,7 +38,18 @@ final class RequestState
         // 元数据响应以索引名称为键。名为 error 或 timed_out 的合法索引不代表请求失败。
         $keyedByIndex = in_array($operation, ['getIndex', 'getSettings', 'getMapping', 'getAlias'], true);
         $body = is_array($response) && !$keyedByIndex ? $response : [];
-        $bulk = $operation === 'bulk' && $error === null ? self::bulkMetrics($body, $bulkBody) : [];
+        $failedShards = is_int($body['_shards']['failed'] ?? null) ? $body['_shards']['failed'] : null;
+        $partialShards = false;
+        $bulk = [];
+        if ($operation === 'bulk' && $error === null) {
+            $effects = new WriteEffects();
+            $bulk = self::bulkMetrics($body, $bulkBody, $effects);
+            // 必须先核对完整批次，不能把不完整响应中前几项的数字当成整批指标。
+            if ($bulk !== null) {
+                $failedShards = $effects->reportedShardFailures() ?? $failedShards;
+                $partialShards = $effects->hasPartialShards();
+            }
+        }
         $confirmed = match ($operation) {
             'createIndex', 'deleteIndex', 'putMapping', 'putSettings' =>
                 WriteResponse::acknowledged($body) && WriteResponse::shardsReady($body),
@@ -57,6 +68,15 @@ final class RequestState
         // 外部 SDK 可能不提供 HTTP 状态，此时只判断适配器是否收到了响应。
         $transportOk = $status === null ? $error === null && $response !== null
             : $status >= 200 && $status < 300 && $this->lastFailure === null;
+        $metrics = $bulk ?? [];
+        if ($operation === 'bulk') {
+            $metrics['write_effects'] = $transportOk && !isset($body['error']) ? ($bulk['write_effects'] ?? null) : null;
+        } elseif (in_array($operation, ['index', 'create', 'update', 'delete'], true)) {
+            $metrics['write_effects'] = WriteEffects::document($operation, $body, $status);
+        }
+        // 状态成功只用于原有的逐项计数。缺少可信效果时不能发出写入已确认事件。
+        $unknown = !empty($metrics['write_effects']['unknown']);
+        $mixed = $unknown && (!empty($bulk['write_effects']['applied']) || !empty($bulk['write_effects']['noop']));
         $outcome = 'success';
         $reason = null;
         if ($error !== null) {
@@ -70,21 +90,15 @@ final class RequestState
             $outcome = 'failure';
             $types = $bulk['bulk_failure_types'];
             $reason = count($types) === 1 ? array_key_first($types) : 'partial_response';
-        } elseif (ResponseGuard::isIncomplete($body) || !empty($bulk['bulk_failed'])
+        } elseif (ResponseGuard::isIncomplete($body) || $partialShards || $mixed || !empty($bulk['bulk_failed'])
             || !empty($body['errors']) || !empty($body['failures']) || ($body['shards_acknowledged'] ?? true) === false) {
             $outcome = 'partial';
             $reason = !empty($body['timed_out']) ? 'timeout' : 'partial_response';
-        } elseif ($confirmed === false) {
+        } elseif ($confirmed === false || $unknown || !empty($metrics['write_effects']['failed'])) {
             $outcome = 'failure';
             $reason = 'invalid_response';
         }
 
-        $metrics = $bulk ?? [];
-        if ($operation === 'bulk') {
-            $metrics['write_effects'] = $transportOk && !isset($body['error']) ? ($bulk['write_effects'] ?? null) : null;
-        } elseif (in_array($operation, ['index', 'create', 'update', 'delete'], true)) {
-            $metrics['write_effects'] = WriteEffects::document($operation, $body, $status);
-        }
         return [
             'type' => 'request',
             'operation' => $operation,
@@ -95,7 +109,7 @@ final class RequestState
             'status' => $status,
             'duration_ms' => round($duration * 1000, 3),
             'took_ms' => is_int($body['took'] ?? null) ? $body['took'] : null,
-            'failed_shards' => is_int($body['_shards']['failed'] ?? null) ? $body['_shards']['failed'] : null,
+            'failed_shards' => $failedShards,
             'attempts' => $this->attempts,
             'retries' => max(0, $this->attempts - 1),
             'retry_reason' => $this->retryReason,
@@ -106,15 +120,22 @@ final class RequestState
     }
 
     /** 只聚合当前响应中的固定分类与数量。无法判定时不推测写入结果。 */
-    private static function bulkMetrics(array $body, ?array $requestBody): ?array
+    private static function bulkMetrics(array $body, ?array $requestBody, WriteEffects $effects): ?array
     {
         $types = [];
-        $effects = new WriteEffects();
         try {
-            $failed = BulkItem::inspect($body, $requestBody, onFailure: static function (int $status) use (&$types) {
-                $type = $status >= 400 && $status <= 599 ? FailureClassifier::http($status) : 'invalid_response';
-                $types[$type] = ($types[$type] ?? 0) + 1;
-            }, effects: $effects);
+            $failed = BulkItem::inspect(
+                $body, $requestBody,
+                onFailure: static function (int $status, int $offset, bool $timedOut) use (&$types): void {
+                    $type = match (true) {
+                        $timedOut && !WriteEffects::rejected($status) => 'timeout',
+                        $status >= 400 && $status <= 599 => FailureClassifier::http($status),
+                        default => 'invalid_response',
+                    };
+                    $types[$type] = ($types[$type] ?? 0) + 1;
+                },
+                effects: $effects,
+            );
         } catch (UnexpectedValueException) {
             return null;
         }

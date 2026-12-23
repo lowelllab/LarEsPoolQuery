@@ -20,6 +20,19 @@ final class WriteEffects
         'conflicts' => 0, 'failed' => 0, 'failed_shards' => 0, 'unknown' => 0,
     ];
     private array $noopByAction = ['index' => 0, 'create' => 0, 'update' => 0];
+    private bool $hasShardCount = false;
+    private bool $partialShards = false;
+
+    /** 只认明确的拒绝。超时和 5xx 可能发生在提交之后。 */
+    public static function rejected(int $status): bool
+    {
+        return $status >= 400 && $status < 500 && $status !== 408;
+    }
+
+    public static function knownResult(string $action, mixed $result): bool
+    {
+        return in_array($result, self::RESULTS[$action] ?? [], true);
+    }
 
     public static function document(string $action, array $response, ?int $status = null): array
     {
@@ -31,12 +44,18 @@ final class WriteEffects
 
     public function record(string $action, array $item, ?int $status): void
     {
-        $shards = is_array($item['_shards'] ?? null) ? ($item['_shards']['failed'] ?? null) : null;
-        if (is_int($shards) && $shards > 0) {
-            $this->counts['failed_shards'] += $shards;
+        $shards = $item['_shards'] ?? null;
+        if (is_array($shards)) {
+            $failed = $shards['failed'] ?? null;
+            if (is_int($failed) && $failed >= 0) {
+                $this->hasShardCount = true;
+                $this->counts['failed_shards'] += $failed;
+            }
+            if (($failed ?? 0) !== 0 || !empty($shards['failures'])) {
+                $this->partialShards = true;
+            }
         }
-        // 超时或 5xx 可能发生在提交后。保留原始失败计数，效果只按明确的拒绝记录。
-        if (($status !== null && $status >= 400 && $status < 500 && $status !== 408)
+        if (($status !== null && self::rejected($status))
             || ($status === null && $action === 'delete' && ($item['result'] ?? null) === 'not_found')) {
             ++$this->counts['failed'];
             if ($status === 409) {
@@ -48,7 +67,7 @@ final class WriteEffects
         $result = $item['result'] ?? null;
         if (($status !== null && ($status < 200 || $status >= 300))
             || isset($item['error']) || !empty($item['timed_out'])
-            || !in_array($result, self::RESULTS[$action] ?? [], true)) {
+            || !self::knownResult($action, $result)) {
             ++$this->counts['unknown'];
             return;
         }
@@ -58,11 +77,26 @@ final class WriteEffects
         }
     }
 
+    /** 单次请求事件区分 ES 明确报告了零次失败和完全没有提供分片计数。 */
+    public function reportedShardFailures(): ?int
+    {
+        return $this->hasShardCount ? $this->counts['failed_shards'] : null;
+    }
+
+    public function hasPartialShards(): bool
+    {
+        return $this->partialShards;
+    }
+
     /** 只合并各批的固定计数，不再遍历响应项。 */
     public function merge(array $summary): void
     {
         foreach ($this->counts as $key => $count) {
             $this->counts[$key] = $count + $summary[$key];
+        }
+        // 聚合摘要中的 0 也可能来自未提供分片计数的响应，只有正数能证明部分失败。
+        if ($summary['failed_shards'] > 0) {
+            $this->hasShardCount = $this->partialShards = true;
         }
         foreach ($this->noopByAction as $action => $count) {
             $this->noopByAction[$action] = $count + $summary['noop_by_action'][$action];

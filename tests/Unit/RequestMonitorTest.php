@@ -286,7 +286,7 @@ final class RequestMonitorTest extends TestCase
     {
         $monitor = $this->monitor();
         $missing = ['delete' => ['status' => 404, 'result' => 'not_found', '_id' => 'private-id']];
-        $created = ['index' => ['status' => 201, '_id' => 'private-id', '_index' => 'private-index']];
+        $created = ['index' => ['status' => 201, '_id' => 'private-id', '_index' => 'private-index', 'result' => 'created']];
         $conflict = ['create' => ['status' => 409, 'error' => ['type' => 'private-error']]];
         $invalid = ['update' => ['status' => 200, 'error' => 'private-message']];
         foreach ([

@@ -646,7 +646,8 @@ if ($result['errors']) {
     // items 与输入顺序一致。记录失败项，再决定是否重试。
     foreach ($result['items'] as $item) {
         $detail = reset($item);
-        if (isset($detail['error']) || $detail['status'] >= 300) {
+        if (isset($detail['error']) || !empty($detail['timed_out'])
+            || $detail['status'] < 200 || $detail['status'] >= 300) {
             report(new RuntimeException('Bulk failed for ID ' . ($detail['_id'] ?? '?')));
         }
     }
@@ -657,6 +658,7 @@ if ($result['errors']) {
 
 - 单一操作可用 `indexMany/createMany/updateMany/upsertMany`，每行省略 `action`。`deleteMany` 直接接收 ID 列表。
 - 默认每 500 条提交一次。大批量导入可将生成器传给 `executeBatches`，用 `foreach` 逐批消费结果，开始迭代才会发送请求。逐项失败会继续下一批，参数或传输异常中断执行，已成功的写入不会回滚。
+- **每条文档入批时固定内容。** 生成器可以在下一次迭代中修改同一个对象或引用变量。默认模式保留数组正文，普通值数组由 PHP 写时复制，含引用或对象的正文按当时的 JSON 值保存。自定义客户端收到的嵌套对象可能是 `stdClass`，不应依赖原对象类型。每个字段位置的 `JsonSerializable` 在入批时执行一次。
 
 **限制请求体大小并核对写入效果。** 以下示例将每批限制为 500 项和 5 MiB，两个上限同时生效。选项仅由管理器消费。
 
@@ -682,11 +684,11 @@ foreach ($bulk->executeBatches($alias, $operations, $options, chunkSize: 500) as
 |---|---|
 | `created`、`updated`、`deleted`、`applied` | 前三项分别统计创建、更新和删除，三者之和为 `applied`。同一 ID 多次生效会多次计数 |
 | `noop`、`noop_by_action` | 无变更总数及按 ES 动作拆分的 `index`、`create`、`update` 次数。管道丢弃可产生前两种，原值更新可产生最后一种。`upsert` 归入 `update`。不能据此判断文档是否存在 |
-| `failed`、`conflicts` | 明确失败及其中的 409 冲突。原始 Bulk 的 `failed` 和 `failed_offsets` 仍按逐项错误及 HTTP 状态统计 |
+| `failed`、`conflicts` | 明确失败及其中的 409 冲突。Bulk 外层 `failed` 和 `failed_offsets` 按逐项错误、非 2xx 状态或显式 `timed_out=true` 统计 |
 | `unknown` | 超时、5xx、成功项缺少可信 `result` 等无法确定效果的操作，应先对账 |
 | `failed_shards` | 响应明确报告的失败分片次数，可能与已生效操作同时出现 |
 
-在结构完整的批次中，`applied + noop + failed + unknown` 等于操作数。若统计新增文档动作，请看 `created`。原有 `succeeded` 包括已确认的 `noop`。
+在结构完整的批次中，`applied + noop + failed + unknown` 等于操作数。统计新增文档动作请看 `created`。`succeeded` 包括 `noop`，也包括状态为 2xx、无错误和超时但缺少可信 `result` 的项。后者计入 `write_effects.unknown`。单项 408、5xx 或显式超时可能发生在 ES 提交之后，管理器不会自动重放。若响应顶层报告 `timed_out=true` 或 `error`，管理器会使相关缓存失效，抛出 `UnexpectedValueException` 并停止后续批次。
 
 **分批导入时固定物理索引。** `require_alias=true` 要求每个请求都写入别名。若两个请求之间切换别名，它们仍可能写入不同索引。全量重建时建议先创建唯一命名的物理索引，将同一个物理名传给所有工作进程。
 
@@ -772,7 +774,8 @@ $bulk = new BulkManager($client, visibility: 'searchable');
 - 单独淘汰索引版本键后，首次读取或失效都会生成新的随机版本。Redis 通过 Lua 原子初始化和递增，其他支持锁的存储在锁内复查版本。结果缓存取得锁后复查，等待耗尽时直接查 ES 且不覆盖持锁者的数据。默认最多等待 3 轮，初始 200 毫秒，逐轮翻倍，单轮上限 1 秒。可配置 `ES_CACHE_RETRY_MAX`、`ES_CACHE_RETRY_DELAY`（微秒）。
 - 多进程部署建议使用同一 Redis 缓存和锁连接。缓存驱动不支持锁、版本读取失败或缓存不可用时直接查询 ES。缓存写入失败不会重放搜索。搜索超时、分片失败和部分响应会报错，不写入缓存。
 - 宿主配置缓存后，`updateByQuery()`、`deleteByQuery()` 和 `IndexManager::refresh()` 在请求前后各读取一次别名绑定，保留原始请求的过滤和路由。结束时合并两次读到的物理索引与别名并轮换结果版本。部分失败、超时或响应丢失也会执行失效。需要写完即可搜到时请设置 `visibility=searchable` 或在目标稳定时显式刷新。
-- 配置缓存仓库后，`IndexManager::create()` 和可能触发自动建索引的文档写入都会核对绑定，使请求名、实际物理索引和模板添加的别名对应的结果与 Mapping 一起失效。`result=created` 只能确认文档是新增的，因此即使物理索引已存在，新增文档也会多一次 `getAlias()`。普通 Bulk 每批合并去重后查询一次，严格物理模式复用该批预检。即使 ES 拒绝整批文档，也可能已建立空索引。
+- 配置缓存仓库后，`IndexManager::create()` 和可能触发自动建索引的文档写入都会核对绑定，使请求名、实际物理索引和模板添加的别名对应的结果与 Mapping 一起失效。`result=created` 只能确认文档是新增的，因此即使物理索引已存在，新增文档也会多一次 `getAlias()`。普通 Bulk 每批合并去重后查询一次，严格物理模式下已确认的写入复用该批预检。即使 ES 拒绝整批文档，也可能已建立空索引。
+- Bulk 出现效果未知的项时，删除和严格物理索引写入也会核对实际目标的别名，保留预检时已知的别名，与本批新增项共用一次查询。缺失目标或无法核实绑定时会轮换共享版本。此行为不依赖 `include_write_effects`。只有 409 冲突或删除不存在文档的批次不会触发额外失效。
 - `putMapping()`、`putSettings()` 在配置缓存仓库时会在提交后再读取一次物理索引元数据，合并前后两次看到的别名。删除只使用预检时的绑定。建议授予元数据读取权限。无法核实绑定、索引 UUID 改变、写入未确认或检测到并发切换时，管理器可能轮换同一仓库和前缀下的共享版本。无关索引的旧结果也会失效。已有的 Redis 或 FileStore 数据不会被整体清空。
 - 两次检查之间的多次切换依赖本包管理器更新共享版本。包外切换、跨仓库写入、传输超时后仍在 ES 运行的任务无法靠这两次检查保证最终可见性。应协调切换时间，待任务完成并刷新后对受影响的物理索引和别名调用 `QueryBuilder::clearIndexCache($name)` 和 `QueryBuilder::clearMappingCache($name)`。使用 `skip_bootstrap` 跳过映射加载时，普通文档或批量写入也应显式覆盖其他读别名。
 - 工厂创建的适配器可直接传给四个管理器的构造函数。`EsClientInterface` 保持原样。自定义只读客户端可继续用于查询，需要写入时可在 Laravel 中另行绑定 `Contracts\DocumentClientInterface` 和 `Contracts\IndexClientInterface`。
@@ -878,6 +881,8 @@ $client->info();
 |---|---|---|
 | 建索引已确认，但 `shards_acknowledged=false` | `partial` / `partial_response` | 检查索引是否存在、分片分配和就绪状态 |
 | Bulk 响应缺少 `items`，无法核对操作 | `failure` / `invalid_response` | 根据业务标识对账，自动 ID 写入可能已成功 |
+| Bulk 所有项均为 2xx，但都缺少可信的 `result` | `failure` / `invalid_response` | 检查自定义客户端是否保留各项的实际结果 |
+| 单文档或 Bulk 中写入已生效，但响应报告分片失败 | `partial` / `partial_response` | 检查分片健康状态。`applied` 保留已生效次数，`write_confirmed=false` |
 
 未完全确认的写入可能已经部分或全部生效，不能依据此事件自动重放。标准 Bulk 数组请求会核对动作顺序、数量和逐项状态，原始 NDJSON 字符串只验证响应结构。
 
@@ -885,7 +890,7 @@ $client->info();
 
 开启观测后，缓存命中携带实际条目的 `payload_rows`、`payload_bytes` 和 `read_ms`。读取完整缓存后本地切片时报告切片前的条目大小。耗时含缓存读取、校验和集合重建，不含锁等待、指标计算和切片。按 `outcome=bypass` 和 `reason` 汇总超限次数，行数已超限时省略字节数。开启观测或查询日志会增加计算序列化大小的开销。两者关闭且未设置字节上限时无需额外序列化。
 
-Bulk 每个请求按响应项统计 `bulk_succeeded`、`bulk_failed` 和 `bulk_failure_types`（按固定故障类别汇总）。删除缺失文档的子项 404 会计入 `not_found`，即使 HTTP 状态为 200 且顶层 `errors=false`。部分失败标为 `partial`，全部失败标为 `failure`。响应丢失或条目无法解析时不推算计数。
+Bulk 每个请求按响应项统计 `bulk_succeeded`、`bulk_failed` 和 `bulk_failure_types`（按固定故障类别汇总）。删除缺失文档的子项 404 会计入 `not_found`，即使 HTTP 状态为 200 且顶层 `errors=false`。部分失败标为 `partial`，全部失败标为 `failure`。响应丢失或条目无法解析时不推算计数。事件的 `failed_shards` 汇总子项明确报告的失败分片数。同一分片在多个操作中失败会重复计数，未提供计数时为 `null`。
 
 ### 故障处理
 
@@ -937,8 +942,8 @@ composer test:unit
 # 测试其他集群版本时，在独立测试副本中执行 composer require "elasticsearch/elasticsearch:8.19.*" -W 等
 composer test:integration              # Docker ES @9200
 php scripts/check-redis-concurrency.php # 需 ext-redis、独立测试 Redis、ES_TEST_REDIS_HOST，可指定 ES_TEST_REDIS_PORT
-php scripts/check-write-consistency.php redis # 多进程验证别名切换、隐式建索引、Mapping 变更与版本逐出、故障补偿
-php scripts/check-write-consistency.php file  # 子进程共享临时目录中的 FileStore
+php scripts/check-write-consistency.php redis # 多进程验证 Bulk 提交后单项 503、别名切换、隐式建索引、Mapping 变更与故障补偿
+php scripts/check-write-consistency.php file  # 使用共享临时目录中的 FileStore 重跑同一组多进程验证
 php scripts/check-nested-scale.php # 10、100、500、1000 个候选，对比展开、自动合并和 whereNestedIn
 php scripts/check-alias-cache.php # 同时验证 Redis、FileStore 的别名依赖、版本逐出、写入和切换
 php scripts/check-performance-baseline.php # 需测试 Redis、ES_TEST_REDIS_HOST 和 ext-redis，记录缓存命中及 DSL 构建的 P50、P95

@@ -24,6 +24,7 @@ use Symfony\Component\Process\Process;
 
 require dirname(__DIR__) . '/vendor/autoload.php';
 require __DIR__ . '/load-env.php';
+require __DIR__ . '/bulk-unknown.php';
 require __DIR__ . '/by-query-switch.php';
 require __DIR__ . '/metadata-switch.php';
 require __DIR__ . '/dependency-switch.php';
@@ -82,6 +83,12 @@ $job = $dir . '/repair.txt';
 if ($mode !== null) {
     verifyWrite(is_dir($dir), 'Missing test directory.');
     switch ($mode) {
+        case 'bulk-update':
+        case 'bulk-delete':
+        case 'bulk-strict-update':
+        case 'bulk-strict-delete':
+            writeUnknownBulk($client, $prefix, $mode);
+            break;
         case 'by-update':
         case 'by-delete':
             writeDuringSwitch($client, $prefix, $mode);
@@ -211,6 +218,7 @@ $check = static function (QueryBuilder $query, array $expected) use (&$hits): vo
 $workers = [];
 $created = [];
 try {
+    checkUnknownBulk($client, $prefix, $start, $join, $check);
     checkByQuerySwitch($client, $prefix, $start, static function () use (&$hits): int {
         return $hits;
     });

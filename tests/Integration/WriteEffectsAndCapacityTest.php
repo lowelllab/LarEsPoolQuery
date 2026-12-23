@@ -141,6 +141,35 @@ final class WriteEffectsAndCapacityTest extends TestCase
         ], $result['write_effects']);
     }
 
+    public function test_generator_values_are_stored_by_id_regardless_of_batch_boundaries(): void
+    {
+        $rows = static function (): \Generator {
+            $meta = new stdClass();
+            foreach ([1, 2, 3] as $rank) {
+                $meta->rank = $rank;
+                yield ['id' => "object-{$rank}", 'document' => ['meta' => $meta]];
+            }
+            // 单独测试无对象的数组，避免对象触发的提前编码掩盖引用问题。
+            foreach ([1, 2, 3] as $rank) {
+                yield ['id' => "ref-{$rank}", 'document' => ['meta' => ['rank' => &$rank]]];
+            }
+        };
+
+        foreach ([[1, []], [2, []], [3, []], [3, ['max_bytes' => 10000]]] as $round => [$size, $options]) {
+            $result = $this->bulk->indexMany($this->index, $rows(), $options + ['include_write_effects' => true], $size);
+            $this->assertSame(6, $result['succeeded']);
+            $this->assertSame(6, $result['write_effects']['applied']);
+            foreach (['object', 'ref'] as $kind) {
+                foreach ([1, 2, 3] as $rank) {
+                    $id = "{$kind}-{$rank}";
+                    $doc = $this->docs->get($this->index, $id);
+                    $this->assertSame($round + 1, $doc['_version']);
+                    $this->assertSame($rank, $doc['_source']['meta']['rank'], "Round {$round}, id {$id}");
+                }
+            }
+        }
+    }
+
     public function test_oversize_operation_neither_sends_pending_rows_nor_replays_previous_batch(): void
     {
         try {

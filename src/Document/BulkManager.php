@@ -33,7 +33,7 @@ final class BulkManager
     /**
      * 操作按输入顺序提交。仅 index 可省略 id，delete 不带 document。
      * 逐项错误保留在 items 中，继续下一批。参数、传输或响应格式异常则中止并抛出。
-     * 各批独立生效，已提交的写入不会回滚。输入按批读取，返回值会保留全部响应项。
+     * 各批独立生效，已提交的写入不会回滚。逐项固定正文后才读取下一项，返回值会保留全部响应项。
      *
      * @param iterable<array{action:string,id?:int|string,document?:array,routing?:string|int}> $operations
      * @return array{errors:bool,items:list<array>,took:int,succeeded:int,failed:int,write_effects?:array,ndjson_bytes?:int,failed_offsets?:list<int>}
@@ -134,10 +134,10 @@ final class BulkManager
                     $operation = self::withAction($action, $operation);
                 }
                 if ($maxBytes === null) {
-                    $this->append($body, $operation);
+                    $this->append($body, $operation, snapshot: true);
                 } else {
                     $lines = [];
-                    $this->append($lines, $operation);
+                    $this->append($lines, $operation, snapshot: false);
                     [$lines, $size] = BulkNdjson::prepare($lines);
                     if ($size > $maxBytes) {
                         throw new InvalidArgumentException("Encoded operation requires {$size} bytes, max_bytes is {$maxBytes}.");
@@ -240,7 +240,7 @@ final class BulkManager
         return ['action' => $action] + $row;
     }
 
-    private function append(array &$body, mixed $operation): void
+    private function append(array &$body, mixed $operation, bool $snapshot): void
     {
         if (!is_array($operation) || !in_array($operation['action'] ?? null, self::ACTIONS, true)) {
             throw new InvalidArgumentException('Expected a bulk index, create, update, upsert or delete operation.');
@@ -279,11 +279,13 @@ final class BulkManager
         $verb = $action === 'upsert' ? 'update' : $action;
         // 索引名只在请求路径中指定。自动生成 ID 时元数据需编码为 {}。
         $body[] = [$verb => $metadata ?: new \stdClass()];
-        $body[] = match ($action) {
+        $source = match ($action) {
             'update' => ['doc' => $document],
             'upsert' => ['doc' => $document, 'doc_as_upsert' => true],
             default => $document,
         };
+        // 开启字节限制时，调用方紧接着编码整行，已固定本项内容。
+        $body[] = $snapshot ? BulkNdjson::snapshot($source) : $source;
     }
 
     /**
@@ -299,7 +301,8 @@ final class BulkManager
         ?\Closure $onFailure,
     ): int {
         $written = [];
-        $created = [];
+        $resolve = [];
+        $missingTarget = false;
         try {
             $failed = BulkItem::inspect(
                 $response,
@@ -309,25 +312,43 @@ final class BulkManager
                 },
                 onFailure: $onFailure,
                 // 严格物理模式已在本批写入前核验索引身份和别名。
-                onCreation: $aliases !== null ? null : static function (?string $target) use (&$created, $index): void {
+                onCreation: $aliases !== null ? null : static function (?string $target) use (&$resolve, $index): void {
                     $target ??= $index;
-                    $created[$target] = $target;
+                    $resolve[$target] = $target;
                 },
                 effects: $effects,
+                // 超时或 5xx 可能发生在已提交之后。删除和严格物理写入也需要重新核对绑定。
+                onUnknown: static function (?string $target) use (&$resolve, &$missingTarget, $index): void {
+                    if ($target === null) {
+                        $missingTarget = true;
+                        $target = $index;
+                    }
+                    $resolve[$target] = $target;
+                },
             );
+            // 自定义客户端可能在逐项结果之外报告整批超时，不能把该批汇总为成功。
+            if (!empty($response['timed_out']) || isset($response['error'])) {
+                throw new UnexpectedValueException('Unconfirmed Elasticsearch bulk response. Check the results before retrying.');
+            }
             // 处理完整批次后再报错，保证所有成功项实际写入的索引都能失效。
             if ($aliases !== null && array_diff($written, [$index])) {
                 throw new UnexpectedValueException('Bulk wrote to a different physical index. Check the results before retrying.');
             }
         } catch (UnexpectedValueException $e) {
             // 不完整的响应可能缺少已写入的物理索引，尽量通过别名补全。
-            WriteCacheInvalidator::invalidateResolved($this->client, $index, ...array_values($written + $created), ...($aliases ?? []));
+            WriteCacheInvalidator::invalidateResolved($this->client, $index, ...array_values($written + $resolve), ...($aliases ?? []));
             throw $e;
         }
-        if ($created !== []) {
-            WriteCacheInvalidator::createdTargets($this->client, [$index, ...array_values($written)], array_values($created));
+        $targets = [$index, ...array_values($written), ...($aliases ?? [])];
+        if ($resolve !== []) {
+            WriteCacheInvalidator::createdTargets(
+                $this->client,
+                $targets,
+                array_values($resolve),
+                confirmed: !$missingTarget,
+            );
         } elseif ($written !== []) {
-            WriteCacheInvalidator::invalidateFor($this->client, $index, ...array_values($written), ...($aliases ?? []));
+            WriteCacheInvalidator::invalidateFor($this->client, ...$targets);
         }
         return $failed;
     }
