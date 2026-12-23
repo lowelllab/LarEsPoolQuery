@@ -93,7 +93,7 @@ final class ScrollPaginator
     private static function validatedTotal(array $response, int $page, int $size): int
     {
         $total = $response['hits']['total'] ?? null;
-        if (is_array($total) && ($total['relation'] ?? 'eq') === 'eq') {
+        if (is_array($total) && (!array_key_exists('relation', $total) || $total['relation'] === 'eq')) {
             $total = $total['value'] ?? null;
         }
         $hits = $response['hits']['hits'] ?? null;
@@ -103,7 +103,8 @@ final class ScrollPaginator
             throw new UnexpectedValueException('Incomplete Elasticsearch scroll page or invalid total.');
         }
         foreach ($hits as $hit) {
-            if (!is_array($hit) || !isset($hit['_id'])) {
+            $id = is_array($hit) ? ($hit['_id'] ?? null) : null;
+            if (!is_int($id) && (!is_string($id) || $id === '')) {
                 throw new UnexpectedValueException('Invalid Elasticsearch scroll hit.');
             }
         }

@@ -19,7 +19,7 @@ final class ResultCacheScopeTest extends TestCase
     private function client(): FakeEsClient
     {
         return new FakeEsClient([], ['hits' => [
-            'total' => ['value' => 1],
+            'total' => ['value' => 1, 'relation' => 'eq'],
             'hits' => [['_id' => '1', '_source' => ['cost' => 100], 'sort' => [1]]],
         ]], 1);
     }
@@ -147,7 +147,7 @@ final class ResultCacheScopeTest extends TestCase
             $this->assertSame($role, $query->paginate(1, 1)->items()[0]['role']);
         }
         // 只有第二次 reader 命中缓存。空白策略无法标识输出，每次必须回源。
-        $this->assertCount(12, $client->calls);
+        $this->assertCount(8, $client->calls);
 
         $other = new class($client, 'items', $config) extends QueryBuilder {
             protected function resultCacheScope(): ?string

@@ -110,7 +110,7 @@ class ReleaseHardeningTest extends TestCase
     {
         $client = new FakeEsClient($this->textWithKeywordMapping(), [
             'hits' => [
-                'total' => ['value' => 1],
+                'total' => ['value' => 1, 'relation' => 'eq'],
                 'hits' => [
                     ['_id' => 'a1', '_source' => ['name_cn' => 'x'], 'sort' => [123, 'a1']],
                 ],
@@ -382,7 +382,7 @@ class ReleaseHardeningTest extends TestCase
     {
         $client = new FakeEsClient($this->textWithKeywordMapping(), [
             'hits' => [
-                'total' => ['value' => 2],
+                'total' => ['value' => 2, 'relation' => 'eq'],
                 'hits' => [
                     ['_id' => 'a1', '_source' => ['name_cn' => 'x'], 'sort' => [1]],
                     ['_id' => 'a2', '_source' => ['name_cn' => 'y'], 'sort' => [2]],

@@ -26,7 +26,7 @@ final class CacheAdmissionTest extends TestCase
     {
         parent::setUp();
         $this->client = new FakeEsClient([], ['hits' => [
-            'total' => ['value' => 2],
+            'total' => ['value' => 2, 'relation' => 'eq'],
             'hits' => [
                 ['_id' => 'a', '_source' => ['title' => '敏感字段']],
                 ['_id' => 'b', '_source' => ['title' => 'second']],

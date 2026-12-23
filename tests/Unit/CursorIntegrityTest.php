@@ -28,9 +28,13 @@ final class CursorIntegrityTest extends TestCase
                 parent::search($params);
                 $offset = $params['body']['search_after'][0] ?? $params['from'] ?? 0;
                 $ids = array_slice(range(1, 6), $offset, $params['size']);
-                return ['hits' => ['hits' => array_map(static fn ($id) => [
+                $hits = ['hits' => array_map(static fn ($id) => [
                     '_id' => (string) $id, 'sort' => [$id], '_source' => ['sort' => 'business'],
-                ], $ids)]];
+                ], $ids)];
+                if (($params['body']['track_total_hits'] ?? null) !== false) {
+                    $hits['total'] = ['value' => 6, 'relation' => 'eq'];
+                }
+                return ['hits' => $hits];
             }
         };
     }
@@ -129,7 +133,9 @@ final class CursorIntegrityTest extends TestCase
         $this->assertSame(6, $page->total());
         $this->assertNotNull($page->nextPageUrl());
         $calls = $client->calls;
-        foreach ($calls as $call) {
+        $this->assertSame(['search'], array_unique(array_column($calls, 'method')));
+        foreach ($calls as $batch => $call) {
+            $this->assertSame($batch === 0, $call['params']['body']['track_total_hits']);
             $this->assertSame(['term' => ['tenant' => 'A']], $call['params']['body']['query']['bool']['filter'][0]);
         }
         $page->getCollection()->pop();
@@ -139,6 +145,7 @@ final class CursorIntegrityTest extends TestCase
         $this->assertSame($calls, $client->calls);
         $next = $query->searchAfter($cached->last_sort)->cursorPaginate(2, 2);
         $this->assertSame(['6'], array_column($next->items(), '_id'));
+        $this->assertSame(6, $next->total());
         $this->assertNull($next->nextPageUrl());
     }
 
@@ -184,7 +191,7 @@ final class CursorIntegrityTest extends TestCase
 
     public function test_ambiguous_raw_boundaries_are_not_hidden_by_filtering(): void
     {
-        $client = new FakeEsClient([], ['hits' => ['hits' => [
+        $client = new FakeEsClient([], ['hits' => ['total' => 3, 'hits' => [
             ['_id' => '1', 'sort' => [1]], ['_id' => '2', 'sort' => [2]], ['_id' => '3', 'sort' => [2]],
         ]]]);
         $query = $this->esQuery($client)->orderBy('rank');
@@ -216,7 +223,7 @@ final class CursorIntegrityTest extends TestCase
     public function test_lossy_float_is_rejected_while_an_exact_json_integer_round_trips(): void
     {
         $this->assertSame(['18446744073709551615'], SearchAfterPaginator::cursor('[18446744073709551615]'));
-        $client = new FakeEsClient([], ['hits' => ['hits' => [
+        $client = new FakeEsClient([], ['hits' => ['total' => 1, 'hits' => [
             ['_id' => '1', 'sort' => [(float) '18446744073709551615']],
         ]]]);
         $this->expectException(InvalidArgumentException::class);

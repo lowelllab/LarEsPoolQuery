@@ -5,6 +5,8 @@ namespace Lowell\EsQueryBuilder\Cache;
 use Illuminate\Contracts\Cache\Repository;
 use Illuminate\Support\Collection;
 use Lowell\EsQueryBuilder\Observability\Telemetry;
+use Lowell\EsQueryBuilder\Pagination\SearchAfterPage;
+use Lowell\EsQueryBuilder\Pagination\SearchAfterPaginator;
 use ReflectionMethod;
 use Throwable;
 
@@ -77,16 +79,23 @@ trait CachesQueries
     }
 
     /** 仅缓存数据，分页 URL 和查询字符串必须取自当前请求。 */
-    private function pageData(int $page, int $perPage, callable $fetch): array
+    private function pageData(int $page, int $perPage, callable $fetch): ?array
     {
         $requests = $this->pageRequests($page, $perPage);
-        $load = fn () => $fetch($requests['search'], $requests['count']);
+        $load = fn () => $fetch($requests['search'], $requests['count'] ?? null);
         if (!$this->useCache || (!$this->cacheFullResult && $perPage > $this->config['cache_full_result_threshold'])) {
             return $load();
         }
 
-        return $this->withCacheSnapshot($requests, function () use ($page, $perPage, $load) {
-            $cache = $this->resultCache($this->getPaginateCacheKey($page, $perPage));
+        return $this->withCacheSnapshot($requests, function () use ($page, $perPage, $load, $requests) {
+            $validPage = null;
+            if ($this->cursorPage) {
+                $width = SearchAfterPaginator::sortWidth($requests['search']['body']['sort']);
+                $validPage = fn (array $items, array $meta) => SearchAfterPage::validCached(
+                    $items, $meta, $perPage, $width, $this->searchAfter, $this->includeIndex,
+                );
+            }
+            $cache = $this->resultCache($this->getPaginateCacheKey($page, $perPage), validPage: $validPage);
             return $cache->remember(
                 $this->cacheSnapshot['ttl'],
                 $this->determineLockTTL(),
@@ -94,7 +103,7 @@ trait CachesQueries
                 fn () => $cache->retry(null, $this->config['cache_retry_max'], $this->config['cache_retry_delay'])
                     ?? $load(),
             );
-        }, $load);
+        }, $load, paginate: true);
     }
 
     private function getCachedResults(): Collection
@@ -128,7 +137,7 @@ trait CachesQueries
         return $processor->getDeclaringClass()->getName() === self::class ? 'default' : null;
     }
 
-    private function withCacheSnapshot(array $requests, callable $callback, callable $fallback): mixed
+    private function withCacheSnapshot(array $requests, callable $callback, callable $fallback, bool $paginate = false): mixed
     {
         if ($this->health === false) {
             return $fallback();
@@ -145,7 +154,7 @@ trait CachesQueries
             $reason = 'unresolved_lookup';
         }
         if ($reason !== null) {
-            $this->cacheSignal(isset($requests['count']), 'bypass', ['reason' => $reason]);
+            $this->cacheSignal($paginate, 'bypass', ['reason' => $reason]);
             return $fallback();
         }
 
@@ -156,8 +165,8 @@ trait CachesQueries
             $this->cacheSnapshot = $this->cacheKeyData($requests, $identity, $dependencies['indices']);
             return $callback();
         } catch (CacheUnavailable) {
-            $this->cacheSignal(isset($requests['count']), 'error');
-            $this->cacheSignal(isset($requests['count']), 'fallback');
+            $this->cacheSignal($paginate, 'error');
+            $this->cacheSignal($paginate, 'fallback');
             return $fallback();
         } finally {
             $this->cacheSnapshot = $previous;
@@ -165,12 +174,13 @@ trait CachesQueries
         }
     }
 
-    private function resultCache(string $pageKey, ?string $fullKey = null): QueryCacheManager
+    private function resultCache(string $pageKey, ?string $fullKey = null, ?\Closure $validPage = null): QueryCacheManager
     {
         return new QueryCacheManager(
             $pageKey, $fullKey, $this->cacheSignal(...), $this->activeCache,
             $this->config['cache_max_rows'], $this->config['cache_max_bytes'],
             $this->config['log_queries'] || Telemetry::forClient($this->client)->enabled(),
+            $validPage,
         );
     }
 

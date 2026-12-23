@@ -76,18 +76,21 @@ trait OptimizesQueries
     private function preparedParams(bool $count = false): array
     {
         $params = $this->checkedParams($count);
-        if ($count) {
-            $field = $params['body']['collapse']['field'] ?? null;
-            $params = self::withoutHitOptions($params);
-            unset($params['body']['aggs'], $params['body']['aggregations']);
-            if ($field !== null) {
-                $params['body']['aggs'] = $this->returnSearchAggrCount($field);
-                $params = self::aggregationParams($params);
-            } elseif (array_diff_key($params['body'], ['query' => true])) {
-                // _count 只接收 query。不能丢弃子类注入的 post_filter、runtime_mappings 等。
-                $params['size'] = 0;
-                $params['body']['track_total_hits'] = true;
-            }
+        return $count ? $this->prepareCount($params) : $this->finalizeParams($params);
+    }
+
+    private function prepareCount(array $params): array
+    {
+        $field = $params['body']['collapse']['field'] ?? null;
+        $params = self::withoutHitOptions($params);
+        unset($params['body']['aggs'], $params['body']['aggregations']);
+        if ($field !== null) {
+            $params['body']['aggs'] = $this->returnSearchAggrCount($field);
+            $params = self::aggregationParams($params);
+        } elseif (array_diff_key($params['body'], ['query' => true])) {
+            // _count 只接收 query。不能丢弃子类注入的 post_filter、runtime_mappings 等。
+            $params['size'] = 0;
+            $params['body']['track_total_hits'] = true;
         }
         return $this->finalizeParams($params);
     }

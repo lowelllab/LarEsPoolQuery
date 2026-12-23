@@ -37,7 +37,7 @@ class FakeEsClient implements EsClientInterface
         ];
         $this->searchResponse = $searchResponse ?: [
             'hits' => [
-                'total' => ['value' => 0],
+                'total' => ['value' => 0, 'relation' => 'eq'],
                 'hits' => [],
             ],
         ];

@@ -21,7 +21,7 @@ final class CachePayloadTest extends TestCase
     private function source(): FakeEsClient
     {
         return new FakeEsClient([], ['hits' => [
-            'total' => ['value' => 2],
+            'total' => ['value' => 2, 'relation' => 'eq'],
             'hits' => [
                 ['_id' => 'a', 'sort' => ['18446744073709551614'], '_source' => ['values' => [false, null, 0, '0', 1.0]]],
                 ['_id' => 'b', 'sort' => ['18446744073709551615']],
@@ -66,7 +66,7 @@ final class CachePayloadTest extends TestCase
             $this->assertSame(['18446744073709551614'], $page->last_sort);
             $this->assertTrue($page->hasMorePages());
         }
-        $this->assertSame(['search', 'count', 'search'], array_column($client->calls, 'method'));
+        $this->assertSame(['search', 'search'], array_column($client->calls, 'method'));
     }
 
     #[TestWith([['items' => null], false])]

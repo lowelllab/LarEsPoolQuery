@@ -101,7 +101,7 @@ class CacheAndPaginationTest extends TestCase
 
             public function search(array $params): array
             {
-                return ['hits' => ['hits' => [['_id' => $this->id]]]];
+                return ['hits' => ['total' => 1, 'hits' => [['_id' => $this->id]]]];
             }
         };
         $builder = $this->cachedBuilder($client)->take(5);
@@ -170,7 +170,7 @@ class CacheAndPaginationTest extends TestCase
         request()->query->set('view', 'second');
         $page = $query->paginate(1, 1);
 
-        $this->assertSame(['count', 'search'], array_column($client->calls, 'method'));
+        $this->assertSame(['search'], array_column($client->calls, 'method'));
         $this->assertStringContainsString('view=second', $page->url(2));
         $this->assertSame([9], $page->last_sort);
     }
@@ -178,7 +178,7 @@ class CacheAndPaginationTest extends TestCase
     public function test_business_sort_is_not_a_cursor_on_unsorted_results(): void
     {
         $client = new FakeEsClient([], [
-            'hits' => ['hits' => [['_id' => '1', '_source' => ['sort' => 3]]]],
+            'hits' => ['total' => 1, 'hits' => [['_id' => '1', '_source' => ['sort' => 3]]]],
         ], 1);
         $builder = $this->cachedBuilder($client);
         $page = $builder->paginate(1);
@@ -193,8 +193,8 @@ class CacheAndPaginationTest extends TestCase
         $client = $this->singleHit();
         $page = $this->cachedBuilder($client)->orderBy('status')->searchAfter([8])->paginate(1, 10001);
         $this->assertSame(10001, $page->currentPage());
-        $this->assertArrayNotHasKey('from', $client->calls[1]['params']);
-        $this->assertSame([8], $client->calls[1]['params']['body']['search_after']);
+        $this->assertArrayNotHasKey('from', $client->calls[0]['params']);
+        $this->assertSame([8], $client->calls[0]['params']['body']['search_after']);
     }
 
     public function test_search_after_requires_an_explicit_sort(): void
@@ -208,9 +208,9 @@ class CacheAndPaginationTest extends TestCase
     {
         $client = new FakeEsClient([], [], 200001);
         $this->cachedBuilder($client)->orderBy('id')->searchAfter([20])->autoPaginate(10);
-        $this->assertSame(['count', 'search'], array_column($client->calls, 'method'));
-        $this->assertSame([20], $client->calls[1]['params']['body']['search_after']);
-        $this->assertArrayNotHasKey('scroll', $client->calls[1]['params']);
+        $this->assertSame(['search'], array_column($client->calls, 'method'));
+        $this->assertSame([20], $client->calls[0]['params']['body']['search_after']);
+        $this->assertArrayNotHasKey('scroll', $client->calls[0]['params']);
     }
 
     public function test_custom_scroll_store_keeps_the_latest_id_and_leaves_session_untouched(): void

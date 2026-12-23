@@ -8,6 +8,7 @@ use Illuminate\Pagination\Paginator;
 use Illuminate\Support\Collection;
 use InvalidArgumentException;
 use Lowell\EsQueryBuilder\Advanced\PointInTime;
+use Lowell\EsQueryBuilder\Advanced\ResponseGuard;
 use Lowell\EsQueryBuilder\Observability\Telemetry;
 use RuntimeException;
 use Throwable;
@@ -16,6 +17,8 @@ use UnexpectedValueException;
 /** @internal Laravel 分页入口，沿用构建器的计数、请求和结果整形钩子。 */
 trait PaginatesQueries
 {
+    private const AUTO_SCROLL_THRESHOLD = 200000;
+
     protected $offset = 0;
     protected $limit = 0;
     protected $searchAfter = null;
@@ -242,7 +245,7 @@ trait PaginatesQueries
             }
             if ($context->has('last_sort')) {
                 $requested = SearchAfterPaginator::cursor($context->input('last_sort'));
-                if ($this->searchAfter !== null && $this->searchAfter !== $requested) {
+                if ($this->searchAfter !== null && !SearchAfterPaginator::samePosition($this->searchAfter, $requested)) {
                     throw new InvalidArgumentException('Conflicting last_sort and search_after values.');
                 }
                 $this->searchAfter = $requested;
@@ -251,26 +254,13 @@ trait PaginatesQueries
                 throw new InvalidArgumentException('cursorPaginate requires last_sort after the first page.');
             }
             $this->cursorPage = $cursor || $this->searchAfter !== null;
-            $knownTotal = null;
-            // 仅首页按总数选型。续页的显式 scroll_token 已由 autoPaginate 处理，
-            // 普通页码即使跨过阈值也不能接入其他标签页留下的 Scroll 快照。
-            if ($automatic && $page === 1 && !$this->cursorPage) {
-                $count = $this->preparedParams(true);
-                $total = $this->queryTotal($count);
-                if ($total > 200000) {
-                    $scroll = true;
-                    return $this->scrollPaginate($perPage);
-                }
-                // 缓存的总数必须在同一个索引版本快照内读取，不能复用此前的计数。
-                if (!$this->useCache) {
-                    $knownTotal = ['params' => $count, 'total' => $total];
-                }
-            }
+            // 仅非游标首页允许选择 Scroll。选型依据与分页结果属于同一次缓存快照。
+            $chooseMode = $automatic && $page === 1 && !$this->cursorPage;
             [$size, $maxPage] = $this->pageWindow($page, $perPage, $this->cursorPage);
             if ($size === 0) {
                 // 只需要总数。保持请求页码，不回退到最后一页或重用该页的缓存。
                 return SearchAfterPaginator::make(
-                    new Collection(), $total ?? $this->queryTotal(), $perPage, $page, null,
+                    new Collection(), $this->queryTotal(), $perPage, $page, null,
                     context: $context, maxPage: $maxPage,
                 );
             }
@@ -279,30 +269,19 @@ trait PaginatesQueries
             }
             $this->take($size);
 
-            [$items, $total, $more, $lastSort] = $this->pageData(
+            $data = $this->pageData(
                 $page,
                 $perPage,
-                function (array $params, array $countParams) use ($knownTotal, $perPage, $page, $maxPage) {
-                    $total = $countParams === ($knownTotal['params'] ?? null)
-                        ? $knownTotal['total']
-                        : $this->queryTotal($countParams);
-                    $this->logQuery($params);
-                    if ($this->cursorPage) {
-                        $batch = $this->readCursorPage($params, $perPage);
-                        return [$batch->items, $total, $batch->hasMore, $batch->lastSort];
-                    }
-                    $response = $this->searchResponse($params);
-                    $more = null;
-                    if (isset($params['body']['collapse'])) {
-                        // 分组总数来自近似统计。按原始命中探测下一页，预读行不交给处理器。
-                        $more = $page < $maxPage && count($response['hits']['hits']) > $perPage;
-                        if ($more) {
-                            array_pop($response['hits']['hits']);
-                        }
-                    }
-                    return [$this->processResults($response), $total, $more, null];
-                }
+                fn (array $params, ?array $count) => $this->fetchPage(
+                    $params, $count, $perPage, $maxPage !== null && $page < $maxPage, $chooseMode,
+                ),
             );
+            // 普通 paginate() 预热的首页也可能超过阈值。绝不缓存会话令牌或把探测页交给处理器两次。
+            if ($data === null || ($chooseMode && $data[1] > self::AUTO_SCROLL_THRESHOLD)) {
+                $scroll = true;
+                return $this->scrollPaginate($perPage);
+            }
+            [$items, $total, $more, $lastSort] = $data;
             if (!$this->cursorPage) {
                 $lastSort = $this->getLastSortValue($items);
             }
@@ -324,11 +303,55 @@ trait PaginatesQueries
         }
     }
 
-    /** @return array{search: array, count: array} */
+    /** @return array{Collection,int,?bool,?array}|null null 表示需要另开 Scroll。 */
+    private function fetchPage(
+        array $params,
+        ?array $count,
+        int $perPage,
+        bool $withinWindow,
+        bool $chooseMode,
+    ): ?array {
+        $response = null;
+        if ($count === null) {
+            $this->logQuery($params);
+            $response = $this->searchResponse($params);
+            $total = ResponseGuard::exactTotal($response, 'paginate()');
+            $rows = count($response['hits']['hits']);
+            $expected = min($params['size'], max(0, $total - ($params['from'] ?? 0)));
+            // 续页的总数仍包含游标之前的命中，无法根据它断言还剩多少条。
+            if ($rows > $expected || ($this->searchAfter === null && $rows !== $expected)) {
+                throw new UnexpectedValueException('Pagination hit count does not match the requested window.');
+            }
+        } else {
+            $total = $this->queryTotal($count);
+        }
+        if ($chooseMode && $total > self::AUTO_SCROLL_THRESHOLD) {
+            return null;
+        }
+        if ($response === null) {
+            $this->logQuery($params);
+        }
+        if ($this->cursorPage) {
+            $batch = $this->readCursorPage($params, $perPage, $response);
+            return [$batch->items, $total, $batch->hasMore, $batch->lastSort];
+        }
+        $response ??= $this->searchResponse($params);
+        $more = null;
+        if (isset($params['body']['collapse'])) {
+            // 分组总数来自近似统计。按原始命中探测下一页，预读行不交给处理器。
+            $more = $withinWindow && count($response['hits']['hits']) > $perPage;
+            if ($more) {
+                array_pop($response['hits']['hits']);
+            }
+        }
+        return [$this->processResults($response), $total, $more, null];
+    }
+
+    /** @return array{search: array, count?: array} */
     private function pageRequests(int $page, int $perPage): array
     {
-        $count = $this->preparedParams(true);
-        $params = $this->preparedParams();
+        $count = $this->checkedParams(true);
+        $params = $this->checkedParams();
         if (!$this->cursorPage) {
             $this->assertOffsetParams($params);
             $params['from'] = ($page - 1) * $perPage;
@@ -353,7 +376,26 @@ trait PaginatesQueries
             unset($params['from']);
             $params['size'] = SearchAfterPage::requestSize($perPage, $this->maxResultWindow());
         }
-        return ['search' => $params, 'count' => $count];
+        if (self::samePageScope($params, $count)) {
+            unset($params['track_total_hits']);
+            $params['body']['track_total_hits'] = true;
+            return ['search' => $this->finalizeParams($params)];
+        }
+        return ['search' => $this->finalizeParams($params), 'count' => $this->prepareCount($count)];
+    }
+
+    /** 只有能证明计数与搜索的匹配范围相同，才用同一响应的精确总数。未知扩展保留独立计数。 */
+    private static function samePageScope(array $search, array $count): bool
+    {
+        if (isset($search['body']['collapse']) || isset($count['body']['collapse'])) {
+            return false;
+        }
+        $scope = self::withoutHitOptions($search);
+        if (array_diff(array_keys($scope), ['index', 'body', 'routing', 'preference'])
+            || array_diff(array_keys($scope['body']), ['query', 'post_filter', 'runtime_mappings', 'min_score'])) {
+            return false;
+        }
+        return $scope === self::withoutHitOptions($count);
     }
 
     private function assertOffsetParams(array $params): void
@@ -387,18 +429,24 @@ trait PaginatesQueries
         return $query->readCursorPage($params, $query->limit);
     }
 
-    private function readCursorPage(array $params, int $perPage): SearchAfterPage
+    private function readCursorPage(array $params, int $perPage, ?array $firstPage = null): SearchAfterPage
     {
         return SearchAfterPage::read(
             $this->searchAfter,
             SearchAfterPaginator::sortWidth($params['body']['sort']),
             $perPage,
             $this->maxResultWindow() - ($params['from'] ?? 0),
-            function (?array $after, int $size) use ($params): array {
+            function (?array $after, int $size) use ($params, $firstPage): array {
+                if ($firstPage !== null && $after === $this->searchAfter) {
+                    return $firstPage;
+                }
                 $params['size'] = $size;
                 if (($params['body']['search_after'] ?? null) !== $after) {
                     unset($params['from']);
                     $params['body']['search_after'] = $after;
+                    if ($firstPage !== null) {
+                        $params['body']['track_total_hits'] = false;
+                    }
                     $params = $this->finalizeParams($params);
                 }
                 return $this->searchResponse($params);

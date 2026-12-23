@@ -32,7 +32,8 @@ final class AutoPaginationTest extends TestCase
         $query = $this->autoPageBuilder($client);
         $page = $query->autoPaginate();
         $this->assertSame($total, $page->total());
-        $this->assertSame(['count', 'search'], array_column($client->calls, 'method'));
+        $this->assertSame($total > 200000 ? ['search', 'search'] : ['search'], array_column($client->calls, 'method'));
+        $this->assertTrue($client->calls[0]['params']['body']['track_total_hits']);
         $this->assertSame($total > 200000, isset($client->calls[1]['params']['scroll']));
         $this->assertSame($total > 200000, $page->scroll_token !== null);
         $this->assertSame($total > 200000, str_contains($page->nextPageUrl(), 'scroll_token'));
@@ -46,7 +47,7 @@ final class AutoPaginationTest extends TestCase
     #[TestWith([200001])]
     public function test_plain_next_page_never_needs_a_session_or_a_second_mode_selection(int $total): void
     {
-        $client = new FakeEsClient([], ['hits' => ['hits' => [['_id' => '3'], ['_id' => '4']]]], $total);
+        $client = new FakeEsClient([], ['hits' => ['total' => $total, 'hits' => [['_id' => '3'], ['_id' => '4']]]], $total);
         $query = $this->autoPageBuilder($client, [
             'pagination_context' => new PaginationContext('/items', ['page' => '2', 'pageSize' => '2']),
             'max_result_window' => 6,
@@ -60,8 +61,8 @@ final class AutoPaginationTest extends TestCase
             $this->assertStringContainsString('page=3', $page->nextPageUrl());
         }
         // 缓存命中时连总数也无需读取，不因数据量跨过阈值另作判断。
-        $this->assertSame(['count', 'search'], array_column($client->calls, 'method'));
-        $this->assertSame(2, $client->calls[1]['params']['from']);
+        $this->assertSame(['search'], array_column($client->calls, 'method'));
+        $this->assertSame(2, $client->calls[0]['params']['from']);
     }
 
     #[TestWith([true])]
@@ -91,13 +92,13 @@ final class AutoPaginationTest extends TestCase
     public function test_explicit_last_sort_still_continues_beyond_the_window(): void
     {
         request()->replace(['page' => '10001', 'last_sort' => '[20]']);
-        $client = new FakeEsClient([], ['hits' => ['hits' => [
+        $client = new FakeEsClient([], ['hits' => ['total' => 200001, 'hits' => [
             ['_id' => '21', 'sort' => [21]], ['_id' => '22', 'sort' => [22]], ['_id' => '23', 'sort' => [23]],
         ]]], 200001);
         $page = $this->autoPageBuilder($client)->autoPaginate(2);
         $this->assertSame(['21', '22'], array_column($page->items(), '_id'));
-        $this->assertSame([20], $client->calls[1]['params']['body']['search_after']);
-        $this->assertArrayNotHasKey('from', $client->calls[1]['params']);
+        $this->assertSame([20], $client->calls[0]['params']['body']['search_after']);
+        $this->assertArrayNotHasKey('from', $client->calls[0]['params']);
         parse_str(parse_url($page->nextPageUrl(), PHP_URL_QUERY), $next);
         $this->assertSame('[22]', $next['last_sort']);
         $this->assertArrayNotHasKey('scroll_token', $next);

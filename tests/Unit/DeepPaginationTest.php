@@ -76,7 +76,7 @@ final class DeepPaginationTest extends TestCase
         request()->replace($params);
         $this->assertSame(['1', '2'], array_column($query->paginate(2)->items(), '_id'));
         $this->assertSame(5, $query->getLimit());
-        $this->assertSame(['label'], $client->calls[3]['params']['body']['_source']);
+        $this->assertSame(['label'], $client->calls[1]['params']['body']['_source']);
     }
 
     #[TestWith([true, 2, ['3', '4']])]
@@ -95,12 +95,12 @@ final class DeepPaginationTest extends TestCase
         $this->assertSame($page->url($last), $page->toArray()['last_page_url']);
         $this->assertStringNotContainsString('page=' . ($last + 1), $page->toJson());
         $this->assertSame($page->items(), $query->paginate(2, $last)->items());
-        $this->assertSame(['count', 'search'], array_column($client->calls, 'method'));
-        $this->assertSame(count($ids), $client->calls[1]['params']['size']);
+        $this->assertSame(['search'], array_column($client->calls, 'method'));
+        $this->assertSame(count($ids), $client->calls[0]['params']['size']);
         $simple = $query->simplePaginate(2, $last);
         $this->assertSame($page->items(), $simple->items());
         $this->assertNull($simple->nextPageUrl());
-        $this->assertSame(count($ids), $client->calls[2]['params']['size']);
+        $this->assertSame(count($ids), $client->calls[1]['params']['size']);
     }
 
     public function test_offset_pages_fully_beyond_the_window_do_not_load_or_repeat_hits(): void
@@ -230,12 +230,14 @@ final class DeepPaginationTest extends TestCase
 
     public function test_interleaved_paginators_do_not_share_projection_or_page_size(): void
     {
-        $client = new class([], ['hits' => ['hits' => [['_id' => 'a', '_source' => ['num' => 1]]]]], 1)
+        $client = new class([], ['hits' => ['total' => 1, 'hits' => [['_id' => 'a', '_source' => ['num' => 1]]]]], 1)
             extends FakeEsClient {
-            public function count(array $params): array
+            public function search(array $params): array
             {
-                Fiber::suspend();
-                return parent::count($params);
+                if ($params['body']['track_total_hits'] ?? false) {
+                    Fiber::suspend();
+                }
+                return parent::search($params);
             }
         };
         $query = $this->esQuery($client)->withCache()->select('num as original')->take(7);
@@ -279,7 +281,7 @@ final class DeepPaginationTest extends TestCase
         $calls = count($client->calls);
         $this->assertSame($page->items(), $query->paginate(2)->items());
         $this->assertCount($calls, $client->calls);
-        $this->assertArrayNotHasKey('from', $client->calls[1]['params']);
+        $this->assertArrayNotHasKey('from', $client->calls[0]['params']);
         request()->replace($next);
         $last = $query->paginate(2);
         $this->assertSame(['15', '16'], array_column($last->items(), '_id'));
@@ -316,7 +318,7 @@ final class DeepPaginationTest extends TestCase
         $query = $this->esQuery($client = new FakeEsClient())->orderBy('rank')->orderBy('active')->orderBy('id');
         request()->merge(['last_sort' => '[null,false,0]']);
         $query->paginate(2);
-        $this->assertSame([null, false, 0], $client->calls[1]['params']['body']['search_after']);
+        $this->assertSame([null, false, 0], $client->calls[0]['params']['body']['search_after']);
     }
 
     public function test_cursor_paginate_starts_on_page_one_and_tracks_forward_without_offset(): void
@@ -328,11 +330,11 @@ final class DeepPaginationTest extends TestCase
         $this->assertNull($page->previousPageUrl());
         $this->assertNull($page->url(4));
         $this->assertSame([4], $page->last_sort);
-        $this->assertSame(5, $client->calls[1]['params']['size']);
-        $this->assertArrayNotHasKey('from', $client->calls[1]['params']);
-        $this->assertArrayNotHasKey('search_after', $client->calls[1]['params']['body']);
+        $this->assertSame(5, $client->calls[0]['params']['size']);
+        $this->assertArrayNotHasKey('from', $client->calls[0]['params']);
+        $this->assertArrayNotHasKey('search_after', $client->calls[0]['params']['body']);
         $this->assertSame($page->nextPageUrl(), $query->cursorPaginate(4)->nextPageUrl());
-        $this->assertCount(2, $client->calls);
+        $this->assertCount(1, $client->calls);
         $ids = array_column($page->items(), '_id');
         while ($url = $page->nextPageUrl()) {
             parse_str(parse_url($url, PHP_URL_QUERY), $params);
@@ -357,7 +359,7 @@ final class DeepPaginationTest extends TestCase
                 $this->assertSame(3, $query->getLimit());
             }
         }
-        $this->assertSame(['count', 'search', 'count', 'search'], array_column($client->calls, 'method'));
+        $this->assertSame(['search', 'search'], array_column($client->calls, 'method'));
     }
 
     public function test_invalid_windows_fail_before_sending_requests(): void
@@ -393,14 +395,14 @@ final class DeepPaginationTest extends TestCase
     {
         $query = $this->esQuery($client = $this->client())->orderBy('id');
         $this->assertSame(16, $query->autoPaginate(4)->total());
-        $this->assertSame(['count', 'search'], array_column($client->calls, 'method'));
+        $this->assertSame(['search'], array_column($client->calls, 'method'));
     }
 
     #[TestWith([true])]
     #[TestWith([false])]
     public function test_non_unique_boundary_values_must_not_silently_skip_records(bool $iterator): void
     {
-        $client = new FakeEsClient([], ['hits' => ['hits' => [
+        $client = new FakeEsClient([], ['hits' => ['total' => 16, 'hits' => [
             ['_id' => '1', 'sort' => [1]], ['_id' => '2', 'sort' => [2]], ['_id' => '3', 'sort' => [2]],
         ]]], 16);
         $query = $this->esQuery($client, ['throw_exceptions' => false])->orderBy('region')->take(2);

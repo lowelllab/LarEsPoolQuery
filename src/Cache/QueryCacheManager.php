@@ -76,7 +76,10 @@ final class QueryCacheManager
         return $value === null ? null : self::parseVersion($value);
     }
 
-    /** @param null|Closure(bool, string, array=): void $signal */
+    /**
+     * @param null|Closure(bool, string, array=): void $signal
+     * @param null|Closure(array, array): bool $validPage
+     */
     public function __construct(
         private readonly string $pageKey,
         private readonly ?string $fullKey = null,
@@ -85,6 +88,7 @@ final class QueryCacheManager
         private readonly ?int $maxRows = null,
         private readonly ?int $maxBytes = null,
         private readonly bool $measure = false,
+        private readonly ?Closure $validPage = null,
     ) {
         $this->cache = $cache ?? ClientCache::defaultRepository() ?? throw new CacheUnavailable('No cache repository.');
     }
@@ -102,12 +106,17 @@ final class QueryCacheManager
                 // 整个仓库不可用时可能连删除也失败。恢复后首次读先补偿，抢不到锁直接回源。
                 $version = self::updateVersion($cache, $store, $key, true, false);
                 self::resolvePending($cache, $key, $ticket);
-                return $version;
+            } else {
+                $value = $cache->get($key);
+                $version = $value === null
+                    ? self::updateVersion($cache, $store, $key, false)
+                    : self::parseVersion($value);
             }
-            $version = $cache->get($key);
-            return $version === null
-                ? self::updateVersion($cache, $store, $key, false)
-                : self::parseVersion($version);
+            // 缓存事件可能重入并留下同一键的新失效任务。不能将上次读取或补偿的版本当作新值。
+            if (isset(self::$pending[$cache][$key])) {
+                throw new CacheUnavailable('Pending invalidation during cache version read.');
+            }
+            return $version;
         } catch (Throwable $error) {
             // 无法读取版本时，不能以版本 0 查找历史结果。
             throw new CacheUnavailable('Cannot read index cache version.', 0, $error);
@@ -125,35 +134,60 @@ final class QueryCacheManager
         $versions = [];
         try {
             $store = $cache->getStore();
-            if (count($keys) < 2 || $cache::class !== CacheRepository::class || !$store instanceof LockProvider
-                || !empty(self::$pending[$cache]) || !self::supportsMany($store)) {
-                foreach ($keys as $key) {
-                    $versions[$key] = self::version($key, $cache);
-                }
-                return $versions;
+            if (count($keys) > 1 && $cache::class === CacheRepository::class && $store instanceof LockProvider
+                && self::supportsMany($store)) {
+                $versions = self::batchVersions($keys, $cache, $store);
             }
-
-            // 限制单次命令的键数。标准仓库负责前缀、序列化和事件，缺失时仍走原初始化协议。
-            foreach (array_chunk($keys, 256) as $batch) {
-                $values = $cache->many($batch);
-                if (count($values) !== count($batch)) {
-                    throw new CacheUnavailable('Incomplete cache version snapshot.');
+            if (count($versions) !== count($keys)) {
+                // 未批读的键沿用单键补偿和锁协议，按请求中的首次出现顺序合并。
+                $batched = $versions;
+                $versions = [];
+                foreach ($keys as $key) {
+                    $versions[$key] = $batched[$key] ?? self::version($key, $cache);
                 }
-                foreach ($batch as $key) {
-                    if (!array_key_exists($key, $values)) {
-                        throw new CacheUnavailable('Missing cache version response.');
+            }
+            // 后续批次或补偿写入的事件可能再次使已读键失效。保留新标记，本次请求回源。
+            if (!empty(self::$pending[$cache])) {
+                foreach ($keys as $key) {
+                    if (isset(self::$pending[$cache][$key])) {
+                        throw new CacheUnavailable('Pending invalidation during cache version snapshot.');
                     }
-                    $versions[$key] = match (true) {
-                        isset(self::$pending[$cache][$key]) => self::version($key, $cache),
-                        $values[$key] === null => self::updateVersion($cache, $store, $key, false),
-                        default => self::parseVersion($values[$key]),
-                    };
                 }
             }
             return $versions;
         } catch (Throwable $error) {
             throw new CacheUnavailable('Cannot read cache version snapshot.', 0, $error);
         }
+    }
+
+    /** 先排除待补偿键再分批，仓库中的无关故障不影响本次读取。 */
+    private static function batchVersions(array $keys, CacheRepository $cache, LockProvider $store): array
+    {
+        if (!empty(self::$pending[$cache])) {
+            $keys = array_filter($keys, static fn ($key) => !isset(self::$pending[$cache][$key]));
+            if (count($keys) < 2) {
+                return [];
+            }
+        }
+        // 限制单次命令的键数。标准仓库负责前缀、序列化和事件，缺失时仍走原初始化协议。
+        $versions = [];
+        foreach (array_chunk($keys, 256) as $batch) {
+            $values = $cache->many($batch);
+            if (count($values) !== count($batch)) {
+                throw new CacheUnavailable('Incomplete cache version snapshot.');
+            }
+            foreach ($batch as $key) {
+                if (!array_key_exists($key, $values)) {
+                    throw new CacheUnavailable('Missing cache version response.');
+                }
+                $versions[$key] = match (true) {
+                    isset(self::$pending[$cache][$key]) => self::version($key, $cache),
+                    $values[$key] === null => self::updateVersion($cache, $store, $key, false),
+                    default => self::parseVersion($values[$key]),
+                };
+            }
+        }
+        return $versions;
     }
 
     private static function supportsMany(object $store): bool
@@ -333,7 +367,7 @@ final class QueryCacheManager
     }
 
     /** 按调用类型重建集合，拒绝旧格式、损坏的分页元数据和被宿主禁止反序列化的对象。 */
-    private static function restore(mixed $payload, bool $paginate): Collection|array|null
+    private function restore(mixed $payload, bool $paginate): Collection|array|null
     {
         if (!is_array($payload) || !is_array($payload['items'] ?? null)
             || count($payload) !== ($paginate ? 2 : 1) || !self::plainData($payload)) {
@@ -349,12 +383,16 @@ final class QueryCacheManager
             || ($page[2] !== null && !is_array($page[2]))) {
             return null;
         }
-        if ($page[2] !== null) {
-            try {
+        try {
+            if ($this->validPage !== null) {
+                if (!($this->validPage)($payload['items'], $page)) {
+                    return null;
+                }
+            } elseif ($page[2] !== null) {
                 SearchAfterPaginator::cursor($page[2]);
-            } catch (InvalidArgumentException) {
-                return null;
             }
+        } catch (InvalidArgumentException) {
+            return null;
         }
         return [new Collection($payload['items']), ...$page];
     }
@@ -365,11 +403,11 @@ final class QueryCacheManager
         $started = $this->measure ? hrtime(true) : 0;
         try {
             $payload = $this->cache->get($this->pageKey);
-            $hit = self::restore($payload, $slice === null);
+            $hit = $this->restore($payload, $slice === null);
             $full = $hit === null && $slice !== null && $this->fullKey !== null;
             if ($full) {
                 $payload = $this->cache->get($this->fullKey);
-                $hit = self::restore($payload, false);
+                $hit = $this->restore($payload, false);
             }
         } catch (Throwable $error) {
             throw new CacheUnavailable('Cannot read query cache.', 0, $error);
@@ -405,8 +443,8 @@ final class QueryCacheManager
         return $hit;
     }
 
-    /** $load 返回 [结果, 是否为完整集合]。仅缓存 I/O 故障可降级，禁止重放失败的搜索。 */
-    public function remember(int $ttl, int $lockTtl, callable $load, callable $wait, ?callable $slice = null): Collection|array
+    /** $load 返回 [结果, 是否为完整集合]。分页改用 Scroll 时结果为 null，释放锁后由调用方打开独立快照。 */
+    public function remember(int $ttl, int $lockTtl, callable $load, callable $wait, ?callable $slice = null): Collection|array|null
     {
         $metrics = [];
         $hit = $this->read($slice, $metrics);
@@ -440,6 +478,9 @@ final class QueryCacheManager
             }
             $outcome = 'miss';
             [$result, $complete] = $load();
+            if ($result === null) {
+                return null;
+            }
             $key = $complete && $this->fullKey !== null ? $this->fullKey : $this->pageKey;
             try {
                 $payload = $ttl > 0 ? $this->payload($result, $metrics) : null;

@@ -73,7 +73,7 @@ final class CacheDependencyConsistencyTest extends TestCase
         $query->get();
         $query->paginate(5, 1);
         $query->paginate(5, 1);
-        $this->assertSame(['search', 'search', 'count', 'search', 'count', 'search'], array_column($client->calls, 'method'));
+        $this->assertSame(['search', 'search', 'search', 'search'], array_column($client->calls, 'method'));
     }
 
     public function test_failed_bump_forgets_the_version_and_repair_does_not_repeat_on_every_read(): void

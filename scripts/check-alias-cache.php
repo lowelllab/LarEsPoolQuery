@@ -2,6 +2,7 @@
 
 declare(strict_types=1);
 
+use Illuminate\Cache\Events\ForgettingKey;
 use Illuminate\Cache\Events\RetrievingKey;
 use Illuminate\Cache\Events\RetrievingManyKeys;
 use Illuminate\Cache\FileStore;
@@ -32,6 +33,34 @@ function aliasSampleCount(string $value, int $max): int
 {
     return filter_var($value, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1, 'max_range' => $max]])
         ?: throw new InvalidArgumentException("Expected an integer from 1 to {$max}.");
+}
+
+/** 仅让无关索引的一次失效和删除兜底失败。恢复仓库后先读热别名，再触发冷键补偿。 */
+function markAliasVersionPending(Repository $cache, string $index): int
+{
+    $key = QueryCacheManager::indexKey($index);
+    $version = QueryCacheManager::version($key, $cache);
+    $store = $cache->getStore();
+    $events = $cache->getEventDispatcher();
+    if ($store instanceof RedisStore) {
+        $store->setConnection('offline');
+    } else {
+        $offline = new Dispatcher();
+        $offline->listen([RetrievingKey::class, ForgettingKey::class], static fn () => throw new RuntimeException('Offline.'));
+        $cache->setEventDispatcher($offline);
+    }
+    try {
+        if (QueryCacheManager::invalidate($index, $key, $cache)) {
+            throw new RuntimeException('Expected a pending version invalidation.');
+        }
+    } finally {
+        if ($store instanceof RedisStore) {
+            $store->setConnection('default');
+        } else {
+            $cache->setEventDispatcher($events);
+        }
+    }
+    return $version;
 }
 
 // 保留原生 Repository 和 Store 的类型和分支。仓库 many 只计一次，FileStore 仍逐键读取。
@@ -216,13 +245,20 @@ try {
             $run = [];
             $run['reuse'] = $meter->measure('reuse', $samples, $original, $reuse, 'hit');
             $run['fresh'] = $meter->measure('fresh', $samples, $original, $read, 'hit');
+            $unrelated = $prefix . '_unrelated';
+            $key = QueryCacheManager::indexKey($unrelated);
+            $version = markAliasVersionPending($cache, $unrelated);
+            $run['pending'] = $meter->measure('pending', $samples, $original, $reuse, 'hit');
+            if ((int) $cache->get($key) !== $version || QueryCacheManager::version($key, $cache) !== $version + 1) {
+                throw new RuntimeException('Expected a single repair on the next read of the affected key.');
+            }
             if (!$run['reuse']['repository_keys_per_read']
                 || ($name === 'redis' && !$run['reuse']['redis_commands_per_read'])) {
                 throw new RuntimeException('Cache or Redis event counters unavailable.');
             }
             // 比较旧版本时保留原始数据。CI 独立校验命令数，避免将宿主机耗时当作通过条件。
             if (getenv('ES_ALIAS_ASSERT_BATCH') === '1') {
-                foreach (['reuse' => 4, 'fresh' => 6] as $case => $limit) {
+                foreach (['reuse' => 4, 'fresh' => 6, 'pending' => 4] as $case => $limit) {
                     $metrics = $run[$case];
                     if ($metrics['repository_keys_per_read'] < $size
                         || $metrics['repository_get_per_read'] + $metrics['repository_many_per_read'] > $limit

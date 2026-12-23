@@ -85,7 +85,7 @@ final class StandaloneRuntimeTest extends TestCase
     {
         request()->merge(['page' => '42', 'last_sort' => 'not-a-cursor']);
         $client = new FakeEsClient(searchResponse: [
-            'hits' => ['hits' => [['_id' => 'a', '_source' => []]]],
+            'hits' => ['total' => 9, 'hits' => [['_id' => 'a', '_source' => []]]],
         ], countValue: 9);
         ClientCache::register($client, new Repository(new ArrayStore()));
         foreach (['first', 'second'] as $path) {
@@ -98,8 +98,8 @@ final class StandaloneRuntimeTest extends TestCase
             $this->assertSame("/{$path}?tab={$path}&page=3", $page->nextPageUrl());
             $this->assertSame('a', $page->items()[0]['_id']);
         }
-        $this->assertSame(['count', 'search'], array_column($client->calls, 'method'));
-        $this->assertSame(1, $client->calls[1]['params']['from']);
+        $this->assertSame(['search'], array_column($client->calls, 'method'));
+        $this->assertSame(1, $client->calls[0]['params']['from']);
     }
 
     public function test_non_laravel_scroll_requires_storage_before_dispatch_even_with_fallback_enabled(): void

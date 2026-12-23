@@ -109,7 +109,7 @@ final class QueryOptimizationTest extends TestCase
             $this->assertSame([1, 2, 3, 4, 5], $this->ids($this->esQuery()->withCache()));
             $this->assertSame([], $calls);
             $this->assertSame(5, $this->esQuery()->paginate(2, 1)->total());
-            $this->assertSame(['count', 'search'], $calls);
+            $this->assertSame(['search'], $calls);
             $calls = [];
             $this->assertTrue($query->checkESHealth());
             $this->assertTrue($this->esQuery()->getHealth());

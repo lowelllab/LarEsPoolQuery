@@ -43,7 +43,7 @@ final class CacheConsistencyTest extends TestCase
                 if ($this->invalidate) {
                     QueryBuilder::clearIndexCache('catalog');
                 }
-                return $this->flags + ['hits' => ['total' => ['value' => 1], 'hits' => [['_id' => $this->id]]]];
+                return $this->flags + ['hits' => ['total' => ['value' => 1, 'relation' => 'eq'], 'hits' => [['_id' => $this->id]]]];
             }
 
             public function count(array $params): array
@@ -168,7 +168,7 @@ final class CacheConsistencyTest extends TestCase
             $this->assertSame('1', $query->get()->pop()['_id']);
             $this->assertSame('1', $query->paginate(5, 1)->getCollection()->pop()['_id']);
         }
-        $this->assertSame(['search', 'count', 'search'], array_column($client->calls, 'method'));
+        $this->assertSame(['search', 'search'], array_column($client->calls, 'method'));
     }
 
     #[TestWith([false])]
@@ -246,7 +246,7 @@ final class CacheConsistencyTest extends TestCase
             $this->assertSame($id, $query->get()->first()['_id']);
             $this->assertSame($id, $query->paginate(5, 1)->items()[0]['_id']);
         }
-        $this->assertSame(['search', 'count', 'search', 'search', 'count', 'search'], array_column($client->calls, 'method'));
+        $this->assertSame(['search', 'search', 'search', 'search'], array_column($client->calls, 'method'));
         if ($fault === 'lock') {
             $this->assertTrue($owner->release());
         }
@@ -345,6 +345,6 @@ final class CacheConsistencyTest extends TestCase
         $store->fault = $fault;
         $this->assertSame('2', $query->get()->first()['_id']);
         $this->assertSame('2', $query->paginate(5, 1)->items()[0]['_id']);
-        $this->assertSame(['search', 'count', 'search'], array_column($client->calls, 'method'));
+        $this->assertSame(['search', 'search'], array_column($client->calls, 'method'));
     }
 }

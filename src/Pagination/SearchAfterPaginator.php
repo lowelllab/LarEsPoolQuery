@@ -5,6 +5,7 @@ namespace Lowell\EsQueryBuilder\Pagination;
 use Illuminate\Pagination\LengthAwarePaginator;
 use Illuminate\Support\Collection;
 use InvalidArgumentException;
+use ReflectionReference;
 use RuntimeException;
 
 /** @internal 普通分页与游标分页共用的窗口、游标和链接处理。 */
@@ -28,16 +29,62 @@ final class SearchAfterPaginator
         if (!is_array($cursor) || !$cursor || !array_is_list($cursor)) {
             throw new InvalidArgumentException('last_sort / search_after must be a non-empty list.');
         }
+        $snapshot = [];
         foreach ($cursor as $entry) {
-            if ((!is_scalar($entry) && $entry !== null) || (is_float($entry) && !is_finite($entry))) {
+            if ((!is_scalar($entry) && $entry !== null) || (is_float($entry) && !is_finite($entry))
+                || (is_string($entry) && preg_match('//u', $entry) !== 1)) {
                 throw new InvalidArgumentException('Invalid last_sort / search_after value.');
             }
             // 外部客户端可能已将 unsigned_long 读成浮点数，转换成字符串也无法恢复末位。
             if (is_float($entry) && ($entry >= -(float) PHP_INT_MIN || $entry < (float) PHP_INT_MIN)) {
                 throw new InvalidArgumentException('Unsafe floating-point cursor. Decode large integers as decimal strings.');
             }
+            if (is_float($entry) && (float) json_encode($entry, JSON_THROW_ON_ERROR) !== $entry) {
+                throw new InvalidArgumentException('Cursor would lose precision when encoded. Use serialize_precision=-1.');
+            }
+            // 拷贝标量值而不保留数组元素引用，确保后续续读和 rewind 使用原始边界。
+            $snapshot[] = $entry;
         }
-        return $cursor;
+        return $snapshot;
+    }
+
+    /** 验证排序值。第三方客户端可能复用缓冲区，仅为带引用的命中生成替换项。 */
+    public static function snapshotSort(array $hit): ?array
+    {
+        $snapshot = self::cursor($hit['sort']);
+        if (ReflectionReference::fromArrayElement($hit, 'sort')) {
+            return array_replace($hit, ['sort' => $snapshot]);
+        }
+        foreach ($snapshot as $key => $_) {
+            if (ReflectionReference::fromArrayElement($hit['sort'], $key)) {
+                return array_replace($hit, ['sort' => $snapshot]);
+            }
+        }
+        return null;
+    }
+
+    /** JSON 的 1 和 1.0 是同一边界。区分数字字符串，不把精确的大整数转成浮点数。 */
+    public static function samePosition(array $left, array $right, ?int $prefix = null): bool
+    {
+        if (count($left) !== count($right)) {
+            return false;
+        }
+        foreach ($left as $i => $value) {
+            if ($i === $prefix) {
+                break;
+            }
+            $other = $right[$i];
+            if ($value === $other) {
+                continue;
+            }
+            if (is_float($value)) {
+                [$value, $other] = [$other, $value];
+            }
+            if (!is_int($value) || !is_float($other) || floor($other) !== $other || (int) $other !== $value) {
+                return false;
+            }
+        }
+        return true;
     }
 
     public static function apply(array $params, int $offset, int $limit, ?array $after): array

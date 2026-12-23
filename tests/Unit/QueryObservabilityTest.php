@@ -149,7 +149,7 @@ final class QueryObservabilityTest extends TestCase
 
         $this->assertSame(['query.health', 'query.mapping', 'query.count', 'query.aggregate', 'query.paginate', 'query.scroll'],
             array_column($this->events, 'operation'));
-        $this->assertSame(['authentication', 'authorization', 'rate_limited', 'timeout', 'rate_limited', 'timeout'],
+        $this->assertSame(['authentication', 'authorization', 'rate_limited', 'timeout', 'timeout', 'timeout'],
             array_column($this->events, 'error_type'));
         $this->assertSame(array_fill(0, 6, 'fallback'), array_column($this->events, 'outcome'));
         $this->assertCount(6, $logger->records);
@@ -238,7 +238,7 @@ final class QueryObservabilityTest extends TestCase
             $this->assertSame(array_fill(0, 2, $page ? 'cache.paginate' : 'cache.get'), array_column($this->events, 'operation'));
             $this->assertSame($hit ? 1 : 2, $this->events[0]['wait_attempts']);
             $this->assertGreaterThan(0, $this->events[0]['wait_ms']);
-            $this->assertSame($hit ? [] : ($page ? ['count', 'search'] : ['search']), array_column($client->calls, 'method'));
+            $this->assertSame($hit ? [] : ['search'], array_column($client->calls, 'method'));
             $this->assertStringNotContainsString('sensitive-', serialize([$logger->records, $this->events]));
         } finally {
             $owner->release();
@@ -278,7 +278,7 @@ final class QueryObservabilityTest extends TestCase
         $query->paginate(2, 1);
         $signals = $read ? ['error', 'fallback'] : ['miss', 'error'];
         $this->assertSame([...$signals, ...$signals], array_column($this->events, 'outcome'));
-        $this->assertSame(['search', 'count', 'search'], array_column($client->calls, 'method'));
+        $this->assertSame(['search', 'search'], array_column($client->calls, 'method'));
         $this->assertStringNotContainsString('sensitive-', serialize([$logger->records, $this->events]));
     }
 }

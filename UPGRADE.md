@@ -1,5 +1,10 @@
 # 升级指南
 
+## 从 2.1.0 升级到开发版
+
+- 自定义客户端、代理和分页测试替身需要保留 `track_total_hits=true` 对应的精确 `hits.total`。检查按请求类型统计的监控和断言，普通分页现在通常只发一次搜索，分组与独立计数仍可能发出多次请求。
+- 游标请直接沿用生成的链接，浮点排序建议使用 `serialize_precision=-1`。PIT 客户端应保留完整的排序数组，包含 ES 追加的 `_shard_doc`。建议对需固定查询输入的导出启用[严格模式](README.md#严格导出)。
+
 ## 从 2.0.0 升级到 2.1.0
 
 先备份应用代码、`composer.json`、`composer.lock`、环境变量和已发布的配置。直接从 1.x 升级时，请同时检查下方的 [2.0.0 升级项](#从-100-升级到-200)，特别是子类方法签名。
@@ -150,7 +155,7 @@ $rows = $query->where('tenant_id', 'term', $tenantId, 'filter')
 
 ## 4. 调整分页、缓存和写入策略
 
-- **分页**　`paginate()` 分别请求计数和记录。`total()` 保留匹配总数，`lastPage()` 与链接只覆盖可读窗口。越过窗口默认抛错，关闭异常后仅返回窗口剩余记录或空页，并保留请求页码。无需总数时用 `simplePaginate()`，它只执行一次搜索且绕过结果缓存。
+- **分页**　`paginate()` 的 `total()` 保留匹配总数，`lastPage()` 与链接只覆盖可读窗口。越过窗口默认抛错，关闭异常后仅返回窗口剩余记录或空页，并保留请求页码。无需总数时用 `simplePaginate()`，它只执行一次搜索且绕过结果缓存。
 - **深分页**　`cursorPaginate()` 需要稳定且唯一的排序组合，按返回的 `nextPageUrl()` 续页。并发写入期间的完整导出使用 `pitIterator()`。默认 Scroll 需要 Laravel 请求与会话，升级前的会话请重新开始，后续使用新的 `scroll_token`。
 - **缓存**　结果缓存默认关闭。启用后普通查询和分页共用第 5 版键格式，旧条目按原 TTL 过期。默认策略下简单查询按基准 TTL 的 6 倍缓存，若要固定 300 秒，使用 `cacheStrategy('custom')->cacheTTL(300)`。覆写 `processResults()` 的子类默认绕过缓存。仅当相同标识保证相同可见字段时，才通过 `resultCacheScope(): ?string` 返回包含角色与输出规则版本的标识。
 - **写后可见性**　单文档和批量操作可选 `ES_WRITE_REFRESH=wait_for`。关闭自动刷新时改用显式刷新。按条件写入只支持布尔型 `ES_BY_QUERY_REFRESH`。在包外写入或切换别名后，对受影响名称执行 `QueryBuilder::clearIndexCache($name)`，并在每个常驻进程调用 `QueryBuilder::clearMappingCache($name)` 或重新加载进程。

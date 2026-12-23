@@ -31,12 +31,15 @@ final class AutoPaginationBoundaryTest extends TestCase
             $this->insertRanks($client, $index, 1, 200001);
             $indices->refresh($index);
             $query = (new QueryBuilder($client, $index))->withCache(false)->orderBy('rank');
-            $snapshot = $this->read($query, 200001, [1, 2]);
+            // 同一版本的普通首页可以为自动选型提供总数，但 Scroll 必须另开快照。
+            $cached = (clone $query)->withCache();
+            $this->assertSame(200001, $cached->paginate(2, 1)->total());
+            $snapshot = $this->read($cached, 200001, [1, 2]);
             $this->assertNotNull($snapshot->scroll_token);
             try {
                 // 删除第一条使快照和实时排序错开。第二个窗口的首页恰好还用普通页码。
                 $docs->delete($index, 1, ['refresh' => true]);
-                $ordinary = $this->read($query, 200000, [2, 3]);
+                $ordinary = $this->read($cached, 200000, [2, 3]);
                 $this->assertNull($ordinary->scroll_token);
                 $docs->index($index, 200002, ['rank' => 200002], ['refresh' => true]);
                 $next = $this->read($query, 200001, [4, 5], $ordinary->nextPageUrl());

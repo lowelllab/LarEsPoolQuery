@@ -55,12 +55,20 @@ final class SearchAfterPage
             if ($count > $size) {
                 throw new UnexpectedValueException('search_after returned too many hits.');
             }
-            foreach ($hits as $hit) {
+            $changes = [];
+            foreach ($hits as $i => $hit) {
                 $sort = $hit['sort'] ?? null;
-                if (!is_array($sort) || !array_is_list($sort) || count($sort) !== $width || $sort === $after) {
+                if (!self::validPosition($sort, $width, $after)) {
                     throw new UnexpectedValueException('Missing, malformed or repeated search_after sort values.');
                 }
-                SearchAfterPaginator::cursor($sort);
+                $replacement = SearchAfterPaginator::snapshotSort($hit);
+                if ($replacement !== null) {
+                    $changes[$i] = $replacement;
+                }
+            }
+            if ($changes) {
+                $hits = array_replace($hits, $changes);
+                $response['hits']['hits'] = $hits;
             }
 
             $full = $count === $size;
@@ -94,6 +102,37 @@ final class SearchAfterPage
         throw new RuntimeException('Cursor scan exceeded cursor_max_requests. Move filters into the query or use pitIterator().');
     }
 
+    /** 缓存只包含实际交付行。允许过滤后为空，存在下一页则本页一定已经填满。 */
+    public static function validCached(
+        array $items,
+        array $page,
+        int $perPage,
+        int $width,
+        ?array $after,
+        bool $includeIndex,
+    ): bool {
+        [, $more, $last] = $page;
+        if (!is_bool($more) || !array_is_list($items) || count($items) > $perPage
+            || ($more && count($items) !== $perPage)) {
+            return false;
+        }
+        foreach ($items as $row) {
+            if (!is_array($row) || !(is_int($row['_id'] ?? null) || is_string($row['_id'] ?? null))
+                || ($includeIndex && (!is_string($row['_index'] ?? null) || trim($row['_index']) === ''))
+                || !self::validPosition($row['_sort'] ?? null, $width, $after)) {
+                return false;
+            }
+            SearchAfterPaginator::cursor($row['_sort']);
+        }
+        return $last === ($items[array_key_last($items)]['_sort'] ?? null);
+    }
+
+    private static function validPosition(mixed $sort, int $width, ?array $after): bool
+    {
+        return is_array($sort) && array_is_list($sort) && count($sort) === $width
+            && ($after === null || !SearchAfterPaginator::samePosition($sort, $after));
+    }
+
     /** 只允许保序删行和字段整形，不能由处理器重排、复制或伪造下一页边界。 */
     private static function positions(array $hits, Collection $visible, bool $includeIndex): array
     {
@@ -120,7 +159,7 @@ final class SearchAfterPage
 
     private static function checkBoundary(array $hits, int $index): void
     {
-        if ($hits[$index]['sort'] === $hits[$index + 1]['sort']) {
+        if (SearchAfterPaginator::samePosition($hits[$index]['sort'], $hits[$index + 1]['sort'])) {
             throw new InvalidArgumentException(
                 'Ambiguous search_after page boundary. Append a unique sortable field or use pitIterator().'
             );

@@ -15,7 +15,7 @@ final class ExecutionIsolationTest extends TestCase
     public function test_metrics_are_local_to_one_request_and_never_supply_document_or_distinct_totals(): void
     {
         $client = new FakeEsClient([], [
-            'hits' => ['hits' => []],
+            'hits' => ['total' => 3, 'hits' => [['_id' => '1'], ['_id' => '2'], ['_id' => '3']]],
             'aggregations' => [
                 'total' => ['value' => 2], 'max_id' => ['value' => 10], 'missing_group' => ['doc_count' => 0],
             ],
@@ -27,18 +27,18 @@ final class ExecutionIsolationTest extends TestCase
         $this->assertSame(3, $query->count());
         $this->assertSame(3, $query->paginate(5, 1)->total());
         $this->assertSame($before, $query->toDslJson());
-        $this->assertSame(['search', 'count', 'count', 'search'], array_column($client->calls, 'method'));
+        $this->assertSame(['search', 'count', 'search'], array_column($client->calls, 'method'));
         $metric = $client->calls[0]['params'];
         $this->assertSame(0, $metric['size']);
         $this->assertArrayNotHasKey('from', $metric);
         $this->assertArrayNotHasKey('_source', $metric);
         $this->assertArrayNotHasKey('sort', $metric['body']);
-        $this->assertArrayNotHasKey('aggs', $client->calls[3]['params']['body']);
+        $this->assertArrayNotHasKey('aggs', $client->calls[2]['params']['body']);
 
         $query->aggregate('max', 'id', 'max_id');
-        $this->assertSame(['max_id'], array_keys($client->calls[4]['params']['body']['aggs']));
+        $this->assertSame(['max_id'], array_keys($client->calls[3]['params']['body']['aggs']));
         $this->assertSame(2, $query->distinct('status')->count());
-        $this->assertSame($query->returnSearchAggrCount('status'), $client->calls[5]['params']['body']['aggs']);
+        $this->assertSame($query->returnSearchAggrCount('status'), $client->calls[4]['params']['body']['aggs']);
     }
 
     public function test_count_honours_scoped_params_without_accepting_injected_metrics_or_hit_options(): void

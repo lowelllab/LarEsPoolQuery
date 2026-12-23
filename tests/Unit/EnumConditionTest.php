@@ -52,7 +52,7 @@ final class EnumConditionTest extends TestCase
             $query->get();
             $query->paginate(5, 1);
         }
-        $this->assertSame(['search', 'count', 'search'], array_column($client->calls, 'method'));
+        $this->assertSame(['search', 'search'], array_column($client->calls, 'method'));
         $bool = $client->calls[0]['params']['body']['query']['bool'];
         $this->assertSame([0, '0'], $bool['must'][0]['terms']['code']);
         $this->assertSame([
@@ -74,7 +74,7 @@ final class EnumConditionTest extends TestCase
             $query->get();
             $query->paginate(5, 1);
         }
-        $this->assertSame(['search', 'count', 'search', 'search', 'count', 'search'], array_column($client->calls, 'method'));
+        $this->assertSame(['search', 'search', 'search', 'search'], array_column($client->calls, 'method'));
     }
 
     public function test_native_clauses_injected_by_extensions_cannot_hide_relative_dates(): void

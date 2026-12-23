@@ -15,6 +15,7 @@ use Lowell\EsQueryBuilder\Index\IndexManager;
 use Lowell\EsQueryBuilder\Observability\Telemetry;
 use Lowell\EsQueryBuilder\Query\QueryBuilder;
 use Lowell\EsQueryBuilder\Tests\TestCase;
+use PHPUnit\Framework\Attributes\TestWith;
 use RuntimeException;
 
 final class CacheVisibilityTest extends TestCase
@@ -67,6 +68,44 @@ final class CacheVisibilityTest extends TestCase
     {
         return (new QueryBuilder($this->client, $this->index, ['cache_enabled' => true]))
             ->orderBy('num')->cacheFullResult()->take(10);
+    }
+
+    #[TestWith(['paginate'])]
+    #[TestWith(['cursorPaginate'])]
+    #[TestWith(['autoPaginate'])]
+    public function test_write_after_first_response_cannot_mix_page_versions(string $method): void
+    {
+        $this->docs->index($this->index, 1, ['num' => 1]);
+        $query = $this->esQuery()->withCache();
+        $previous = Telemetry::forClient($this->client);
+        $calls = [];
+        // 确定性地在第一份响应返回后、分页结果写入缓存前完成两次可见写入。
+        Telemetry::register($this->client, ['observer' => function (array $event) use (&$calls): void {
+            if ($event['type'] !== 'request' || !in_array($event['operation'], ['count', 'search'], true)) {
+                return;
+            }
+            $calls[] = $event['operation'];
+            if (count($calls) === 1) {
+                $this->docs->index($this->index, 2, ['num' => 2]);
+                $this->docs->index($this->index, 3, ['num' => 3]);
+            }
+        }]);
+        try {
+            $first = $query->$method(2);
+            $this->assertSame([1], array_column($first->items(), 'num'));
+            $this->assertSame(1, $first->total());
+            $this->assertFalse($first->hasMorePages());
+            $this->assertSame(['search'], $calls);
+            for ($i = 0; $i < 2; ++$i) {
+                $new = $query->$method(2);
+                $this->assertSame([1, 2], array_column($new->items(), 'num'));
+                $this->assertSame(3, $new->total());
+                $this->assertTrue($new->hasMorePages());
+                $this->assertSame(['search', 'search'], $calls);
+            }
+        } finally {
+            Telemetry::register($this->client, $previous);
+        }
     }
 
     private function assertWindows(QueryBuilder $query, array $numbers): void

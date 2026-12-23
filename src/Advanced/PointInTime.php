@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Lowell\EsQueryBuilder\Advanced;
 
+use BackedEnum;
 use Generator;
 use InvalidArgumentException;
 use LogicException;
@@ -12,6 +13,7 @@ use Lowell\EsQueryBuilder\Contracts\EsClientInterface;
 use Lowell\EsQueryBuilder\Contracts\PointInTimeClientInterface;
 use Lowell\EsQueryBuilder\Pagination\SearchAfterPaginator;
 use Lowell\EsQueryBuilder\Query\QueryValidator;
+use Lowell\EsQueryBuilder\Support\QueryStructure;
 use Lowell\EsQueryBuilder\Support\WriteGuard;
 use RuntimeException;
 use Throwable;
@@ -59,7 +61,7 @@ final class PointInTime
         foreach (['query', 'post_filter'] as $key) {
             QueryValidator::assertQueryBooleans($body[$key] ?? null, "PIT {$key}");
         }
-        $body['sort'] = self::sort(array_key_exists('sort', $body) ? $body['sort'] : []);
+        [$body['sort'], $position, $order] = self::sort(array_key_exists('sort', $body) ? $body['sort'] : []);
         $body['size'] = $pageSize;
         $body['track_total_hits'] = $strict ? true : ($body['track_total_hits'] ?? false);
 
@@ -71,7 +73,9 @@ final class PointInTime
         $opened = $client->openPointInTime(['index' => $index, 'keep_alive' => $keepAlive]);
         $id = self::id($opened['id'] ?? null);
         $finished = false;
+        $total = null;
         $remaining = null;
+        $previousPage = [];
         try {
             ResponseGuard::assertComplete($opened);
             do {
@@ -82,9 +86,13 @@ final class PointInTime
                     $id = self::id($response['pit_id']);
                 }
                 ResponseGuard::assertComplete($response);
-                $hits = self::validatedHits($response, $body, $strict);
+                $hits = self::validatedHits($response, $body, $strict, $position, $order, $previousPage);
                 if ($strict) {
-                    $remaining ??= ResponseGuard::exactTotal($response, 'Strict PIT');
+                    if ($remaining === null) {
+                        $total = $remaining = ResponseGuard::exactTotal($response, 'Strict PIT');
+                    } elseif (isset($response['hits']['total']) && ResponseGuard::exactTotal($response, 'Strict PIT') !== $total) {
+                        throw new UnexpectedValueException('Strict PIT snapshot total changed.');
+                    }
                     if (count($hits) !== min($remaining, $pageSize)) {
                         throw new UnexpectedValueException('Strict PIT page does not match the remaining hit count.');
                     }
@@ -124,16 +132,24 @@ final class PointInTime
     }
 
     /** 先校验整页，避免不完整或重复的游标导致输出重复、漏读或无限循环。 */
-    private static function validatedHits(array $response, array $body, bool $strict): array
-    {
+    private static function validatedHits(
+        array $response,
+        array $body,
+        bool $strict,
+        int $position,
+        string $order,
+        array &$previousPage,
+    ): array {
         $hits = $response['hits']['hits'] ?? null;
         if (!is_array($hits) || !array_is_list($hits) || count($hits) > $body['size']) {
             throw new UnexpectedValueException('Invalid PIT search hits.');
         }
         $after = $body['search_after'] ?? null;
-        $previous = null;
-        $order = $strict ? self::shardDocOrder($body['sort']) : null;
-        foreach ($hits as $hit) {
+        $previous = $after;
+        $last = count($body['sort']) - 1;
+        $seen = [];
+        $changes = [];
+        foreach ($hits as $i => $hit) {
             $sort = is_array($hit) ? ($hit['sort'] ?? null) : null;
             if (!is_array($sort) || !array_is_list($sort) || count($sort) !== count($body['sort'])
                 || $sort === $after || $sort === $previous) {
@@ -142,35 +158,41 @@ final class PointInTime
             if ($strict && (!is_string($hit['_id'] ?? null) || $hit['_id'] === '')) {
                 throw new UnexpectedValueException('Strict PIT requires a document ID for every hit.');
             }
-            SearchAfterPaginator::cursor($sort);
-            if ($order !== null) {
-                self::assertShardDocOrder($sort[0], $previous[0] ?? $after[0] ?? null, $order);
+            $replacement = SearchAfterPaginator::snapshotSort($hit);
+            if ($replacement !== null) {
+                $changes[$i] = $replacement;
+            }
+            // 业务排序键变化时，分片序号可以回落。不对业务字段的缺失值、格式或升降序作推断。
+            $boundary = $previous !== null && SearchAfterPaginator::samePosition($sort, $previous, $position)
+                ? $previous[$position] : null;
+            $value = self::shardDocValue($sort[$position]);
+            if ($last !== $position && (string) $value !== (string) self::shardDocValue($sort[$last])) {
+                throw new UnexpectedValueException('Inconsistent PIT _shard_doc values.');
+            }
+            self::assertShardDocOrder($value, $boundary, $order);
+            if ($position > 0) {
+                // 同一 PIT 中 _shard_doc 标识唯一命中。仅保留相邻页，不能按可能跨索引重复的 _id 去重。
+                if (isset($seen[$value]) || isset($previousPage[$value])) {
+                    throw new UnexpectedValueException('Repeated PIT _shard_doc across sort groups.');
+                }
+                $seen[$value] = true;
             }
             $previous = $sort;
         }
-        return $hits;
+        $previousPage = $seen;
+        return $changes ? array_replace($hits, $changes) : $hits;
     }
 
-    /** 只有单独按 _shard_doc 排序时，才可直接比较相邻命中及跨页边界。 */
-    private static function shardDocOrder(array $sort): ?string
-    {
-        if ($sort === ['_shard_doc']) {
-            return 'asc';
-        }
-        if (count($sort) !== 1 || !isset($sort[0]['_shard_doc'])) {
-            return null;
-        }
-        $options = $sort[0]['_shard_doc'];
-        $order = is_string($options) ? $options : (((array) $options)['order'] ?? 'asc');
-        $order = is_string($order) ? strtolower($order) : null;
-        return in_array($order, ['asc', 'desc'], true) ? $order : null;
-    }
-
-    private static function assertShardDocOrder(mixed $value, int|string|null $previous, string $order): void
+    private static function shardDocValue(mixed $value): int|string
     {
         if (!(is_int($value) && $value >= 0) && !(is_string($value) && preg_match('/^(?:0|[1-9][0-9]*)$/D', $value))) {
-            throw new UnexpectedValueException('Strict PIT requires a non-negative integer _shard_doc.');
+            throw new UnexpectedValueException('PIT requires a non-negative integer _shard_doc.');
         }
+        return $value;
+    }
+
+    private static function assertShardDocOrder(int|string $value, int|string|null $previous, string $order): void
+    {
         if ($previous === null) {
             return;
         }
@@ -183,34 +205,50 @@ final class PointInTime
             $comparison = (strlen($value) <=> strlen($previous)) ?: strcmp($value, $previous);
         }
         if ($order === 'asc' ? $comparison <= 0 : $comparison >= 0) {
-            throw new UnexpectedValueException('Strict PIT _shard_doc values are out of order.');
+            throw new UnexpectedValueException('PIT _shard_doc values are out of order.');
         }
     }
 
-    /** 显式追加唯一的分片内文档序号，业务排序相同时也有稳定游标。 */
+    /** @return array{array, int, string} 最终排序、首个 _shard_doc 的位置和方向。 */
     private static function sort(mixed $sort): array
     {
         if (!is_array($sort) || !array_is_list($sort)) {
             $sort = [$sort];
         }
         $result = [];
-        $hasShardDoc = false;
         foreach ($sort as $entry) {
             if (is_string($entry) && trim($entry) !== '') {
                 $result[] = $entry;
-                $hasShardDoc = $hasShardDoc || $entry === '_shard_doc';
             } elseif (is_array($entry) && !array_is_list($entry)) {
                 foreach ($entry as $field => $options) {
                     $result[] = [$field => $options];
-                    $hasShardDoc = $hasShardDoc || $field === '_shard_doc';
                 }
             } else {
                 throw new InvalidArgumentException('PIT sort expects field names or sort objects.');
             }
         }
-        if (!$hasShardDoc) {
+        // ES 7/8/9 在末项不是 _shard_doc 时自动补一列，即使前面已经指定过。
+        $last = end($result);
+        if ($last !== '_shard_doc' && !(is_array($last) && array_key_exists('_shard_doc', $last))) {
             $result[] = ['_shard_doc' => 'asc'];
         }
-        return $result;
+        foreach ($result as $position => $entry) {
+            if ($entry === '_shard_doc') {
+                return [$result, $position, 'asc'];
+            }
+            if (is_array($entry) && array_key_exists('_shard_doc', $entry)) {
+                $options = $entry['_shard_doc'];
+                $values = QueryStructure::read($options);
+                $order = $values === null ? $options : ($values['order'] ?? 'asc');
+                if ($order instanceof BackedEnum && !$order instanceof \JsonSerializable) {
+                    $order = $order->value;
+                }
+                if (is_string($order) && in_array(strtolower($order), ['asc', 'desc'], true)) {
+                    return [$result, $position, strtolower($order)];
+                }
+                break;
+            }
+        }
+        throw new InvalidArgumentException('PIT _shard_doc direction must be asc or desc.');
     }
 }
