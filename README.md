@@ -249,6 +249,27 @@ $doubleStock = $row['_fields']['double_stock'][0] ?? null;
 - 字段推断使用当前 ES Mapping。调用 `loadFieldMapping()` 会用手动规则替换自动映射。两种模式下，当前映射缺少的字段均可由 Laravel 的 `es-fields` 配置补充。先按完整索引名或别名选择配置项，没有对应项时才尝试去掉 `elasticsearch.prefix`。例如 `'products' => ['sku' => ['type' => 'keyword']]`。可用完整点路径或嵌套的 `properties` 和 `fields`，已知的映射冲突仍需显式处理。
 - Redis、FileStore 等支持锁的共享仓库会初始化 Mapping 及拓扑版本，即使关闭结果缓存也会在首次推断时核对版本。版本键被逐出后会生成新值，避免把过期前后的两次缺失当作同一版本。此过程不写入搜索结果。已编译的条件不会自动重写，切换别名或修改映射后请用 `newQuery()` 重新构造条件，并重新应用业务过滤。
 
+### Mapping 字段别名与 LIKE 空白
+
+如果 Mapping 定义了 `short → title`，且 `title` 是带 `keyword` 子字段的 `text`，`where('short', 'Red')` 会生成 `match`，`match_phrase` 也可以直接用 `short`。查询 `where('short', 'like', 'Red F%')` 时，构建器使用真实存在的 `title.keyword`。读取 `_source` 仍要选择真实字段，例如 `select('title as short')`。
+
+跨索引时会逐个解析字段别名。各来源目标类型兼容时，原生字段别名查询可以继续使用。自动改写到子字段还要求所有来源都声明了该字段且目标路径一致，否则会抛出 `InvalidArgumentException`，避免把未声明别名的来源一起查出。可以统一 Mapping、缩小索引范围，或设置 `like_prefers_keyword_subfield=false` 直接在原字段上匹配。后者对分词文本匹配的是索引词项。更改字段别名指向后，请用 `newQuery()` 重新构建条件。
+
+默认情况下，`like` 和 `not like` 会先用 PHP `trim()` 去掉模式首尾空白。SKU 等字段需要保留这些字符时，可按构建器开启，也可配置 `ES_LIKE_PRESERVE_WHITESPACE=true`。
+
+```php
+$stock = new \Lowell\EsQueryBuilder\Query\QueryBuilder($client, 'stock', [
+    'like_preserve_whitespace' => true,
+]);
+
+// keyword 字段有 'AB'、'AB ' 和 ' AB' 三个值
+$trailing = $stock->newQuery()->where('sku', 'like', '% ')->get();       // 仅 'AB '
+$leading = $stock->newQuery()->where('sku', 'like', ' %')->get();        // 仅 ' AB'
+$other = $stock->newQuery()->where('sku', 'not like', '% ')->get();      // 'AB' 和 ' AB'
+```
+
+两种模式都拒绝空串和经 `trim()` 后为空的模式。`%` 和 `_` 分别匹配任意长度和单个字符，输入中的 `*`、`?` 与反斜杠按字面量转义。需要匹配纯空白值时，可对 `keyword` 字段使用显式 `term`。
+
 ## 重要行为
 
 | 配置 / 行为 | 说明 |
@@ -260,6 +281,7 @@ $doubleStock = $row['_fields']['double_stock'][0] ?? null;
 | `elasticsearch.prefix` | 容器解析 `default_index` 时自动前置；名字已带前缀则不重复拼接 |
 | `cache_ttl` | default 策略的基准：复杂查询 = 基准，简单查询 = 6 倍；`cache_strategy=custom` 时直接使用 |
 | `like_prefers_keyword_subfield`（默认 true） | 给 `where()` 传入 `like` 或 `not like` 来生成 `wildcard` DSL。text 存在 `.keyword` 时优先使用该子字段，无子字段或配置为 false 时使用原字段 |
+| `like_preserve_whitespace`（默认 false） | 开启后保留 `like` 和 `not like` 模式首尾的空白。构造器参数优先于宿主配置 |
 | 非法值拦截 | 除 `in`/`not in`/`between`/`not between`（及 date 的 `=` 两元组）外，操作符收到列表值（`['a','b']`）直接抛 `InvalidArgumentException`；选项数组请用关联形态 `['query'=>..., 'operator'=>...]` |
 | 非法条件拦截 | 不支持的操作符、`between` 参数个数不对、`dis_max` 传标量、bool 子句名拼错，一律抛 `InvalidArgumentException`，不再静默丢弃条件（丢条件会让过滤失效） |
 | `query_string` 转义 | 除保留字符外，还会把大写 `AND`/`OR`/`NOT`/`TO` 降为小写。Lucene 只认大写形态，否则用户输入 `NOT 任意词` 可命中全库 |
@@ -383,6 +405,25 @@ $qb->where('status', 1)->where(function ($q) {
 $qb->where('status', 1)->orWhere('name_cn', 'match', '沙发')->minimumShouldMatch(0);
 ```
 
+### 子类追加过滤时保留原分组
+
+对于 `orWhere('category', 'term', 'book')->minimumShouldMatch('75%')`，只有一条 `should`，75% 向下取整为 0。纯 `should` 组仍要求命中一项。若把价格过滤直接加到同一层，满足价格条件的笔也能返回，书籍条件只影响评分。构建器会保留显式百分比。若业务始终要求至少一项，请明确使用 `minimumShouldMatch(1)`。
+
+子类需要给所有查询加上固定条件时，可将原查询放入外层 `must`，再在外层添加 `filter`。搜索和计数沿用相同的过滤规则，原组的阈值和评分均保留。
+
+```php
+protected function buildParams(bool $count = false): array
+{
+    $params = parent::buildParams($count);
+    $original = $params['body']['query'] ?? ['match_all' => new \stdClass()];
+    $params['body']['query'] = ['bool' => [
+        'must' => [$original],
+        'filter' => [['range' => ['cost' => ['gte' => 1]]]],
+    ]];
+    return $params;
+}
+```
+
 ## 嵌套属性多选
 
 按仓库示例的 `product_param` 映射，以下查询筛选蓝色或红色的实木商品。每个属性对应一个 `nested`。属性名和值在同一子对象内匹配，不同属性可以来自不同子对象。
@@ -449,7 +490,9 @@ $control = (clone $query)->optimizeDsl(false);   // 按原始结构执行对照�
 
 原生 `knn` 子查询自身算一个叶子，`knn.filter` 中的单个过滤条件或条件列表另行计数。过滤组内 `must` 或 `filter` 与 `should` 共存时，须显式填写 `minimum_should_match`。例如传给 `whereDisMax()` 的向量查询中，`filter` 下的 `terms` 包含两种颜色，`terms_values` 就增加 2。向量坐标、脚本参数和同名业务字段不计入候选数。这个检查限于 `query` 和 `post_filter` 内的查询节点。原生 kNN 仍绕过结果缓存，严格 PIT 仍拒绝该查询。
 
-`dsl_bytes` 和 `optimized_bytes` 分别为优化前后整个 `body` 的紧凑 JSON 字节数，包括构建器放入 body 的排序和聚合。外层 SDK 参数、HTTP 头、压缩和 PIT 运行时游标不计入。`warnings` 仅包含超限指标与数字。预览普通搜索时不拦截、不记录告警。实际执行时按各自请求体检查，分页的计数和搜索分别检查。
+`dsl_bytes` 和 `optimized_bytes` 分别为优化前后整个 `body` 的紧凑 JSON 字节数，包括排序和聚合。默认 SDK 编码会保留浮点数的小数部分，包括 `1.0`、`0.0` 和 `-0.0`。例如同一查询中把 100 个整数换成对应的整数值浮点数，正文会多 200 字节。可用 `strlen($query->toDslJson())` 核对优化后的预览大小。格式化预览中的缩进不计入阈值。
+
+预览不发送请求，也不拦截或记录告警。`warnings` 仅包含超限指标与数字。执行时按各自请求体检查，包括分页追加的精确计数选项和必要的独立计数。`max_dsl_bytes` 恰好等于正文大小时允许执行，超过上限按 `mode` 告警或拒绝。普通预览不包括 PIT 运行时游标、外层 SDK 参数、HTTP 头和压缩。第三方客户端或自定义序列化器的编码可能不同，此时该值仅作为估算。
 
 配置位于 `elasticsearch.query_builder.optimization`。已发布配置的应用请合并新增配置。也可在构造器第三个参数中局部覆盖。下列阈值仅演示配置方式。
 

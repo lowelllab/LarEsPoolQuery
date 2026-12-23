@@ -26,7 +26,7 @@ trait FieldMapping
     protected $fieldAnalyzers = [];
     /** @var list<string> 通过别名查询时，记录 getMapping 返回的物理索引。 */
     private array $mappingSources = [];
-    /** @var array<string, array{type?:true, keyword?:true}> 仅记录影响字段推断的差异。 */
+    /** @var array<string, array{type?:true, keyword?:true, alias?:true}> 仅记录影响字段推断的差异。 */
     private array $mappingConflicts = [];
     /** @var array<string, int> 仅部分物理索引已映射的字段，后续写入可能引入冲突。 */
     private array $partialMappingFields = [];
@@ -350,6 +350,12 @@ trait FieldMapping
         if (($queryRule['type'] ?? null) !== 'text' || empty($queryRule['has_keyword_subfield'])) {
             return $field;
         }
+        // 缺少别名的来源也可能含有同名真实字段。改写后会把这些来源的记录也纳入查询。
+        if (isset($queryRule['alias_target'], $this->partialMappingFields[$field])) {
+            throw new InvalidArgumentException(
+                "Cannot rewrite field alias \"{$field}\" to a keyword subfield across partially mapped indices."
+            );
+        }
         $subfield = $queryRule['keyword_subfield'] ?? null;
         return is_string($subfield) && $subfield !== '' ? $subfield : $field;
     }
@@ -462,6 +468,18 @@ trait FieldMapping
     {
         //从映射中获取字段实际配置（支持嵌套字段解析）
         $fieldMapping = $this->getFieldMapping($field);
+        $target = $field;
+        if (($fieldMapping['type'] ?? null) === 'alias') {
+            $target = $fieldMapping['path'] ?? null;
+            if (!is_string($target) || trim($target) === '') {
+                throw new InvalidArgumentException("Missing mapping alias target for field \"{$field}\".");
+            }
+            // 多来源映射必须用该别名所在索引的定义。单索引和手动后备规则按需查找。
+            $fieldMapping = $fieldMapping['_target'] ?? $this->getFieldMapping($target);
+            if (!is_array($fieldMapping) || !self::isAliasTarget($fieldMapping)) {
+                throw new InvalidArgumentException("Invalid mapping alias target for field \"{$field}\".");
+            }
+        }
         $fieldType = $fieldMapping['type'] ?? 'text'; //默认按文本处理
 
         //基础规则初始化
@@ -471,6 +489,9 @@ trait FieldMapping
             'supports' => [],
             'default_operator' => 'term', //默认操作符
         ];
+        if ($target !== $field) {
+            $rule['alias_target'] = $target;
+        }
 
         //根据字段类型配置支持的查询操作和默认行为
         switch ($fieldType) {
@@ -494,8 +515,8 @@ trait FieldMapping
                 break;
 
             case 'text':
-                //解析所有子字段（multi-fields）
-                $subfields = $this->parseSubfields($field, $fieldMapping);
+                // ES 可以直接搜索字段别名，但不会为别名生成同名 multi-fields。
+                $subfields = $this->parseSubfields($target, $fieldMapping);
 
                 //提取主字段分析器信息
                 $rule['analyzer'] = $fieldMapping['analyzer'] ?? null;
@@ -572,19 +593,17 @@ trait FieldMapping
         $this->mappingSources = array_values(array_diff(array_map('strval', array_keys($mapping)), [$this->index]));
         $this->mappingConflicts = [];
         $this->partialMappingFields = [];
-        if (count($mapping) > 1) {
-            $counts = [];
-            foreach ($mapping as $index) {
-                self::countMappedPaths($index['mappings']['properties'] ?? [], $counts);
-            }
-            $total = count($mapping);
-            $this->partialMappingFields = array_filter($counts, static fn (int $count) => $count < $total);
-        }
+        $total = count($mapping);
         $first = array_shift($mapping);
         $this->esFieldMapping = $first['mappings'] ?? [];
-        foreach ($mapping as $index) {
-            $this->esFieldMapping['properties'] ??= [];
-            $this->mergeMappedFields($this->esFieldMapping['properties'], $index['mappings']['properties'] ?? []);
+        if ($total > 1) {
+            $counts = [];
+            $this->esFieldMapping['properties'] = $this->resolveMappedPaths($this->esFieldMapping, $counts);
+            foreach ($mapping as $index) {
+                $fields = $this->resolveMappedPaths($index['mappings'] ?? [], $counts);
+                $this->mergeMappedFields($this->esFieldMapping['properties'], $fields);
+            }
+            $this->partialMappingFields = array_filter($counts, static fn (int $count) => $count < $total);
         }
         $this->fieldAnalyzers = [];
         $this->flattenFieldMapping('', $this->esFieldMapping['properties'] ?? []);
@@ -592,17 +611,40 @@ trait FieldMapping
         return $this;
     }
 
-    private static function countMappedPaths(array $fields, array &$counts, string $prefix = ''): void
+    private static function isAliasTarget(array $definition): bool
     {
+        $type = $definition['type'] ?? null;
+        return is_string($type) && !in_array($type, ['', 'alias', 'object', 'nested'], true);
+    }
+
+    /** 在合并前按物理索引解析别名。另一来源可能有同名目标，但定义与本别名无关。 */
+    private function resolveMappedPaths(array $root, array &$counts, string $prefix = '', ?array $fields = null): array
+    {
+        $fields ??= $root['properties'] ?? [];
         foreach ($fields as $name => $definition) {
             $path = $prefix . $name;
             $counts[$path] = ($counts[$path] ?? 0) + 1;
+            if (($definition['type'] ?? null) === 'alias') {
+                $target = $definition['path'] ?? null;
+                $resolved = is_string($target) && trim($target) !== ''
+                    ? self::findMappedField($root, explode('.', $target)) : null;
+                if ($resolved === null || !self::isAliasTarget($resolved)) {
+                    $this->mappingConflicts[$path]['alias'] = true;
+                } else {
+                    $fields[$name]['_target'] = $resolved;
+                }
+                continue;
+            }
             foreach (['properties', 'fields'] as $key) {
                 if (isset($definition[$key])) {
-                    self::countMappedPaths($definition[$key], $counts, $path . '.');
+                    $children = $this->resolveMappedPaths($root, $counts, $path . '.', $definition[$key]);
+                    if ($children !== $definition[$key]) {
+                        $fields[$name][$key] = $children;
+                    }
                 }
             }
         }
+        return $fields;
     }
 
     /** 某索引未映射该字段时，按其余索引的定义推断。分析器由 ES 按索引选择。 */
@@ -615,11 +657,14 @@ trait FieldMapping
             }
             $field = $prefix . $name;
             $current = $fields[$name];
-            if (self::mappingFamily($current) !== self::mappingFamily($definition)) {
+            $left = $current['_target'] ?? $current;
+            $right = $definition['_target'] ?? $definition;
+            if (self::mappingFamily($left) !== self::mappingFamily($right)) {
                 $this->mappingConflicts[$field]['type'] = true;
             }
-            if (($current['type'] ?? null) === 'text'
-                && ($current['fields']['keyword']['type'] ?? null) !== ($definition['fields']['keyword']['type'] ?? null)) {
+            if (($left['type'] ?? null) === 'text'
+                && (($left['fields']['keyword']['type'] ?? null) !== ($right['fields']['keyword']['type'] ?? null)
+                    || (isset($left['fields']['keyword']) && ($current['path'] ?? $field) !== ($definition['path'] ?? $field)))) {
                 $this->mappingConflicts[$field]['keyword'] = true;
             }
             foreach (['properties', 'fields'] as $key) {
@@ -646,6 +691,9 @@ trait FieldMapping
         $this->refreshInvalidatedMapping();
         $checked = $this->checkDynamicMapping($field);
         $conflict = $this->mappingConflicts[$field] ?? null;
+        if (isset($conflict['alias'])) {
+            throw new InvalidArgumentException("Invalid mapping alias target for field \"{$field}\" in one or more indices.");
+        }
         if ($conflict === null) {
             return $checked;
         }

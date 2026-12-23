@@ -2,6 +2,10 @@
 
 ## 从 2.1.0 升级到开发版
 
+- 检查使用 Mapping 字段别名的查询。构建器按目标类型推断等值与全文操作。多个来源不能一致地改写到同一子字段时，自动 `like` 和 `not like` 会明确报错。更改 Mapping 后用 `newQuery()` 重新构建查询。
+- `like_preserve_whitespace` 默认关闭。SKU 或固定宽度编码需要首尾空格时，先用代表性模式核对命中范围。已发布 Laravel 配置的应用需把该项合并到 `elasticsearch.query_builder`，再设置 `ES_LIKE_PRESERVE_WHITESPACE=true` 并更新配置缓存。检查子类追加的过滤是否保留了 [原布尔分组](README.md#子类追加过滤时保留原分组)。
+- `toSql()`、`toDslJson()` 和 DSL 字节统计会保留浮点数的 `.0`。更新依赖精确 JSON 字符串的测试，并复核浮点向量、大量数字候选值的 `max_dsl_bytes` 预算。可先使用 `mode=warn` 观察，再决定是否切换到 `throw`。
+
 - 自定义客户端、代理和分页测试替身需要保留 `track_total_hits=true` 对应的精确 `hits.total`。检查按请求类型统计的监控和断言，普通分页现在通常只发一次搜索，分组与独立计数仍可能发出多次请求。
 - 游标请直接沿用生成的链接，浮点排序建议使用 `serialize_precision=-1`。PIT 客户端应保留完整的排序数组，包含 ES 追加的 `_shard_doc`。建议对需固定查询输入的导出启用[严格模式](README.md#严格导出)。
 

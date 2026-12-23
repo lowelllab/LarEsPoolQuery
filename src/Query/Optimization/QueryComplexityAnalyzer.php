@@ -27,24 +27,32 @@ final class QueryComplexityAnalyzer
         return self::thresholds($limits) !== [];
     }
 
+    /** 与 SDK 7/8/9 一样保留整数值浮点数的 .0。预览和计量仍严格拒绝无效 UTF-8。 */
+    public static function encode(array $body, bool $pretty = false): string
+    {
+        return json_encode($body, JSON_THROW_ON_ERROR | JSON_PRESERVE_ZERO_FRACTION | ($pretty ? JSON_PRETTY_PRINT : 0));
+    }
+
     /**
      * 顶层计数属于优化后的查询。字节数包含完整请求体，计数仅含 query 与 post_filter。
      * 只返回超限信息，由调用方按 mode 决定告警或拒绝执行，便于超限后仍可查看统计。
      */
-    public static function analyze(array $body, array $optimized, array $limits = [], bool $prepared = false): array
+    public static function analyze(array $body, ?array $optimized = null, array $limits = [], bool $prepared = false): array
     {
         $thresholds = self::thresholds($limits);
         if (!$prepared) {
             // Collection 内部可能直接调用子对象的 jsonSerialize，先限制结构深度，再让 JSON 编码器处理值。
             $body = QueryValidator::normalizeBody($body, validate: false);
-            $optimized = QueryValidator::normalizeBody($optimized, validate: false);
+            if ($optimized !== null) {
+                $optimized = QueryValidator::normalizeBody($optimized, validate: false);
+            }
         }
         // 先编码，再遍历。无效 UTF-8、过深或循环引用的输入应直接抛出 JsonException。
-        $bytes = strlen(json_encode($body, JSON_THROW_ON_ERROR));
-        $same = $body === $optimized;
-        $optimizedBytes = $same ? $bytes : strlen(json_encode($optimized, JSON_THROW_ON_ERROR));
+        $bytes = strlen(self::encode($body));
+        // 单个最终请求只编码一次。独立的两个请求即使 === 也可能含有不同符号的 0.0。
+        $optimizedBytes = $optimized === null ? $bytes : strlen(self::encode($optimized));
         $before = self::counts($body);
-        $stats = $same ? $before : self::counts($optimized);
+        $stats = $optimized === null || $body === $optimized ? $before : self::counts($optimized);
         $stats['before'] = $before;
         $stats['dsl_bytes'] = $bytes;
         $stats['optimized_bytes'] = $optimizedBytes;

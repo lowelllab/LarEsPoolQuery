@@ -84,6 +84,8 @@ return [
         'skip_bootstrap' => filter_var(env('ES_SKIP_BOOTSTRAP', false), FILTER_VALIDATE_BOOLEAN),
         // like/wildcard 打在 text 的 keyword 子字段上（analyzed text 上的 wildcard 基本无效）
         'like_prefers_keyword_subfield' => filter_var(env('ES_LIKE_PREFERS_KEYWORD_SUBFIELD', true), FILTER_VALIDATE_BOOLEAN),
+        // 兼容旧版的 trim()。SKU 等字段的首尾空白有业务含义时可开启。
+        'like_preserve_whitespace' => filter_var(env('ES_LIKE_PRESERVE_WHITESPACE', false), FILTER_VALIDATE_BOOLEAN),
         'force_minimum_should_match' => filter_var(env('ES_FORCE_MINIMUM_SHOULD_MATCH', true), FILTER_VALIDATE_BOOLEAN),
         'optimization' => [
             'enabled' => env('ES_DSL_OPTIMIZE', true),

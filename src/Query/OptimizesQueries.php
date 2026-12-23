@@ -45,7 +45,7 @@ trait OptimizesQueries
         if ($optimized) {
             $body = DslOptimizer::optimize($body, $this->config['optimization'], prepared: true);
         }
-        return json_encode($body, JSON_THROW_ON_ERROR | ($pretty ? JSON_PRETTY_PRINT : 0));
+        return QueryComplexityAnalyzer::encode($body, $pretty);
     }
 
     /** 仅读取构建的请求，预览超限信息时也不执行查询、不写日志、不触发拦截。 */
@@ -53,9 +53,10 @@ trait OptimizesQueries
     {
         $options = $this->config['optimization'];
         $body = (clone $this)->checkedParams()['body'];
+        $optimized = DslOptimizer::optimize($body, $options, prepared: true);
         return QueryComplexityAnalyzer::analyze(
             $body,
-            DslOptimizer::optimize($body, $options, prepared: true),
+            $optimized === $body ? null : $optimized,
             $options['complexity'],
             prepared: true,
         );
@@ -133,7 +134,7 @@ trait OptimizesQueries
         $limits = $options['complexity'];
         // 默认无阈值，避免每次查询都多一次遍历和 JSON 编码。
         if (QueryComplexityAnalyzer::hasLimits($limits)) {
-            $stats = QueryComplexityAnalyzer::analyze($body, $body, $limits, prepared: true);
+            $stats = QueryComplexityAnalyzer::analyze($body, limits: $limits, prepared: true);
             $warnings = $stats['warnings'];
             if ($warnings) {
                 $rejected = ($limits['mode'] ?? 'warn') === 'throw';

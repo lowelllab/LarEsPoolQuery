@@ -111,24 +111,47 @@ try {
         }
     }
 
+    // 文档 1 在两个不同的 C 子对象上命中，文档 3 和 10 各命中一次。
+    // 同一组的百分比取决于分支数，即便当前数据上等价于整数阈值，也不能折叠。
+    $thresholds = [];
+    foreach ([
+        [0, ['1', '3', '10']], [1, ['1', '3', '10']], ['25%', ['1', '3', '10']],
+        [2, ['1']], ['50%', ['1']], ['75%', []],
+    ] as [$minimum, $ids]) {
+        $query = nestedScaleQuery($client, $index, [1, 3, 9, 10], 'merged', minimum: $minimum);
+        $stats = $query->queryStats();
+        $body = json_decode($query->toDslJson(), true, 512, JSON_THROW_ON_ERROR);
+        $group = $body['query']['bool']['filter'][0]['bool'];
+        if ($group['minimum_should_match'] !== $minimum
+            || $stats['nested_count'] !== ($minimum === 1 ? 1 : 4)
+            || $stats['terms_values'] !== ($minimum === 1 ? 4 : 0)
+            || $query->get()->pluck('_id')->all() !== $ids || $query->count() !== count($ids)
+            || (clone $query)->optimizeDsl(false)->get()->pluck('_id')->all() !== $ids) {
+            throw new RuntimeException("Unexpected nested threshold behavior for {$minimum}.");
+        }
+        $thresholds[] = ['minimum_should_match' => $minimum, 'nested' => $stats['nested_count'], 'ids' => $ids];
+    }
+
     // 计分时两个独立的 nested 命中对同一主文档有叠加贡献，不能被一个 terms 取代。
     $scoring = [];
-    foreach (['expanded', 'merged'] as $mode) {
+    foreach (['original', 'expanded', 'merged'] as $mode) {
         $query = nestedScaleQuery($client, $index, range(1, 10), $mode, true);
         $body = json_decode($query->toDslJson(), true, 512, JSON_THROW_ON_ERROR);
         $body['track_scores'] = true;
-        $response = $client->search(['index' => $index, 'body' => $body]);
+        $response = $client->search(['index' => $index, 'body' => $body, 'request_cache' => false]);
         ResponseGuard::assertComplete($response);
         $hits = $response['hits']['hits'];
         $scores = array_column($hits, '_score');
-        if ($query->queryStats()['nested_count'] !== 10 || array_column($hits, '_id') !== ['1', '3', '10']
-            || count($scores) !== 3 || !($scores[0] > $scores[1] && $scores[1] > 0)) {
+        $stats = $query->queryStats();
+        if ($stats['nested_count'] !== 10 || $stats['terms_count'] !== 0
+            || array_column($hits, '_id') !== ['1', '3', '10'] || $query->count() !== 3
+            || count($scores) !== 3 || !($scores[0] > $scores[1] && min($scores) > 0)) {
             throw new RuntimeException("Unexpected scoring behavior for {$mode}.");
         }
         $scoring[$mode] = $scores;
     }
-    if ($scoring['expanded'] !== $scoring['merged']) {
-        throw new RuntimeException('Enabling nested merging changed document scores.');
+    if ($scoring['original'] !== $scoring['expanded'] || $scoring['original'] !== $scoring['merged']) {
+        throw new RuntimeException('Optimizing nested queries changed document scores.');
     }
 } finally {
     if ($indices->exists($index)) {
@@ -140,5 +163,5 @@ try {
 }
 echo json_encode([
     'server' => $server, 'sdk' => EsClientFactory::sdkVersion($client), 'cases' => $cases,
-    'scoring' => $scoring, 'median_samples' => ['build' => 11, 'search' => 5],
+    'thresholds' => $thresholds, 'scoring' => $scoring, 'median_samples' => ['build' => 11, 'search' => 5],
 ], JSON_THROW_ON_ERROR), PHP_EOL;

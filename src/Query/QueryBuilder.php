@@ -52,6 +52,7 @@ class QueryBuilder
         'cursor_max_requests' => 100,
         'skip_bootstrap' => false,
         'like_prefers_keyword_subfield' => true,
+        'like_preserve_whitespace' => false,
         'force_minimum_should_match' => true,
         'expected_version' => null,
         'server_info_ttl' => null,
@@ -117,6 +118,7 @@ class QueryBuilder
             'skip_bootstrap',
             'force_minimum_should_match',
             'like_prefers_keyword_subfield',
+            'like_preserve_whitespace',
         ];
         foreach ($boolKeys as $boolKey) {
             $this->config[$boolKey] = filter_var($this->config[$boolKey], FILTER_VALIDATE_BOOLEAN);

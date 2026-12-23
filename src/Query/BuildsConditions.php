@@ -211,7 +211,7 @@ trait BuildsConditions
         if ($operator === 'like' || $operator === 'not like') {
             $field = $this->wildcardTargetField($field, $rule);
         }
-        $condition = QueryCompiler::condition($field, $operator, $value, $rule);
+        $condition = QueryCompiler::condition($field, $operator, $value, $rule, $this->config['like_preserve_whitespace']);
         // 校验或编译失败没有留下条件，下一次推断仍要检查共享映射版本。
         $this->mappingCheckedForConditions = true;
         $this->dynamicMappingChecked = $dynamicChecked;

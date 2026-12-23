@@ -101,7 +101,7 @@ final class Telemetry
         // 只分析实际调用适配器的最终 body。命中结果缓存、预览和 SDK 内部重试不会重复计数。
         if ($this->dslMetrics && is_array($queryBody) && self::plainBody($queryBody)) {
             try {
-                $event += self::dslCounts(QueryComplexityAnalyzer::analyze($queryBody, $queryBody));
+                $event += self::dslCounts(QueryComplexityAnalyzer::analyze($queryBody));
             } catch (Throwable) {
                 // 如请求因 JSON 非法失败，仍需上报原始请求事件。
             }

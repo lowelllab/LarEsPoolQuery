@@ -8,8 +8,13 @@ use Lowell\EsQueryBuilder\Util\EsQueryString;
 /** @internal 只根据传入的字段规则和条件生成 DSL，不读取或修改构建器状态。 */
 final class QueryCompiler
 {
-    public static function condition(string $field, string $operator, mixed $value, array $rule): array
-    {
+    public static function condition(
+        string $field,
+        string $operator,
+        mixed $value,
+        array $rule,
+        bool $preserveLikeWhitespace = false,
+    ): array {
         if ($value instanceof \Stringable && in_array($operator, ['like', 'not like', 'query_string'], true)) {
             $value = (string) $value;
         }
@@ -34,8 +39,9 @@ final class QueryCompiler
                 return ['range' => [$field => [$comparison => $value]]];
             case 'like':
             case 'not like':
-                $value = QueryValidator::assertOperand($field, $operator, $value);
-                $pattern = EsQueryString::escapeWildcard(trim((string) $value), true);
+                // 校验仍拒绝纯空白模式。保留模式下直接转义原值，不能把 "% " 扩大为 "*"。
+                $value = (string) QueryValidator::assertOperand($field, $operator, $value);
+                $pattern = EsQueryString::escapeWildcard($preserveLikeWhitespace ? $value : trim($value));
                 $condition = ['wildcard' => [$field => $pattern]];
                 return $operator === 'like' ? $condition : self::negate($condition);
             case 'in':
