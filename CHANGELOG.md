@@ -1,10 +1,12 @@
 # Changelog
 
-## [Unreleased]
+## [2.2.0] — 2026-12-23
+
+**升级提示**　使用脚本字段的应用请先检查滚动升级期间的缓存隔离。自定义客户端需保留写入状态、精确总数和完整排序值。详见[升级与回滚指南](UPGRADE.md)和[发布说明](docs/releases/v2.2.0.md)。
 
 ### 分发、长期维护与生产验证
 
-- 默认通过 Packagist 安装，正式版本增加独立的公共源同步和实际 dist 校验。Laravel 12、13 的升级与回滚测试均纳入 v2.1.0，并验证旧版与候选包共享 Redis 和 FileStore。
+- 默认通过 Packagist 安装，正式版本增加独立的公共源同步和实际 dist 校验。Laravel 12、13 的升级与回滚测试均纳入 v2.1.0，并验证 v2.1.0 与 v2.2.0 共享 Redis 和 FileStore。
 - 统一单条和批量写入效果判断。单条返回的操作结果与请求冲突、明确超时或包含错误时，管理器失效缓存并抛出异常，避免误报成功。
 - 扩大 PHPStan 5 级覆盖范围。三节点 TLS 演练新增副本不可用、严格写入和逐节点恢复核对。CI 保存性能原始样本，并在环境和样本规模一致时比较变化。
 
@@ -138,6 +140,7 @@
 
 [首版前的完整开发记录](https://github.com/lowelllab/LarEsPoolQuery/blob/23fdc182b80eca147139e81ac2f631792a108b94/CHANGELOG.md)包含 2026 年 8 月至 12 月的逐次变更、复现与修复过程。
 
+[2.2.0]: https://github.com/lowelllab/LarEsPoolQuery/releases/tag/v2.2.0
 [2.1.0]: https://github.com/lowelllab/LarEsPoolQuery/releases/tag/v2.1.0
 [2.0.0]: https://github.com/lowelllab/LarEsPoolQuery/releases/tag/v2.0.0
 [1.0.0]: https://github.com/lowelllab/LarEsPoolQuery/releases/tag/v1.0.0
