@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
     inputs:
       published_tag:
-        description: 'Optional existing release tag to install on Laravel 12, e.g. v2.0.0'
+        description: 'Optional existing release tag to install on Laravel 12, e.g. v2.1.0'
         required: false
         type: string
       million_documents:
@@ -244,12 +244,28 @@ jobs:
       - name: Laravel discovery, config cache and live CRUD
         run: sh scripts/check-laravel.sh '${{ matrix.es-client }}' ${{ matrix.php == '8.5' && '13' || '12' }} local --live
 
-      - name: Install the release ZIP and verify Laravel upgrade or fresh installation
+      - name: Verify release ZIP, upgrades, rollback and rolling cache compatibility
         if: matrix.es == '7.17.29' || matrix.es == '8.19.0' || matrix.es == '9.6.0'
+        shell: bash
+        env:
+          FRAMEWORK: ${{ matrix.php == '8.5' && '13' || '12' }}
         run: |
           dist=$(mktemp -d)
+          hosts=$(mktemp -d)
           sh scripts/build-candidate.sh "$dist"
-          sh scripts/check-release.sh '${{ matrix.es-client }}' ${{ matrix.php == '8.5' && '13' || '12' }} "$dist" --live
+          sh scripts/check-release.sh '${{ matrix.es-client }}' "$FRAMEWORK" "$dist" --prepare "$hosts"
+          sh scripts/probe-release.sh "$FRAMEWORK" "$hosts" | tee "$RUNNER_TEMP/upgrade.log"
+          {
+            echo "### Laravel $FRAMEWORK / ES ${{ matrix.es }}"
+            grep '^{"phase":' "$RUNNER_TEMP/upgrade.log" | jq -r '
+              select(.cleaned) | if .phase == "fresh" then "- Fresh install and cleanup passed."
+              else "- Upgrade from \(.baseline), rollback and cleanup passed." end'
+          } >> "$GITHUB_STEP_SUMMARY"
+          rolling="$hosts/from-v2.1.0"
+          for store in redis file; do
+            php scripts/check-rolling-cache.php "$store" "$rolling/stable/vendor/autoload.php" \
+              "$rolling/candidate/vendor/autoload.php" | tee -a "$GITHUB_STEP_SUMMARY"
+          done
 
       - name: Install and verify the published GitHub tag in a clean Laravel app
         if: startsWith(github.ref, 'refs/tags/') || (github.event_name == 'workflow_dispatch' && inputs.published_tag != '' && matrix.php == '8.2')
@@ -263,21 +279,37 @@ jobs:
           fi
           sh scripts/check-laravel.sh '${{ matrix.es-client }}' ${{ matrix.php == '8.5' && '13' || '12' }} "$RELEASE_TAG" --live
 
-      - name: Verify nested filters at 10 to 1000 candidates
-        if: matrix.php == '8.5'
-        run: php scripts/check-nested-scale.php
+      - name: Restore the last master performance sample
+        if: matrix.php == '8.5' && !inputs.million_documents
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/previous/report.json
+          key: performance-v1-${{ matrix.es }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: performance-v1-${{ matrix.es }}-
 
-      - name: Check ArrayStore and Redis cache hits and DSL build times
+      - name: Check nested filters, cache hits, alias switches and strict PIT
         if: matrix.php == '8.5'
-        run: php scripts/check-performance-baseline.php
+        shell: bash
+        run: |
+          samples="$RUNNER_TEMP/performance"
+          mkdir "$samples"
+          php scripts/check-nested-scale.php > "$samples/nested.json"
+          php scripts/check-performance-baseline.php > "$samples/baseline.json"
+          ES_ALIAS_SIZES=1,4 ES_ALIAS_SAMPLES=5 ES_ALIAS_MUTATIONS=1 ES_ALIAS_ASSERT_BATCH=1 \
+            php scripts/check-alias-cache.php > "$samples/aliases.json"
+          php scripts/check-pagination-load.php ${{ inputs.million_documents && '1000000 2000' || '10017 777' }} > "$samples/pagination.json"
+          previous=()
+          if [[ -f "$RUNNER_TEMP/previous/report.json" ]]; then previous=("$RUNNER_TEMP/previous"); fi
+          php scripts/report-performance.php "$samples" "${previous[@]}" | tee "$samples/summary.md" >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Verify alias cache hits, dependency eviction and writes
+      - name: Archive performance samples and summary
         if: matrix.php == '8.5'
-        run: ES_ALIAS_SIZES=1,4 ES_ALIAS_SAMPLES=5 ES_ALIAS_MUTATIONS=1 ES_ALIAS_ASSERT_BATCH=1 php scripts/check-alias-cache.php
-
-      - name: Strict PIT load and exact document ID and sort check
-        if: matrix.php == '8.5'
-        run: php scripts/check-pagination-load.php ${{ inputs.million_documents && '1000000 2000' || '10017 777' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: performance-es-${{ matrix.es }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/performance
+          if-no-files-found: error
+          retention-days: 30
 
       # PHPUnit E2E + scripts/e2e-examples-check.php（examples 不进 PHPUnit 套件）
       - name: E2E (MySQL -> ES -> examples)
@@ -301,3 +333,15 @@ jobs:
             "illuminate/cache:^$ILLUMINATE.0" "illuminate/pagination:^$ILLUMINATE.0" "illuminate/support:^$ILLUMINATE.0"
           composer update --no-dev --prefer-lowest --prefer-stable --prefer-dist --no-interaction --no-progress
           php scripts/check-runtime.php --live
+
+      - name: Stage a successful master sample for the next run
+        if: matrix.php == '8.5' && github.event_name == 'push' && github.ref == 'refs/heads/master'
+        run: |
+          mkdir -p "$RUNNER_TEMP/previous"
+          cp "$RUNNER_TEMP/performance/report.json" "$RUNNER_TEMP/previous/"
+      - name: Save master performance reference
+        if: matrix.php == '8.5' && github.event_name == 'push' && github.ref == 'refs/heads/master'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/previous/report.json
+          key: performance-v1-${{ matrix.es }}-${{ github.run_id }}-${{ github.run_attempt }}

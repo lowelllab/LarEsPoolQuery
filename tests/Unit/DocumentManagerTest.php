@@ -15,14 +15,45 @@ use Lowell\EsQueryBuilder\Document\ByQueryException;
 use Lowell\EsQueryBuilder\Document\DocumentManager;
 use Lowell\EsQueryBuilder\Index\AliasManager;
 use Lowell\EsQueryBuilder\Index\IndexManager;
+use Lowell\EsQueryBuilder\Observability\RequestState;
 use Lowell\EsQueryBuilder\Query\QueryBuilder;
 use Lowell\EsQueryBuilder\Tests\Support\FakeEsClient;
 use Lowell\EsQueryBuilder\Tests\TestCase;
 use PHPUnit\Framework\Attributes\TestWith;
 use RuntimeException;
+use UnexpectedValueException;
 
 final class DocumentManagerTest extends TestCase
 {
+    #[TestWith([['result' => 'created'], false])]
+    #[TestWith([['result' => 'deleted', 'timed_out' => true], true])]
+    #[TestWith([['result' => 'deleted', 'status' => 503], false])]
+    #[TestWith([['result' => 'deleted', 'error' => ['type' => 'unexpected']], true])]
+    public function test_uncertain_delete_is_not_acknowledged_or_replayed_and_invalidates_both_names(
+        array $response, bool $collect,
+    ): void {
+        $this->seedIndexVersions('live', 'physical');
+        $response += ['_index' => 'physical', '_id' => '1'];
+        $client = $this->createMock(DocumentClientInterface::class);
+        $client->expects($this->once())->method('delete')->willReturn($response);
+        try {
+            (new DocumentManager($client))->delete('live', 1, ['include_write_effects' => $collect]);
+            $this->fail('Uncertain delete was acknowledged.');
+        } catch (UnexpectedValueException $e) {
+            $this->assertStringContainsString('Unconfirmed', $e->getMessage());
+        }
+        foreach (['live', 'physical'] as $name) {
+            $this->assertSame(1, Cache::get("es_index_cache_version:{$name}"));
+        }
+        $state = new RequestState(0);
+        $bulk = ['errors' => false, 'took' => 1, 'items' => [['delete' => $response + ['status' => 200]]]];
+        foreach ([$state->event('delete', 0, $response, null), $state->event('bulk', 0, $bulk, null)] as $event) {
+            $this->assertFalse($event['write_confirmed']);
+            $this->assertSame(1, $event['write_effects']['unknown']);
+            $this->assertSame(0, $event['write_effects']['applied']);
+        }
+    }
+
     public function test_read_only_custom_clients_are_still_supported_and_write_capabilities_are_lazy(): void
     {
         $this->app->instance(EsClientInterface::class, new FakeEsClient());

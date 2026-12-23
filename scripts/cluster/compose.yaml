@@ -79,7 +79,7 @@ services:
       - ca:/ca:ro
       - app:/app:ro
       - ./probe.php:/probe.php:ro
-    entrypoint: ["php", "-d", "curl.cainfo=/ca/ca.crt", "-d", "openssl.cafile=/ca/ca.crt", "/probe.php"]
+    entrypoint: ["php", "-d", "zend.exception_ignore_args=1", "-d", "curl.cainfo=/ca/ca.crt", "-d", "openssl.cafile=/ca/ca.crt", "/probe.php"]
 
 networks:
   cluster:

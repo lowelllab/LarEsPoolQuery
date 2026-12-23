@@ -2,11 +2,12 @@
 set -eu
 
 # 在同一临时宿主切换已安装的依赖，保留 storage 下的结果缓存和所有权标记。
-[ "$#" -eq 2 ] && { [ "$1" = 12 ] || [ "$1" = 13 ]; } || {
+if [ "$#" -ne 2 ] || { [ "$1" != 12 ] && [ "$1" != 13 ]; }; then
     echo 'Usage: sh scripts/probe-release.sh 12|13 PREPARED_DIRECTORY' >&2
     exit 2
-}
-dest=$(cd "$2" && pwd -P)
+fi
+hosts=$(cd "$2" && pwd -P)
+export ES_TEST_LARAVEL="$1"
 root=$(cd "$(dirname "$0")/.." && pwd -P)
 cleanup() {
     if [ -f "$work/app/storage/lowell_esqb_test_upgrade_$run.owner" ]; then
@@ -81,9 +82,12 @@ test_host() (
     cmp composer.json "$dest/stable/composer.json"
     probe rollback
 )
+matrix=$(php "$root/tests/Laravel/releases.php" "$1")
+while read -r path version _; do
+    test_host "$hosts/$path" "$version" </dev/null
+done <<EOF
+$matrix
+EOF
 if [ "$1" = 13 ]; then
-    test_host "$dest" fresh
-else
-    test_host "$dest" 1.0.0
-    test_host "$dest/from-v2" 2.0.0
+    test_host "$hosts" fresh
 fi

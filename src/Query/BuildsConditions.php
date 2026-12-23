@@ -36,7 +36,7 @@ trait BuildsConditions
             return $this;
         }
 
-        if (!is_string($field) || trim($field) === '' || !is_string($operator) || trim($operator) === '') {
+        if (!self::nonBlankString($field) || !self::nonBlankString($operator)) {
             throw new InvalidArgumentException('where requires a non-empty field name and operator.');
         }
         if ($value === null) {
@@ -71,7 +71,7 @@ trait BuildsConditions
     public function whereNested($path, \Closure $callback, $boolean = 'must')
     {
         $this->assertBooleanClause($boolean);
-        if (!is_string($path) || trim($path) === '') {
+        if (!self::nonBlankString($path)) {
             throw new InvalidArgumentException('whereNested requires a non-empty path.');
         }
         return $this->addConditionGroup($callback, $boolean, 'whereNested', $this->qualifyField($path));
@@ -89,27 +89,18 @@ trait BuildsConditions
         array $values,
         string $boolean = 'filter'
     ): static {
-        if (trim($field) === '' || $values === []) {
-            throw new InvalidArgumentException('whereNestedIn requires a field and at least one value.');
-        }
-        $unique = [];
-        foreach ($values as $value) {
-            $value = QueryValidator::enumValue($value);
-            self::assertNestedValue($value);
-            // array_unique 会将不同类型的 0、"0" 等候选值合并。
-            $unique[serialize($value)] = $value;
-        }
+        $unique = self::nestedValues($field, $values);
 
         return $this->whereNested($path, static function (self $child) use ($conditions, $field, $unique) {
             foreach ($conditions as $key => $value) {
-                if (!is_string($key) || trim($key) === '') {
+                if (!self::nonBlankString($key)) {
                     throw new InvalidArgumentException('whereNestedIn expects named fields for fixed conditions.');
                 }
                 $value = QueryValidator::enumValue($value);
                 self::assertNestedValue($value);
                 $child->where($key, 'term', $value, 'filter');
             }
-            $child->whereIn($field, array_values($unique), 'filter');
+            $child->whereIn($field, $unique, 'filter');
         }, $boolean);
     }
 
@@ -123,19 +114,45 @@ trait BuildsConditions
         string $nameField = 'name_cn.keyword',
         string $valueField = 'value_cn.keyword'
     ): static {
+        // 整批成功后才追加条件，避免后续属性无效时留下部分过滤。
+        $query = clone $this;
+        $query->appendAttributes($attributes, $path, $nameField, $valueField);
+        $this->dsl = $query->dsl;
+        return $this;
+    }
+
+    private function appendAttributes(array $attributes, string $path, string $nameField, string $valueField): void
+    {
         if ($attributes === []) {
             throw new InvalidArgumentException('whereAttributes requires at least one attribute.');
         }
-        // 整批成功后才追加条件，避免后续属性无效时留下部分过滤。
-        $query = clone $this;
         foreach ($attributes as $name => $values) {
             if (!is_string($name) || !is_array($values)) {
                 throw new InvalidArgumentException('whereAttributes expects attribute names mapped to value arrays.');
             }
-            $query->whereNestedIn($path, [$nameField => $name], $valueField, $values);
+            $this->whereNestedIn($path, [$nameField => $name], $valueField, $values);
         }
-        $this->dsl = $query->dsl;
-        return $this;
+    }
+
+    private static function nonBlankString(mixed $value): bool
+    {
+        return is_string($value) && trim($value) !== '';
+    }
+
+    /** @return non-empty-list<scalar> */
+    private static function nestedValues(string $field, array $values): array
+    {
+        if (trim($field) === '' || $values === []) {
+            throw new InvalidArgumentException('whereNestedIn requires a field and at least one value.');
+        }
+        $unique = [];
+        foreach ($values as $value) {
+            $value = QueryValidator::enumValue($value);
+            self::assertNestedValue($value);
+            // array_unique 会将不同类型的 0、"0" 等候选值合并。
+            $unique[serialize($value)] = $value;
+        }
+        return array_values($unique);
     }
 
     private static function assertNestedValue(mixed $value): void
@@ -414,8 +431,7 @@ trait BuildsConditions
                 $operator = $defaultOperator;
             }
 
-            if (!is_string($field) || trim($field) === ''
-                || !is_string($operator) || trim($operator) === '' || $value === null) {
+            if (!self::nonBlankString($field) || !self::nonBlankString($operator) || $value === null) {
                 throw new InvalidArgumentException('whereArray requires a field, an operator and a non-null value.');
             }
             $query->where($field, $operator, $value, $boolean);

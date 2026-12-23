@@ -55,7 +55,7 @@ final class RequestState
                 WriteResponse::acknowledged($body) && WriteResponse::shardsReady($body),
             'updateAliases' => WriteResponse::aliases($body),
             'refreshIndex' => WriteResponse::refreshed($body),
-            'index', 'create', 'update', 'delete' => WriteResponse::document($body),
+            'index', 'create', 'update', 'delete' => WriteResponse::document($operation, $body),
             'updateByQuery' => WriteResponse::byQuery($body, 'updated'),
             'deleteByQuery' => WriteResponse::byQuery($body, 'deleted'),
             'bulk' => $bulk !== null,

@@ -8,10 +8,16 @@ on:
     branches: [master]
     paths:
       - '.github/workflows/production.yml'
+      - 'composer.json'
       - 'scripts/check-cluster.sh'
+      - 'scripts/check-consumer.sh'
       - 'scripts/cluster/**'
+      - 'tests/Consumer/**'
       - 'src/Client/**'
+      - 'src/Document/**'
       - 'src/Observability/**'
+      - 'src/Support/BulkItem.php'
+      - 'src/Support/Write*.php'
       - 'src/Cache/ServerInfoCache.php'
       - 'src/Cache/MetadataCache.php'
       - 'docs/releases/**'
@@ -30,5 +36,5 @@ jobs:
         es: ['7.17.29', '8.19.0', '9.6.0']
     steps:
       - uses: actions/checkout@v4
-      - name: Verify three nodes, lose one node and rejoin
+      - name: Check TLS, replica loss, write responses and recovery on every node
         run: bash scripts/check-cluster.sh '${{ matrix.es }}'

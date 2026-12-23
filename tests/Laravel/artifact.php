@@ -29,7 +29,7 @@ if (!is_file($zip) || is_link($zip) || !is_file($zip . '.sha256')
     throw new RuntimeException('Expected a single release archive with matching SHA-256.');
 }
 if ($mode === 'prepare') {
-    $host = $laravel === '12' ? readJson('../stable/composer.json') : [
+    $host = is_file('../stable/composer.json') ? readJson('../stable/composer.json') : [
         'name' => 'lowell/es-query-builder-laravel-host',
         'type' => 'project',
         'require' => ['laravel/framework' => '^13.0', 'elasticsearch/elasticsearch' => $sdk],
@@ -57,7 +57,7 @@ if ($mode !== 'verify' || $package['version'] !== CANDIDATE_VERSION || isset($pa
     || (int) Illuminate\Foundation\Application::VERSION !== (int) $laravel) {
     throw new RuntimeException('Unexpected release version, source, Laravel or SDK.');
 }
-if ($laravel === '12' && packages('../stable/composer.lock') !== packages('composer.lock')) {
+if (is_dir('../stable') && packages('../stable/composer.lock') !== packages('composer.lock')) {
     throw new RuntimeException('The upgrade changed unrelated locked packages.');
 }
 // 不只比较锁文件。旧版 vendor 中残留的文件或错误来源也会影响运行时行为。

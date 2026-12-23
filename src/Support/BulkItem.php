@@ -46,14 +46,15 @@ final class BulkItem
                 }
                 $line += $action === 'delete' ? 1 : 2;
             }
-            $effects?->record($action, $detail, $detail['status']);
+            $outcome = $effects?->record($action, $detail, $detail['status'])
+                ?? WriteEffects::outcome($action, $detail, $detail['status']);
             if (self::failed($detail)) {
                 ++$failed;
                 $onFailure?->__invoke($detail['status'], $i, !empty($detail['timed_out']));
                 $name = $detail['_index'] ?? null;
                 $target = is_string($name) && $name !== '' ? $name : null;
                 // 删除也可能已提交，且缓存失效不能取决于是否启用效果统计或自动建索引。
-                if ($onUnknown && !WriteEffects::rejected($detail['status'])) {
+                if ($onUnknown && $outcome === 'unknown') {
                     $onUnknown($target);
                 } elseif ($onCreation && $detail['status'] !== 409 && $action !== 'delete') {
                     // ES 可能先建索引，再因 Mapping 拒绝文档。删除和版本冲突无需检查。
@@ -65,7 +66,7 @@ final class BulkItem
                 throw new UnexpectedValueException("Missing bulk document metadata at offset {$i}.");
             }
             $onSuccess?->__invoke($detail['_index']);
-            if ($onUnknown && !WriteEffects::knownResult($action, $detail['result'] ?? null)) {
+            if ($onUnknown && $outcome === 'unknown') {
                 // 2xx 仍计入 succeeded，但不能根据缺失或矛盾的 result 排除别名变更。
                 $onUnknown($detail['_index']);
             } elseif ($onCreation && ($detail['status'] === 201 || ($detail['result'] ?? null) === 'created')) {

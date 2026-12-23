@@ -135,7 +135,7 @@ final class DocumentManager
         unset($params['include_write_effects']);
         $response = WriteCacheInvalidator::submit($this->client, $index, fn () => $this->client->$action($params));
         $actual = $response['_index'] ?? null;
-        $confirmed = WriteResponse::document($response);
+        $confirmed = WriteResponse::document($action, $response);
         if (!is_string($actual) || $actual === '') {
             WriteCacheInvalidator::invalidateResolved($this->client, $index);
         } elseif (!$confirmed || $response['result'] === 'created') {

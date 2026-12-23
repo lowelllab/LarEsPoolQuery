@@ -27,5 +27,11 @@ trap cleanup EXIT
     case "$line" in
         'STOP es1')  "${compose[@]}" stop -t 25 es1 </dev/null ;;
         'START es1') "${compose[@]}" start es1 </dev/null ;;
+        "ES $ES_TEST_SERVER_VERSION "*)
+            # 仅归档探针断言通过后的固定摘要，不写入 SDK 异常、环境变量或容器日志。
+            if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
+                printf -- '- %s\n' "$line" >> "$GITHUB_STEP_SUMMARY"
+            fi
+            ;;
     esac
 done

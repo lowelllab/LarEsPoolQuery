@@ -43,7 +43,7 @@ trait OptimizesQueries
     {
         $body = (clone $this)->checkedParams()['body'];
         if ($optimized) {
-            $body = DslOptimizer::optimize($body, $this->config['optimization'], prepared: true);
+            $body = $this->optimizeCheckedBody($body);
         }
         return QueryComplexityAnalyzer::encode($body, $pretty);
     }
@@ -53,7 +53,7 @@ trait OptimizesQueries
     {
         $options = $this->config['optimization'];
         $body = (clone $this)->checkedParams()['body'];
-        $optimized = DslOptimizer::optimize($body, $options, prepared: true);
+        $optimized = $this->optimizeCheckedBody($body);
         return QueryComplexityAnalyzer::analyze(
             $body,
             $optimized === $body ? null : $optimized,
@@ -127,11 +127,16 @@ trait OptimizesQueries
         return $params;
     }
 
+    /** 预览、统计与发送都只优化已校验的正文，避免重新展开查询容器。 */
+    private function optimizeCheckedBody(array $body): array
+    {
+        return DslOptimizer::optimize($body, $this->config['optimization'], prepared: true);
+    }
+
     private function finalizeParams(array $params): array
     {
-        $options = $this->config['optimization'];
-        $body = DslOptimizer::optimize($params['body'], $options, prepared: true);
-        $limits = $options['complexity'];
+        $body = $this->optimizeCheckedBody($params['body']);
+        $limits = $this->config['optimization']['complexity'];
         // 默认无阈值，避免每次查询都多一次遍历和 JSON 编码。
         if (QueryComplexityAnalyzer::hasLimits($limits)) {
             $stats = QueryComplexityAnalyzer::analyze($body, limits: $limits, prepared: true);

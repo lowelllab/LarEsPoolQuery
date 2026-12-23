@@ -21,6 +21,6 @@ fi
 : "${ES7_VENDOR:?Set both ES7_VENDOR and PHPSTAN_BIN, or neither}"
 : "${PHPSTAN_BIN:?Set both ES7_VENDOR and PHPSTAN_BIN, or neither}"
 php "$PHPSTAN_BIN" analyse -c scripts/phpstan/phpstan.neon --no-progress --memory-limit=1G
-# 连同引用缓存 trait 的构建器和执行入口一起分析，避免孤立检查遗漏调用。
+# 按模块递归分析，新增字段、DSL、分页和观测代码自动进入较高级别检查。
 php "$PHPSTAN_BIN" analyse -c scripts/phpstan/phpstan.neon --no-progress --memory-limit=1G \
-    --level=5 src/Cache src/Document src/Support src/Query/QueryBuilder.php src/Query/ExecutesQueries.php
+    --level=5 src/Cache src/Document src/Support src/Query src/Pagination src/Observability

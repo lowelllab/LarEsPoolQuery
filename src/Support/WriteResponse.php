@@ -27,9 +27,9 @@ final class WriteResponse
         return ($response['_shards']['failed'] ?? null) === 0;
     }
 
-    public static function document(array $response): bool
+    public static function document(string $action, array $response): bool
     {
-        return in_array($response['result'] ?? null, ['created', 'updated', 'deleted', 'noop'], true);
+        return !in_array(WriteEffects::outcome($action, $response), ['failed', 'unknown'], true);
     }
 
     public static function byQuery(array $response, string $counter): bool

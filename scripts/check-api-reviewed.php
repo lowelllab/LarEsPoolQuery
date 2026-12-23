@@ -5,7 +5,10 @@ declare(strict_types=1);
 // 每项固定 [旧签名, 新签名]，null 表示不在该版本中。
 // 新增、删除、旧项恢复或签名再次变化都须重新审阅，不能按符号名直接放行。
 return static function (int $major, string $baseline): array {
-    // 从两个基线升级时都要检查这四项新增成员，避免下游子类的同名方法签名不相容。
+    if ($baseline === '2.1.0') {
+        return [];
+    }
+    // 从 v1、v2.0 升级时都要检查这四项新增成员，避免下游子类的同名方法签名不相容。
     $reviewed = [];
     foreach (['Query\QueryBuilder', 'EsQueryBuilderIntegrated'] as $builder) {
         $reviewed[$builder . '::findUnique()'] = [

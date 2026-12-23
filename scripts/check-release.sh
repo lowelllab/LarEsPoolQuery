@@ -36,10 +36,9 @@ install_candidate() (
 # 每个基线有独立的锁和已安装的宿主，更新时只允许替换本包。
 upgrade() (
     cd "$1"
-    reference=$(php -r 'require $argv[1]; echo RELEASE_COMMITS[$argv[2]];' "$root/tests/Laravel/releases.php" "$2")
     mkdir stable
-    ES_TEST_EXPECTED_COMMIT="$reference" \
-        sh "$root/scripts/check-laravel.sh" "$sdk" 12 "v$2" --prepare "$PWD/stable"
+    ES_TEST_EXPECTED_COMMIT="$3" \
+        sh "$root/scripts/check-laravel.sh" "$sdk" "$laravel" "v$2" --prepare "$PWD/stable"
     cp -R stable candidate
     install_candidate lowell/laravel-es-query-builder
     php "$root/scripts/check-api.php" stable/vendor/autoload.php candidate/vendor/autoload.php > api.json || {
@@ -57,12 +56,14 @@ upgrade() (
     composer audit --locked --no-dev --no-interaction --no-plugins
 )
 
-if [ "$laravel" = 12 ]; then
-    # 保留原始的 v1 目录结构和 api.json，v2 用子目录避免覆盖。
-    upgrade "$dest" 1.0.0
-    mkdir "$dest/from-v2"
-    upgrade "$dest/from-v2" 2.0.0
-else
+matrix=$(php "$root/tests/Laravel/releases.php" "$laravel")
+while read -r path version commit; do
+    [ "$path" = . ] || mkdir "$dest/$path"
+    upgrade "$dest/$path" "$version" "$commit" </dev/null
+done <<EOF
+$matrix
+EOF
+if [ "$laravel" = 13 ]; then
     cd "$dest"
     mkdir candidate
     install_candidate

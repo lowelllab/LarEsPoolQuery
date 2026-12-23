@@ -33,6 +33,7 @@ cd "$work/app"
 unset COMPOSER COMPOSER_VENDOR_DIR
 public=false
 case "$source" in
+    packagist:v*-*) usage ;;
     packagist:v*) public=true; source=${source#packagist:} ;;
 esac
 if [ "$source" = local ]; then
@@ -45,7 +46,7 @@ if [ "$source" = local ]; then
 else
     reference=$(sh "$root/scripts/verify-release-tag.sh" "$source")
     if [ "$public" = true ]; then
-        # 要求 Packagist 自己列出目标版本，禁用已有 Composer 仓库、缓存和 VCS 后备。
+        # 仅在公共源同步到目标提交后安装。ES_PACKAGIST_WAIT_SECONDS 默认 0，只查一次。
         unset COMPOSER_REPO_PACKAGIST COMPOSER_REPOSITORIES
         export COMPOSER_HOME="$work/home" COMPOSER_CACHE_DIR="$work/cache" GIT_ALLOW_PROTOCOL=none
         php "$root/tests/Laravel/packagist.php" metadata "$source" "$reference"
@@ -73,7 +74,12 @@ cat >composer.json <<EOF
     "config": {"allow-plugins": false, "platform": {"php": "$php_version"}}
 }
 EOF
-composer update --no-dev --no-interaction --no-plugins --no-scripts --prefer-dist --no-progress --optimize-autoloader
+if ! composer update --no-dev --no-interaction --no-plugins --no-scripts --prefer-dist --no-progress --optimize-autoloader; then
+    if [ "$public" = true ]; then
+        echo "Packagist install failed for $source. No GitHub VCS fallback." >&2
+    fi
+    exit 1
+fi
 if [ "$source" != local ]; then
     ES_TEST_EXPECTED_COMMIT="$reference" sh "$root/scripts/verify-release-tag.sh" "$source" composer.lock >/dev/null
 fi

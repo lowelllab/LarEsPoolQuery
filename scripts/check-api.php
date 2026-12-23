@@ -154,11 +154,11 @@ function isolatedSnapshot(string $autoload): array
 function compare(array $baseline, array $candidate): array
 {
     $major = $baseline['sdk_major'];
-    $version = match ($baseline['package']) {
-        'v1.0.0', '1.0.0' => '1.0.0',
-        'v2.0.0', '2.0.0' => '2.0.0',
-        default => throw new InvalidArgumentException('Expected v1.0.0 or v2.0.0 as baseline.'),
-    };
+    require_once __DIR__ . '/../tests/Laravel/releases.php';
+    $version = preg_replace('/^v/', '', $baseline['package']);
+    if (!isset(RELEASE_COMMITS[$version])) {
+        throw new InvalidArgumentException('Unknown release baseline.');
+    }
     if ($candidate['sdk_major'] !== $major) {
         throw new InvalidArgumentException('Both installations must use the same Elasticsearch PHP major version.');
     }

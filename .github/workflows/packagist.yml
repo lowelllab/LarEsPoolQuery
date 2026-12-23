@@ -1,0 +1,55 @@
+name: Packagist
+run-name: Verify Packagist dist for ${{ inputs.published_tag || github.ref_name }}
+
+on:
+  push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      published_tag:
+        description: 'Existing stable tag, e.g. v2.1.0'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: packagist-${{ inputs.published_tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  public-install:
+    if: >-
+      (github.event_name != 'push' || !github.event.deleted) &&
+      (github.event_name != 'release' || (!github.event.release.prerelease && !contains(github.ref_name, '-')))
+    runs-on: ubuntu-latest
+    name: Packagist dist / Laravel 12 / SDK ${{ matrix.sdk }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        sdk: ['7.17.*', '8.19.*', '9.6.*']
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.5'
+          extensions: curl, json, mbstring
+          coverage: none
+      - name: Verify stable tag, public metadata and Laravel 12 installation
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ inputs.published_tag || github.ref_name }}
+          ES_PACKAGIST_WAIT_SECONDS: '300'
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" != workflow_dispatch ]]; then
+            ES_TEST_EXPECTED_COMMIT="$(git rev-parse HEAD)"
+            export ES_TEST_EXPECTED_COMMIT
+          fi
+          sh scripts/check-laravel.sh '${{ matrix.sdk }}' 12 "packagist:$RELEASE_TAG" | tee "$RUNNER_TEMP/public-install.log"
+          grep -E '^(Verified Packagist distribution for |PHP [0-9])' "$RUNNER_TEMP/public-install.log" >> "$GITHUB_STEP_SUMMARY"

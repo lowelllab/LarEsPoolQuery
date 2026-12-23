@@ -29,9 +29,21 @@ final class WriteEffects
         return $status >= 400 && $status < 500 && $status !== 408;
     }
 
-    public static function knownResult(string $action, mixed $result): bool
+    /** 单条与 Bulk 共用。主分片已生效和副本异常可同时成立，分片信息另行统计。 */
+    public static function outcome(string $action, array $item, ?int $status = null): string
     {
-        return in_array($result, self::RESULTS[$action] ?? [], true);
+        $status ??= is_int($item['status'] ?? null) ? $item['status'] : null;
+        $result = $item['result'] ?? null;
+        if (($status !== null && self::rejected($status))
+            || ($status === null && $action === 'delete' && $result === 'not_found')) {
+            return 'failed';
+        }
+        if (($status !== null && ($status < 200 || $status >= 300))
+            || isset($item['error']) || !empty($item['timed_out'])
+            || !in_array($result, self::RESULTS[$action] ?? [], true)) {
+            return 'unknown';
+        }
+        return $result;
     }
 
     public static function document(string $action, array $response, ?int $status = null): array
@@ -42,7 +54,7 @@ final class WriteEffects
         return $effects->summary();
     }
 
-    public function record(string $action, array $item, ?int $status): void
+    public function record(string $action, array $item, ?int $status): string
     {
         $shards = $item['_shards'] ?? null;
         if (is_array($shards)) {
@@ -55,26 +67,14 @@ final class WriteEffects
                 $this->partialShards = true;
             }
         }
-        if (($status !== null && self::rejected($status))
-            || ($status === null && $action === 'delete' && ($item['result'] ?? null) === 'not_found')) {
-            ++$this->counts['failed'];
-            if ($status === 409) {
-                ++$this->counts['conflicts'];
-            }
-            return;
-        }
-
-        $result = $item['result'] ?? null;
-        if (($status !== null && ($status < 200 || $status >= 300))
-            || isset($item['error']) || !empty($item['timed_out'])
-            || !self::knownResult($action, $result)) {
-            ++$this->counts['unknown'];
-            return;
-        }
+        $result = self::outcome($action, $item, $status);
         ++$this->counts[$result];
-        if ($result === 'noop') {
+        if ($status === 409) {
+            ++$this->counts['conflicts'];
+        } elseif ($result === 'noop') {
             ++$this->noopByAction[$action];
         }
+        return $result;
     }
 
     /** 单次请求事件区分 ES 明确报告了零次失败和完全没有提供分片计数。 */

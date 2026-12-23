@@ -23,9 +23,10 @@ final class WriteVisibilityTest extends TestCase
         $docs = $this->app->make(DocumentManager::class);
         $client->expects($this->once())->method('get')->with(['index' => 'products', 'id' => '1'])->willReturn([]);
         foreach (['create' => 1, 'index' => 1, 'update' => 2, 'delete' => 1] as $method => $times) {
+            $result = match ($method) { 'create' => 'created', 'delete' => 'deleted', default => 'updated' };
             $client->expects($this->exactly($times))->method($method)
                 ->with($this->callback(fn ($params) => $params['refresh'] === 'wait_for'))
-                ->willReturn(['result' => 'updated', '_index' => 'products']);
+                ->willReturn(['result' => $result, '_index' => 'products']);
         }
         foreach (['updateByQuery' => 'updated', 'deleteByQuery' => 'deleted'] as $method => $counter) {
             $client->expects($this->once())->method($method)

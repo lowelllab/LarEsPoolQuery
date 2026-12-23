@@ -30,9 +30,10 @@ final class WriteRefreshTest extends TestCase
         $refresh = [];
         foreach (['create' => 1, 'index' => 1, 'update' => 2, 'delete' => 1] as $method => $times) {
             $client->expects($this->exactly($times))->method($method)
-                ->willReturnCallback(static function (array $params) use (&$refresh): array {
+                ->willReturnCallback(static function (array $params) use (&$refresh, $method): array {
                     $refresh[] = $params['refresh'];
-                    return ['result' => 'updated', '_index' => 'v1'];
+                    $result = match ($method) { 'create' => 'created', 'delete' => 'deleted', default => 'updated' };
+                    return ['result' => $result, '_index' => 'v1'];
                 });
         }
         $body = ['stock' => 1];

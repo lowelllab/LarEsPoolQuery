@@ -222,14 +222,14 @@ function runProbe(string $phase, string $run, ?string $baseline): array
 
     $candidate = in_array($phase, ['preview', 'candidate', 'fresh'], true);
     $write = in_array($phase, ['candidate', 'fresh'], true);
-    $modern = $candidate || $baseline === '2.0.0';
-    $newConfig = $write || $baseline === '2.0.0';
+    $modern = $candidate || $baseline !== '1.0.0';
+    $newConfig = $write || $baseline !== '1.0.0';
     if (!$candidate) {
         verify(InstalledVersions::getReference('lowell/laravel-es-query-builder') === RELEASE_COMMITS[$baseline],
             'The installed baseline or rollback does not match the published commit.');
     }
     verify(ltrim($package, 'v') === ($candidate ? CANDIDATE_VERSION : $baseline)
-        && (int) Application::VERSION === ($phase === 'fresh' ? 13 : 12)
+        && (int) Application::VERSION === (int) getenv('ES_TEST_LARAVEL')
         && $app->providerIsLoaded(EsQueryBuilderServiceProvider::class)
         && ($phase !== 'fresh' || config('cache.serializable_classes') === false)
         && !InstalledVersions::isInstalled('orchestra/testbench')
@@ -320,7 +320,7 @@ try {
         ($argv[1] === 'fresh' && $argv[3] === 'fresh')
         || (in_array($argv[1], ['stable', 'preview', 'candidate', 'rollback'], true) && isset(RELEASE_COMMITS[$argv[3]]))
     ))) && preg_match('/^[a-f0-9]{16}$/D', $argv[2]) === 1,
-        'Usage: php compatibility.php <phase> <16 lowercase hex digits> [1.0.0|2.0.0|fresh]');
+        'Usage: php compatibility.php <phase> <16 lowercase hex digits> [baseline version|fresh]');
     echo json_encode(runProbe($argv[1], $argv[2], $argv[3] ?? null), JSON_THROW_ON_ERROR) . PHP_EOL;
 } catch (Throwable $error) {
     fwrite(STDERR, $error::class . ': ' . $error->getMessage() . PHP_EOL);

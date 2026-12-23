@@ -8,13 +8,10 @@ Laravel 风格的 Elasticsearch 查询构建器，支持链式 DSL、分页、�
 
 升级前请查看[升级与回滚指南](UPGRADE.md)和[变更记录](CHANGELOG.md)。从 2.0.0 升级时，重点检查字段投影、游标续读、索引管理权限和第 9 版结果缓存键。从 1.x 升级时，如果子类覆盖过 `pitIterator()` 或 `clearIndexCacheIn()`，还要先更新签名，否则 PHP 无法加载这些子类。
 
-以下示例通过 GitHub VCS 安装。需要离线分发本包时，可按 [v2.1.0 发布说明](docs/releases/v2.1.0.md)使用正式版 ZIP 和校验文件。
+默认从 [Packagist](https://packagist.org/packages/lowell/laravel-es-query-builder) 安装。按集群主、次版本选择一条 `composer require` 命令，再发布配置。
 
 ```bash
-# 仅在应用还没有配置本包的依赖源时运行
-composer config repositories.lar-es vcs https://github.com/lowelllab/LarEsPoolQuery.git
-
-# 按集群版本选择一条安装命令，示例分别对应 ES 9.6、8.19、7.17
+# ES 9.6、8.19、7.17
 composer require "lowell/laravel-es-query-builder:^2.1" "elasticsearch/elasticsearch:9.6.*"
 # composer require "lowell/laravel-es-query-builder:^2.1" "elasticsearch/elasticsearch:8.19.*"
 # composer require "lowell/laravel-es-query-builder:^2.1" "elasticsearch/elasticsearch:7.17.*"
@@ -22,6 +19,8 @@ php artisan vendor:publish --tag=es-query-builder-config
 ```
 
 如需精确安装本次发布版本，将 `^2.1` 换为 `2.1.0`。已有配置请手动合并新增项，再执行 `php artisan config:cache` 并重启常驻进程。
+
+需要直接从 GitHub 安装时，先执行 `composer config repositories.lar-es vcs https://github.com/lowelllab/LarEsPoolQuery.git`。已有该配置的应用可运行 `composer config --unset repositories.lar-es` 切回公共源。离线分发本包时，请按 [v2.1.0 安装指南](docs/releases/v2.1.0.md#安装)校验 ZIP 并配置 Composer artifact 仓库。
 
 官方客户端和 Guzzle 均为运行依赖。**已有应用升级前请在宿主的 `composer.json` 中明确约束客户端版本**，否则 Composer 可能选择比当前集群更新的主版本。建议与服务端主、次版本对齐，部署时使用宿主的 `composer.lock`。
 
@@ -1023,11 +1022,11 @@ E2E 会在 `estest` 库创建 `esqb_product*` 表并写入 12 条商品，同步
 
 | 验证 | 命令和范围 |
 |---|---|
-| PHPStan | `sh scripts/check-phpstan.sh` 在安装 SDK 9.6 及开发依赖后对整个 `src/` 执行 3 级检查，对缓存、文档写入、支持类及查询构建和执行入口追加 5 级检查 |
+| PHPStan | `sh scripts/check-phpstan.sh` 在安装 SDK 9.6 及开发依赖后对整个 `src/` 执行 3 级检查，对缓存、文档写入、支持类、完整查询模块（含字段解析和 DSL 优化）、分页及观测模块追加 5 级检查 |
 | 独立应用 | `sh scripts/check-consumer.sh '8.19.*' 12 --live` 创建临时应用，通过 Composer 安装本包副本和指定 SDK、Illuminate，验证读写、缓存失效及分页。省略 `--live` 只验证安装和加载 |
 | Laravel 宿主 | `sh scripts/check-laravel.sh '9.6.*' 13 local --live` 在空目录安装完整框架和当前工作树副本，验证包发现、配置发布与缓存、容器解析、文档增删改查和文件缓存。省略 `--live` 可在不连接 ES 的情况下检查安装和启动 |
-| 正式版 ZIP 验证 | 在 v2.1.0 源码目录运行 `dist=$(mktemp -d)` 和 `sh scripts/build-candidate.sh "$dist"` 构建 ZIP，或将 `dist` 指向存有[正式版附件](https://github.com/lowelllab/LarEsPoolQuery/releases/tag/v2.1.0)的独立目录。使用 `sh scripts/check-release.sh '9.6.*' 12 "$dist" --live` 分别对比 v1.0.0 和 [v2.0.0](docs/releases/v2.0.0.md) 的 API，验证升级、配置缓存、回滚和数据读取。框架版本改为 `13` 可验证全新安装 |
-| 公共源核验 | 仓库同步到 Packagist 后，运行 `sh scripts/check-laravel.sh '8.19.*' 12 packagist:v2.1.0 --live`。元数据缺失或版本、来源、提交不符会失败，不会回退到本地包或自定义 VCS 源 |
+| 候选 ZIP 和回滚 | `dist=$(mktemp -d)` 后运行 `sh scripts/build-candidate.sh "$dist"`，再运行 `sh scripts/check-release.sh '9.6.*' 12 "$dist" --live`。Laravel 12 分别从 v1.0.0、v2.0.0、v2.1.0 升级，Laravel 13 验证 v2.1.0 升级和全新安装。逐个比较 API，保留应用配置及文件缓存，按原锁文件回滚并验证已写数据 |
+| 公共源核验 | `sh scripts/check-laravel.sh '8.19.*' 12 packagist:v2.1.0 --live` 在空宿主核对 GitHub 标签、Packagist 元数据、锁文件及实际安装的 dist。默认只查询一次，`ES_PACKAGIST_WAIT_SECONDS` 可设为 0–600 秒。失败时不会回退到本地包或 VCS |
 | 已发布标签 | `sh scripts/check-laravel.sh '8.19.*' 12 v2.1.0 --live` 通过 Git 从 GitHub 安装该标签，核对来源、版本及提交，再运行宿主检查。可用 `ES_TEST_EXPECTED_COMMIT` 指定预期的完整提交哈希 |
 | 严格 PIT 压测 | `php scripts/check-pagination-load.php 1000000 2000` 写入 100 万条文档，以严格模式按每页 2000 条遍历并逐条核对 ID 和排序值，输出耗时、请求数、PHP 峰值内存及请求延迟分位数 |
 | 常驻进程 | `php scripts/check-long-running.php 500` 在同一个 Laravel 容器中模拟连续请求，检查两种作用域、别名切换、对象释放、缓存命中并报告内存变化 |
@@ -1037,9 +1036,35 @@ E2E 会在 `estest` 库创建 `esqb_product*` 表并写入 12 条商品，同步
 
 独立应用和 Laravel 宿主的 `--live`、嵌套对照、PIT 压测及常驻进程脚本读取进程环境变量 `ES_INTEGRATION=1`、`ES_HOSTS`、`ES_PASSWORD` 和可选 `ES_USERNAME`、`ES_TEST_SERVER_VERSION`、`ES_SSL_VERIFICATION`，仅在独立测试集群运行。每次创建随机测试索引并清理。常驻进程的内存读数用于跟踪趋势，生产环境还需使用实际工作进程和业务负载验证。
 
-[CI 工作流](https://github.com/lowelllab/LarEsPoolQuery/actions/workflows/ci.yml) 在推送 `vX.Y.Z` 标签时安装该标签，校验远端提交与检出的提交一致。也可在默认分支手动填写 `published_tag`，通过 Laravel 12 回测已有标签。Laravel 13 任务通常遍历 10,017 条文档，每页 777 条，手动勾选 `million_documents` 可对三代 ES 分别运行百万条检查。标签检查通过 GitHub Git 仓库安装，若需在公共 Composer 源分发，还要按 [Packagist 说明](https://packagist.org/about)提交仓库并配置同步。
+[CI 工作流](https://github.com/lowelllab/LarEsPoolQuery/actions/workflows/ci.yml) 在推送 `vX.Y.Z` 标签时通过 GitHub Git 仓库安装该标签，校验远端提交与检出的提交一致。也可在默认分支手动填写 `published_tag`，通过 Laravel 12 回测已有标签。Laravel 13 任务通常遍历 10,017 条文档，每页 777 条，手动勾选 `million_documents` 可对三代 ES 分别运行百万条检查。
 
-[Production validation](https://github.com/lowelllab/LarEsPoolQuery/actions/workflows/production.yml) 每周一 UTC 03:23、发布材料、集群脚本、客户端、观测或元数据缓存相关路径更新时以及手动触发时运行。脚本创建隔离的三节点集群，不暴露宿主端口。临时 CA 分别签发节点证书，HTTP 和节点间通信均使用 TLS。验证错误主机名被拒绝后，同一 SDK 连接池贯穿正常、单节点停机和恢复三个阶段，检查读取重试、恢复节点重新接收请求和三次写入的有序文档 ID。退出时删除本次 Compose 项目和数据卷。
+推送正式版标签或发布正式版 Release 时，[Packagist 工作流](https://github.com/lowelllab/LarEsPoolQuery/actions/workflows/packagist.yml)独立等待公共源同步，最多 300 秒。版本缺失或提交不匹配会失败。同步成功后，在全新的 Laravel 12 应用中安装并验证包发现、配置发布与配置缓存。可在默认分支填写 `published_tag` 手动重验，如 `v2.1.0`。
+
+[Production validation](https://github.com/lowelllab/LarEsPoolQuery/actions/workflows/production.yml) 每周一 UTC 03:23、手动触发或相关路径推送至 master 时运行。路径覆盖 Composer 清单、发布材料、集群与消费端脚本、客户端、文档写入、写入结果判定、观测及元数据缓存。脚本在隔离网络中建立三节点 TLS 集群，验证主机名校验和读重试。测试索引含 1 个主分片和 2 个副本。停机一台后，要求全部分片可用的单条写入返回 503，Bulk 返回 HTTP 200 且对应项为 503。两次均按未知处理，不重放，并独立回读确认两个 ID 不存在。另用新 ID 在两个活动分片上完成写入。节点恢复后，验证连接池重新使用该节点，三个节点各自返回一致的 4 个有序 ID。副本未分配与写入响应中 `_shards.failed` 非零是两种状态。退出时删除本次 Compose 项目和数据卷。
+
+### 复现升级和滚动切换
+
+开发分支中的 `2.2.0` 仅用于区分本地 ZIP 与已发布基线。公开安装请使用上方的稳定版。以下示例要求独立的 ES 8.19 测试集群、Redis、`ext-redis` 和 `proc_open`，沿用上面的环境变量及 `ES_TEST_REDIS_HOST`。宿主目录和构建目录都应为空，完成后可移除。
+
+```sh
+dist=$(mktemp -d)
+hosts=$(mktemp -d)
+sh scripts/build-candidate.sh "$dist"
+sh scripts/check-release.sh '8.19.*' 12 "$dist" --prepare "$hosts"
+sh scripts/probe-release.sh 12 "$hosts"
+pair="$hosts/from-v2.1.0"
+for store in redis file; do
+    php scripts/check-rolling-cache.php "$store" "$pair/stable/vendor/autoload.php" "$pair/candidate/vendor/autoload.php"
+done
+```
+
+新旧常驻进程轮流读取和写入，验证普通查询跨版本命中、别名切换和写后双向失效、分页重建以及相同 DSL 下的脚本字段投影隔离。旧进程仍保留旧版行为，滚动期间的注意事项见[升级指南](UPGRADE.md)。
+
+### 追踪性能变化
+
+CI 的 PHP 8.5 任务按 ES 版本保存嵌套查询、缓存命中、别名更新和严格 PIT 四组 JSON 样本、`report.json` 与 `summary.md`，可在对应运行的 `performance-es-*` 附件中下载，保留 30 天。常规规模下，使用最近可用的 master 成功任务样本作为参考。仅在 ES、SDK、PHP、Laravel 版本及样本规模相同时显示相对变化。耗时、吞吐和内存只用于观察趋势，命中 ID、缓存过期数据、请求数等正确性断言仍会使任务失败。
+
+解压两次运行的附件后，执行 `php scripts/report-performance.php 当前目录 上次目录` 可离线重新比较，省略第二个目录仅汇总当前样本。
 
 [Optional inference](https://github.com/lowelllab/LarEsPoolQuery/actions/workflows/inference.yml) 仅在 `master` 手动确认后运行，可能产生费用。为 `inference-test` 环境设置 `INFERENCE_ES_URL`（单个 HTTPS 测试节点）、`INFERENCE_ES_USERNAME`、`INFERENCE_ES_PASSWORD` 和 `INFERENCE_ENDPOINT_ID`，并选择匹配的 SDK。必须使用专用测试集群，测试将写入固定示例并删除临时索引。端点缺失或能力不支持时任务会失败。普通 CI 不调用外部推理服务。
 
